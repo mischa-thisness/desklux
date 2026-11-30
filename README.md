@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="DeskLux — OPTICAL LUMINANCE SYNC" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desklux?style=flat-square)](https://github.com/mischa-thisness/desklux/releases)
@@ -12,6 +18,16 @@ Zero-cloud, nits-calibrated multi-display brightness controller, visual **Calibr
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v130) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="DeskLux Visual Showcase" width="100%" />
+</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -132,6 +148,16 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 | **Headless CLI & Native OSD** | `status`, `set` (`--raw`), `step`, `preset`, `sync`, `calibrate`, `calibrate-ui`, `patch`, `sync-config`, `displays-off`, `wake`, `mcp-config` + `--osd` | `status`, `set` (`--raw`), `step`, `preset`, `sync`, `calibrate`, `calibrate-ui`, `patch`, `sync-config`, `displays-off`, `wake`, `--mcp`, `--mcp-config` + `--osd` |
 | **Displays Off (Keep Awake) & Desk Off** | `display-off-kbd` + `desk-off` (⌃⌥⌘0 / Panel / Raycast) | `display-off.exe` + `desk-off.py` (Panel / Raycast) |
 | **Raycast Script Commands** | 9 scripts (`macos/raycast/`) | 9 scripts (`windows/raycast/`) |
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="DeskLux Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
