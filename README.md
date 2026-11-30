@@ -1,5 +1,7 @@
 # DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.0)
 
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/desklux?style=flat-square)](https://github.com/mischa-thisness/desklux/releases)
+[![CI](https://github.com/mischa-thisness/desklux/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desklux/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20MCP-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
@@ -83,6 +85,14 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "desklux": { "type": "ht
 
 - **4 Live Resources (`resources/read`):** `desklux://status`, `desklux://displays`, `desklux://calibration`, `desklux://config` *(secret tokens automatically redacted)*.
 - **3 Built-In Prompts (`prompts/get`):** `match-desk-lighting`, `oled-night-mode`, `calibrate-displays`.
+
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Diagnose display backends & peer mesh RTT (Read):** *"Check current nits across all three monitors, verify HDR SDRWhiteLevel / DDC/CI / WMI / BetterDisplay health, and ping my peer workstation."* → calls `desklux_status`, `desklux_diagnostics`, and `desklux_peers(action="ping")`.
+- **Smoothly dim every panel for OLED night work (Write):** *"Ramp all connected displays smoothly down to 85 nits over 600 ms and apply the `night_oled` preset."* → calls `desklux_brightness(action="ramp", nits=85, duration_ms=600, steps=6)` and `desklux_preset(action="apply", preset="night_oled")`.
+- **Tune calibration trims & sync across machines (Write):** *"Trim the laptop OLED by `+6` nits, save a new calibration anchor, and push the updated config to my peer Mac/PC."* → calls `desklux_calibration(action="set_trim", ...)` and `desklux_sync(action="push_config")`.
+- **Automate circadian lighting schedules (Write):** *"Set up a daily schedule that switches to `studio` at 09:00, `evening` at 19:00, and `night_oled` at 22:30."* → calls `desklux_schedule(action="set", ...)`.
+- **Keep-awake Desk-Off with safety bounds (Write + Guardrail):** *"Turn all monitors off while keeping background builds running and mute Sonos"* → calls `desklux_display_power(action="desk_off", mute_sonos=true)` (clamping luminance writes to `agentMinNits`..`agentMaxNits` and refusing workstation lock unless `agentAllowLock: true`).
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -234,8 +244,10 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 3 prompts, REST/SSE API, and guardrails.
-- [skills/desklux/SKILL.md](skills/desklux/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Coding-agent workspace map and verification commands.
+- [skills/desklux/SKILL.md](skills/desklux/SKILL.md) — Drop-in portable AI agent skill.
 - [config/config.example.json](config/config.example.json) — Complete shared configuration schema.
-- [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md) — Security policy and contribution guidelines.
+- [SECURITY.md](SECURITY.md) — Local-first threat model, luminance/power guardrails, and vulnerability disclosure policy.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Build, parity, and PR checklist.
+- [LICENSE](LICENSE) — MIT License.
