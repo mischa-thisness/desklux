@@ -1,0 +1,2438 @@
+#!/usr/bin/env python3
+"""
+desklux_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskLux (v1.3.0).
+
+Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
+  1. Fast Path (Live Desktop App): In stdio mode, proxies MCP JSON-RPC 2.0 to the embedded
+     Streamable HTTP MCP server inside DeskLux.app (macOS) or DeskLuxWin.exe (Windows) at
+     http://127.0.0.1:18432/mcp (override via DESKLUX_URL / DESKLUX_MCP_PORT / DESKLUX_MCP_TOKEN).
+  2. Standalone Mode / Fallback: Reads and writes ~/.config/desk-brightness/config.json
+     (override via DESKLUX_CONFIG_PATH), speaks directly to local display controllers
+     (DeskLuxWin.exe / Windows WMI, DeskLux.app / BetterDisplay :55777, desk-off helpers,
+     and peer mesh HTTPS :8443), and enforces all safety guardrails.
+  3. Built-In Streamable HTTP + REST v1 + OpenAPI 3.1 + Agent Manifest + SSE Server (`--http`).
+
+Usage:
+  python3 mcp/desklux_mcp.py                          # Stdio MCP server (default)
+  python3 mcp/desklux_mcp.py --http --port 18432      # Loopback HTTP MCP + REST + SSE server
+  python3 mcp/desklux_mcp.py --print-config http      # Print MCP client JSON snippet
+  python3 mcp/desklux_mcp.py --self-test              # Isolated temp-config self-test suite
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime
+import hmac
+import http.client
+import http.server
+import json
+import os
+import platform
+import queue
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SERVER_VERSION = "1.3.0"
+DEFAULT_PORT = 18432
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+BUILT_IN_PRESETS: Dict[str, float] = {
+    "darkroom": 40.0,
+    "night_oled": 90.0,
+    "evening": 140.0,
+    "studio": 200.0,
+    "match": 240.0,
+    "daylight": 265.0,
+    "max": 450.0,
+}
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "version": 1,
+    "targetNits": 240,
+    "lockToSwiftMax": False,
+    "followLaptopKeys": True,
+    "syncPeer": True,
+    "primarySource": "auto",
+    "localName": "",
+    "peerName": "",
+    "peerUrl": "",
+    "peers": [],
+    "sonosIp": "",
+    "sonosInterface": "",
+    "schedule": {
+        "enabled": False,
+        "mode": "time_of_day",
+        "entries": [
+            {"time": "07:30", "nits": 240, "preset": "match", "label": "Morning"},
+            {"time": "18:30", "nits": 140, "preset": "evening", "label": "Evening"},
+            {"time": "21:30", "nits": 90, "preset": "night_oled", "label": "Night OLED"},
+        ],
+    },
+    "agentMcpEnabled": True,
+    "agentMcpPort": DEFAULT_PORT,
+    "agentRemoteToken": "",
+    "agentAllowRemote": False,
+    "agentMinNits": 15,
+    "agentMaxNits": 450,
+    "agentAllowDisplayPower": True,
+    "agentAllowLock": False,
+    "nitsSteps": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500],
+    "presets": {
+        "night": 90,
+        "dim": 140,
+        "desk": 200,
+        "match": 240,
+        "bright": 265,
+        "max": 450,
+    },
+    "displays": {
+        "swift": {
+            "label": "ASUS PG32UCDP (Swift)",
+            "edidPrefix": "AUS32F4",
+            "friendlyMatch": "PG32UCDP",
+            "macName": "Swift",
+            "maxSdrNits": 265,
+            "minHdrSdrWhiteNits": 80,
+            "maxHdrSdrWhiteNits": 480,
+            "hdrNitsScale": 1.0,
+            "hdrNitsOffset": 0.0,
+            "sdrCurve": [
+                [25, 0],
+                [60, 14],
+                [100, 30],
+                [140, 46],
+                [180, 64],
+                [220, 82],
+                [265, 100],
+            ],
+        },
+        "legion": {
+            "label": "Legion Pro 7 OLED",
+            "edidPrefix": "SDC420B",
+            "maxNits": 500,
+            "minNits": 15,
+            "trimOffset": 0,
+            "keepSdrWhiteAtBaseline": True,
+            "wmiCurve": [
+                [15, 5],
+                [40, 18],
+                [80, 32],
+                [100, 41],
+                [120, 44],
+                [160, 54],
+                [200, 62],
+                [240, 70],
+                [264, 75],
+                [320, 83],
+                [400, 92],
+                [500, 100],
+            ],
+        },
+        "retina": {
+            "label": "MacBook Pro XDR (Retina)",
+            "macName": "Retina",
+            "maxNits": 500,
+            "minNits": 15,
+            "nitsScale": 1.205,
+            "nitsOffset": 0.0,
+        },
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Config, Curve Interpolation & Host/Peer Resolution
+# ---------------------------------------------------------------------------
+
+def get_config_path() -> Path:
+    custom = os.environ.get("DESKLUX_CONFIG_PATH", "").strip()
+    if custom:
+        return Path(custom)
+    return Path.home() / ".config" / "desk-brightness" / "config.json"
+
+
+def _deep_merge(defaults: Dict[str, Any], loaded: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(defaults)
+    for k, v in loaded.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict) and k not in ("presets",):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _read_json_safe(path: Path) -> Dict[str, Any]:
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    merged = _deep_merge(DEFAULT_CONFIG, cfg)
+    port = int(merged.get("agentMcpPort") or DEFAULT_PORT)
+    if port < 1024 or port > 65535:
+        port = DEFAULT_PORT
+    merged["agentMcpPort"] = port
+    min_n = max(15.0, min(500.0, float(merged.get("agentMinNits", 15))))
+    max_n = max(min_n, min(500.0, float(merged.get("agentMaxNits", 450))))
+    merged["agentMinNits"] = round(min_n, 1)
+    merged["agentMaxNits"] = round(max_n, 1)
+    merged["primarySource"] = str(merged.get("primarySource") or "auto").strip().lower() or "auto"
+    if not isinstance(merged.get("peers"), list):
+        merged["peers"] = []
+    sched = merged.get("schedule")
+    if not isinstance(sched, dict):
+        merged["schedule"] = copy.deepcopy(DEFAULT_CONFIG["schedule"])
+    elif not isinstance(sched.get("entries"), list):
+        sched["entries"] = []
+    steps = merged.get("nitsSteps")
+    if not isinstance(steps, list) or len(steps) < 2:
+        merged["nitsSteps"] = list(DEFAULT_CONFIG["nitsSteps"])
+    else:
+        merged["nitsSteps"] = sorted(float(x) for x in steps)
+    if not isinstance(merged.get("presets"), dict) or not merged["presets"]:
+        merged["presets"] = dict(DEFAULT_CONFIG["presets"])
+    return merged
+
+
+def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
+    path = get_config_path()
+    if path.exists():
+        raw = _read_json_safe(path)
+        if raw:
+            return ensure_valid_config(raw)
+    cfg = ensure_valid_config({})
+    if create_if_missing:
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clean = ensure_valid_config(cfg)
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(cfg)
+    if out.get("agentRemoteToken"):
+        out["agentRemoteToken"] = "***REDACTED***"
+    for key in list(out.keys()):
+        if "token" in key.lower() or "secret" in key.lower() or "password" in key.lower():
+            if out[key]:
+                out[key] = "***REDACTED***"
+    return out
+
+
+def effective_mcp_port(cfg: Dict[str, Any]) -> int:
+    env_p = os.environ.get("DESKLUX_MCP_PORT", "").strip()
+    if env_p.isdigit():
+        p = int(env_p)
+        if 1024 <= p <= 65535:
+            return p
+    return int(cfg.get("agentMcpPort") or DEFAULT_PORT)
+
+
+def effective_remote_token(cfg: Dict[str, Any]) -> str:
+    env_t = os.environ.get("DESKLUX_MCP_TOKEN", "").strip()
+    if env_t:
+        return env_t
+    return str(cfg.get("agentRemoteToken") or "").strip()
+
+
+def host_os_key() -> str:
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        return "macos"
+    if sys_name == "windows":
+        return "windows"
+    return "linux"
+
+
+def resolve_local_host(cfg: Dict[str, Any]) -> str:
+    env_name = os.environ.get("DESKLUX_LOCAL_NAME", "").strip()
+    if env_name:
+        return env_name
+    my_os = host_os_key()
+    for p in cfg.get("peers") or []:
+        if isinstance(p, dict) and p.get("enabled", True) and str(p.get("os", "")).lower() == my_os:
+            if p.get("name"):
+                return str(p["name"]).strip()
+    if cfg.get("localName"):
+        return str(cfg["localName"]).strip()
+    mesh = _read_json_safe(Path.home() / ".config" / "antigravity-mesh" / "peers.json")
+    if mesh.get("self"):
+        return str(mesh["self"]).strip()
+    return socket.gethostname().split(".")[0].lower() or ("studio-mac" if my_os == "macos" else "desk-pc")
+
+
+def resolve_primary_peer(cfg: Dict[str, Any]) -> Tuple[str, str]:
+    env_url = os.environ.get("DESKLUX_PEER_URL", "").strip().rstrip("/")
+    env_name = os.environ.get("DESKLUX_PEER_NAME", "").strip()
+    if env_url:
+        return (env_name or "peer-host", env_url)
+
+    my_os = host_os_key()
+    target_os = "windows" if my_os == "macos" else "macos"
+    for p in cfg.get("peers") or []:
+        if not isinstance(p, dict) or not p.get("enabled", True):
+            continue
+        if str(p.get("os", "")).lower() == target_os and p.get("url"):
+            return (str(p.get("name") or f"{target_os}-peer").strip(), str(p["url"]).strip().rstrip("/"))
+
+    for p in cfg.get("peers") or []:
+        if not isinstance(p, dict) or not p.get("enabled", True):
+            continue
+        if str(p.get("os", "")).lower() != my_os and p.get("url"):
+            return (str(p.get("name") or "peer-host").strip(), str(p["url"]).strip().rstrip("/"))
+
+    if cfg.get("peerUrl"):
+        return (str(cfg.get("peerName") or "peer-host").strip(), str(cfg["peerUrl"]).strip().rstrip("/"))
+
+    mesh = _read_json_safe(Path.home() / ".config" / "antigravity-mesh" / "peers.json")
+    self_name = str(mesh.get("self") or "").lower()
+    peers = mesh.get("peers") or {}
+    if isinstance(peers, dict):
+        for name, info in peers.items():
+            if name.lower() == self_name or not isinstance(info, dict):
+                continue
+            if str(info.get("os", "")).lower() == target_os and info.get("url"):
+                return (name, str(info["url"]).strip().rstrip("/"))
+
+    return (str(cfg.get("peerName") or f"{target_os}-peer").strip(), "")
+
+
+def effective_max_nits(cfg: Dict[str, Any]) -> float:
+    if cfg.get("lockToSwiftMax"):
+        return float(cfg.get("displays", {}).get("swift", {}).get("maxSdrNits", 265))
+    return 500.0
+
+
+def clamp_target_nits(cfg: Dict[str, Any], nits: float) -> float:
+    return max(15.0, min(effective_max_nits(cfg), round(float(nits))))
+
+
+def interp_forward(curve: List[List[float]], x: float) -> float:
+    pts = sorted([(float(p[0]), float(p[1])) for p in curve if isinstance(p, (list, tuple)) and len(p) >= 2], key=lambda t: t[0])
+    if not pts:
+        return 50.0
+    if x <= pts[0][0]:
+        return pts[0][1]
+    if x >= pts[-1][0]:
+        return pts[-1][1]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        if x0 <= x <= x1:
+            t = (x - x0) / (x1 - x0) if (x1 - x0) > 1e-6 else 0.0
+            return y0 + t * (y1 - y0)
+    return pts[-1][1]
+
+
+def interp_inverse(curve: List[List[float]], y: float) -> float:
+    pts = sorted([(float(p[0]), float(p[1])) for p in curve if isinstance(p, (list, tuple)) and len(p) >= 2], key=lambda t: t[1])
+    if not pts:
+        return 200.0
+    if y <= pts[0][1]:
+        return pts[0][0]
+    if y >= pts[-1][1]:
+        return pts[-1][0]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        if y0 <= y <= y1:
+            t = (y - y0) / (y1 - y0) if (y1 - y0) > 1e-6 else 0.0
+            return x0 + t * (x1 - x0)
+    return pts[-1][0]
+
+
+def nits_to_legion_wmi(cfg: Dict[str, Any], nits: float) -> int:
+    leg = cfg.get("displays", {}).get("legion", {})
+    raw = interp_forward(leg.get("wmiCurve") or DEFAULT_CONFIG["displays"]["legion"]["wmiCurve"], nits)
+    val = int(round(raw + int(leg.get("trimOffset", 0))))
+    return max(0, min(100, val))
+
+
+def legion_wmi_to_nits(cfg: Dict[str, Any], wmi: int) -> float:
+    leg = cfg.get("displays", {}).get("legion", {})
+    adj = float(wmi) - float(leg.get("trimOffset", 0))
+    return round(interp_inverse(leg.get("wmiCurve") or DEFAULT_CONFIG["displays"]["legion"]["wmiCurve"], adj), 1)
+
+
+def nits_to_swift_sdr_pct(cfg: Dict[str, Any], nits: float) -> int:
+    sw = cfg.get("displays", {}).get("swift", {})
+    capped = max(15.0, min(float(sw.get("maxSdrNits", 265)), nits))
+    return max(0, min(100, int(round(interp_forward(sw.get("sdrCurve") or DEFAULT_CONFIG["displays"]["swift"]["sdrCurve"], capped)))))
+
+
+def swift_sdr_pct_to_nits(cfg: Dict[str, Any], pct: float) -> float:
+    sw = cfg.get("displays", {}).get("swift", {})
+    return round(interp_inverse(sw.get("sdrCurve") or DEFAULT_CONFIG["displays"]["swift"]["sdrCurve"], pct), 1)
+
+
+def nits_to_retina_nits(cfg: Dict[str, Any], nits: float) -> float:
+    ret = cfg.get("displays", {}).get("retina", {})
+    scale = float(ret.get("nitsScale", 1.0))
+    offset = float(ret.get("nitsOffset", 0.0))
+    min_n = float(ret.get("minNits", 15.0))
+    max_n = float(ret.get("maxNits", 500.0))
+    return round(max(min_n, min(max_n, nits * scale + offset)), 1)
+
+
+def step_nits(cfg: Dict[str, Any], cur: float, delta: int) -> float:
+    if delta == 0:
+        return clamp_target_nits(cfg, cur)
+    lim = effective_max_nits(cfg) + 0.5
+    steps = sorted(float(s) for s in (cfg.get("nitsSteps") or DEFAULT_CONFIG["nitsSteps"]) if float(s) <= lim)
+    if not steps:
+        return clamp_target_nits(cfg, cur)
+    if delta > 0:
+        cand = [i for i, s in enumerate(steps) if s > cur + 2.0]
+        if not cand:
+            return steps[-1]
+        return steps[min(len(steps) - 1, cand[0] + delta - 1)]
+    cand = [i for i, s in enumerate(steps) if s < cur - 2.0]
+    if not cand:
+        return steps[0]
+    return steps[max(0, cand[-1] + delta + 1)]
+
+
+def all_presets(cfg: Dict[str, Any]) -> Dict[str, float]:
+    out = dict(BUILT_IN_PRESETS)
+    for k, v in (cfg.get("presets") or {}).items():
+        try:
+            out[str(k).lower()] = float(v)
+        except Exception:
+            pass
+    return out
+
+
+def resolve_active_schedule_entry(schedule: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    entries = schedule.get("entries") or []
+    if not entries:
+        return None
+    sorted_entries = sorted([e for e in entries if isinstance(e, dict) and e.get("time")], key=lambda e: str(e["time"]))
+    if not sorted_entries:
+        return None
+    now_hm = datetime.datetime.now().strftime("%H:%M")
+    active = None
+    for e in sorted_entries:
+        if str(e["time"]) <= now_hm:
+            active = e
+    return active or sorted_entries[-1]
+
+
+# ---------------------------------------------------------------------------
+# Hardware & Peer Backends (Pure Stdlib, Cross-Platform, Safe in Headless CI)
+# ---------------------------------------------------------------------------
+
+def _no_hardware() -> bool:
+    return os.environ.get("DESKLUX_NO_HARDWARE", "").strip() == "1"
+
+
+def _find_local_cli() -> Optional[Path]:
+    if _no_hardware():
+        return None
+    sys_os = host_os_key()
+    if sys_os == "windows":
+        candidates = [
+            REPO_ROOT / "windows" / "DeskLuxWin" / "publish" / "DeskLuxWin.exe",
+            REPO_ROOT / "windows" / "DeskLuxWin" / "bin" / "Release" / "net8.0-windows" / "DeskLuxWin.exe",
+            Path.home() / ".local" / "bin" / "DeskLuxWin.exe",
+        ]
+        for c in candidates:
+            if c.exists():
+                return c
+        found = shutil.which("DeskLuxWin.exe")
+        return Path(found) if found else None
+    if sys_os == "macos":
+        app_bin = Path("/Applications/DeskLux.app/Contents/MacOS/DeskLux")
+        if app_bin.exists() and os.access(app_bin, os.X_OK):
+            return app_bin
+        cli = Path.home() / ".local" / "bin" / "desk-brightness"
+        if cli.exists() and os.access(cli, os.X_OK):
+            return cli
+    return None
+
+
+def _bd_http(path: str, timeout: float = 0.8) -> Tuple[bool, str]:
+    if _no_hardware() or host_os_key() != "macos":
+        return False, "not_macos"
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:55777/{path}", timeout=timeout) as resp:
+            txt = resp.read().decode("utf-8", errors="replace").strip()
+            if "Failed." in txt:
+                return False, txt
+            return True, txt
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _run_local_cli(args: List[str], timeout: float = 6.0) -> Tuple[bool, str, str]:
+    cli = _find_local_cli()
+    if cli is None:
+        return False, "", "local_cli_not_found"
+    try:
+        res = subprocess.run(
+            [str(cli), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "DESKLUX_CONFIG_PATH": str(get_config_path())},
+        )
+        return res.returncode == 0, (res.stdout or "").strip(), (res.stderr or "").strip()
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+def _ping_peer_mesh(url: str, timeout: float = 2.0) -> Tuple[bool, int, str]:
+    if _no_hardware():
+        return False, 0, "hardware_disabled"
+    if not url:
+        return False, 0, "peer_not_configured"
+    t0 = time.monotonic()
+    token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip()
+    if not token:
+        tok_path = Path.home() / ".config" / "antigravity-mesh" / "token"
+        if tok_path.exists():
+            try:
+                token = tok_path.read_text(encoding="utf-8").strip()
+            except Exception:
+                token = ""
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/v1/health",
+        headers={"Authorization": f"Bearer {token}"} if token else {},
+        method="GET",
+    )
+    try:
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            ms = int((time.monotonic() - t0) * 1000)
+            return 200 <= resp.status < 300, ms, f"HTTP {resp.status}"
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        return False, ms, str(exc)
+
+
+def _query_local_hardware_state(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    my_os = host_os_key()
+    if _no_hardware():
+        return {
+            "backend": "config_only",
+            "wmi_percent": nits_to_legion_wmi(cfg, float(cfg["targetNits"])),
+            "swift_percent": nits_to_swift_sdr_pct(cfg, float(cfg["targetNits"])),
+            "retina_nits": nits_to_retina_nits(cfg, float(cfg["targetNits"])),
+        }
+
+    if my_os == "macos":
+        r_name = urllib.parse.quote(cfg["displays"]["retina"].get("macName", "Retina"))
+        s_name = urllib.parse.quote(cfg["displays"]["swift"].get("macName", "Swift"))
+        ok_rn, rn = _bd_http(f"get?name={r_name}&brightnessNits")
+        ok_rb, rb = _bd_http(f"get?name={r_name}&brightness")
+        ok_sb, sb = _bd_http(f"get?name={s_name}&brightness")
+        ok_sh, sh = _bd_http(f"get?name={s_name}&hdr")
+
+        def pf(ok: bool, s: str) -> Optional[float]:
+            if not ok:
+                return None
+            try:
+                return round(float(s), 3)
+            except Exception:
+                return None
+
+        return {
+            "backend": "betterdisplay_loopback" if (ok_rn or ok_rb or ok_sb) else "config_only",
+            "retina_present": ok_rn or ok_rb,
+            "retina_nits": pf(ok_rn, rn),
+            "retina_percent": round(pf(ok_rb, rb) * 100.0, 1) if pf(ok_rb, rb) is not None else None,
+            "swift_present": ok_sb,
+            "swift_percent": round(pf(ok_sb, sb) * 100.0, 1) if pf(ok_sb, sb) is not None else None,
+            "swift_hdr": ok_sh and sh.lower() in ("on", "1", "true"),
+        }
+
+    if my_os == "windows":
+        ok, out, _ = _run_local_cli(["status", "--local", "--json"], timeout=5.0)
+        if ok and out.startswith("{"):
+            try:
+                parsed = json.loads(out)
+                return {"backend": "deskluxwin_cli", "cli_status": parsed}
+            except Exception:
+                pass
+    return {"backend": "config_only"}
+
+
+def _apply_local_brightness(
+    cfg: Dict[str, Any],
+    target_nits: float,
+    only_display: Optional[str] = None,
+    include_peer: bool = True,
+    show_osd: bool = False,
+) -> Dict[str, Any]:
+    my_os = host_os_key()
+    clamped = clamp_target_nits(cfg, target_nits)
+    est = {
+        "target_nits": clamped,
+        "swift_sdr_percent": nits_to_swift_sdr_pct(cfg, clamped),
+        "legion_wmi_percent": nits_to_legion_wmi(cfg, clamped),
+        "retina_nits": nits_to_retina_nits(cfg, clamped),
+    }
+
+    if _no_hardware():
+        return {"backend": "config_only", "applied": True, **est}
+
+    if my_os == "windows":
+        cli_args = ["set", str(int(round(clamped))), "--json"]
+        if not include_peer:
+            cli_args.append("--local")
+        if only_display:
+            cli_args.extend(["--display", only_display])
+        if show_osd:
+            cli_args.append("--osd")
+        ok, out, err = _run_local_cli(cli_args, timeout=8.0)
+        if ok:
+            try:
+                return {"backend": "deskluxwin_cli", "applied": True, "cli_result": json.loads(out), **est}
+            except Exception:
+                return {"backend": "deskluxwin_cli", "applied": True, "stdout": out, **est}
+        return {"backend": "config_fallback", "applied": True, "cli_note": err, **est}
+
+    if my_os == "macos":
+        r_name = urllib.parse.quote(cfg["displays"]["retina"].get("macName", "Retina"))
+        s_name = urllib.parse.quote(cfg["displays"]["swift"].get("macName", "Swift"))
+        ret_ok = None
+        sw_ok = None
+        if not only_display or only_display == "retina":
+            ret_ok, _ = _bd_http(f"set?name={r_name}&brightnessNits={est['retina_nits']:.1f}")
+        if not only_display or only_display == "swift":
+            chk, _ = _bd_http(f"get?name={s_name}&brightness")
+            if chk:
+                sw_ok, _ = _bd_http(f"set?name={s_name}&brightness={est['swift_sdr_percent'] / 100.0:.3f}")
+        return {"backend": "betterdisplay_loopback", "applied": True, "retina_ok": ret_ok, "swift_ok": sw_ok, **est}
+
+    return {"backend": "config_only", "applied": True, **est}
+
+
+# ---------------------------------------------------------------------------
+# DeskLux Agent Core (10 Tools, 4 Resources, 3 Prompts, OpenAPI, Manifest)
+# ---------------------------------------------------------------------------
+
+def _tool_def(
+    name: str,
+    title: str,
+    description: str,
+    properties: Dict[str, Any],
+    required: Optional[List[str]] = None,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = True,
+    open_world: bool = False,
+) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": open_world,
+        },
+    }
+
+
+TOOLS_LIST: List[Dict[str, Any]] = [
+    _tool_def(
+        "desklux_status",
+        "Get Unified Desk Display Status",
+        "Read live brightness (nits & %), HDR/DDC/WMI/BetterDisplay link health, power state, peer RTT, sync mode, schedule, and safety guardrails.",
+        {"refresh": {"type": "boolean"}, "include_peer": {"type": "boolean"}},
+        read_only=True,
+    ),
+    _tool_def(
+        "desklux_brightness",
+        "Control Display Brightness (Nits / % / Ramp / Match)",
+        "Get, set_nits, set_percent, step, smoothly ramp, or match_all luminance across all displays or a specific display (swift, retina, legion), enforcing agent_min_nits/agent_max_nits unless force=true.",
+        {
+            "action": {"type": "string", "enum": ["get", "set_nits", "set_percent", "step", "ramp", "match_all"]},
+            "target": {"type": "string", "description": "all | swift | retina | legion | local | peer"},
+            "nits": {"type": "number"},
+            "percent": {"type": "number"},
+            "delta": {"type": "integer"},
+            "nits_delta": {"type": "number"},
+            "duration_ms": {"type": "integer"},
+            "steps": {"type": "integer"},
+            "include_peer": {"type": "boolean"},
+            "show_osd": {"type": "boolean"},
+            "force": {"type": "boolean"},
+        },
+        required=["action"],
+        idempotent=False,
+    ),
+    _tool_def(
+        "desklux_preset",
+        "Apply or Manage Lighting Presets",
+        "Apply 1-call lighting presets (daylight, studio, evening, night_oled, darkroom, match, bright, max, custom) or list/save/delete custom presets.",
+        {
+            "action": {"type": "string", "enum": ["apply", "list", "save", "delete"]},
+            "preset": {"type": "string"},
+            "nits": {"type": "number"},
+            "lock_to_swift_max": {"type": "boolean"},
+            "include_peer": {"type": "boolean"},
+            "show_osd": {"type": "boolean"},
+            "force": {"type": "boolean"},
+        },
+    ),
+    _tool_def(
+        "desklux_display_power",
+        "Control Display Power & Keep-Awake Sleep",
+        "Inspect guard status, turn off displays while keeping machines awake (displays_off_awake), run full desk_off (with optional Sonos mute), or wake displays (displays_wake) across local, peer, or all hosts.",
+        {
+            "action": {"type": "string", "enum": ["status", "displays_off_awake", "displays_wake", "desk_off"]},
+            "scope": {"type": "string", "enum": ["all", "local", "peer"]},
+            "mute_sonos": {"type": "boolean"},
+            "lock": {"type": "boolean"},
+            "delay_ms": {"type": "integer"},
+            "dry_run": {"type": "boolean"},
+        },
+        required=["action"],
+        destructive=True,
+        idempotent=False,
+    ),
+    _tool_def(
+        "desklux_calibration",
+        "Inspect & Update Nits Calibration Curves",
+        "Read, upsert anchor points, replace curves, adjust Retina scale or Legion trim, reset defaults, or push calibration config to peer.",
+        {
+            "action": {"type": "string", "enum": ["get", "upsert_anchor", "set_curve", "set_trim", "reset", "push_to_peer"]},
+            "display": {"type": "string", "enum": ["swift", "legion", "retina", "all"]},
+            "reference_nits": {"type": "number"},
+            "raw_value": {"type": "number"},
+            "legion_wmi": {"type": "integer"},
+            "swift_sdr_percent": {"type": "integer"},
+            "retina_measured_nits": {"type": "number"},
+            "curve": {"type": "array"},
+            "nits_scale": {"type": "number"},
+            "nits_offset": {"type": "number"},
+            "trim_offset": {"type": "integer"},
+            "push_to_peer": {"type": "boolean"},
+        },
+        required=["action"],
+    ),
+    _tool_def(
+        "desklux_peers",
+        "Manage Peer Workstations & Mesh Routes",
+        "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+        {
+            "action": {"type": "string", "enum": ["list", "ping", "upsert", "remove"]},
+            "name": {"type": "string"},
+            "os": {"type": "string", "enum": ["macos", "windows", "linux"]},
+            "url": {"type": "string"},
+            "tailscale_ip": {"type": "string"},
+            "enabled": {"type": "boolean"},
+        },
+        required=["action"],
+        open_world=True,
+    ),
+    _tool_def(
+        "desklux_sync",
+        "Control Multi-Display & Cross-Peer Sync",
+        "Trigger immediate brightness synchronization, toggle automatic peer sync, configure primary luminance source, or push config to peer.",
+        {
+            "action": {"type": "string", "enum": ["trigger_sync", "enable_auto_sync", "disable_auto_sync", "set_primary_source", "push_config"]},
+            "source": {"type": "string", "enum": ["auto", "local", "swift", "retina", "legion", "peer"]},
+            "nits": {"type": "number"},
+            "show_osd": {"type": "boolean"},
+            "force": {"type": "boolean"},
+        },
+        required=["action"],
+    ),
+    _tool_def(
+        "desklux_schedule",
+        "Inspect & Configure Brightness Schedules",
+        "Read, update, enable, disable, clear, or immediately apply circadian/time-of-day brightness schedules.",
+        {
+            "action": {"type": "string", "enum": ["get", "set", "enable", "disable", "apply_now", "clear"]},
+            "enabled": {"type": "boolean"},
+            "mode": {"type": "string", "enum": ["time_of_day", "circadian"]},
+            "entries": {"type": "array"},
+            "force": {"type": "boolean"},
+        },
+        required=["action"],
+    ),
+    _tool_def(
+        "desklux_config",
+        "Read or Update Sanitized Configuration & Guardrails",
+        "Inspect current configuration (with tokens redacted) or update whitelisted preferences and AI agent safety bounds.",
+        {
+            "action": {"type": "string", "enum": ["get", "set"]},
+            "updates": {"type": "object"},
+        },
+        required=["action"],
+    ),
+    _tool_def(
+        "desklux_diagnostics",
+        "Run Non-Destructive Display & Mesh Diagnostics",
+        "Verify display control backends (CCD/HDR, DDC/CI, WMI, BetterDisplay), peer reachability, power helpers, and config validity.",
+        {"check_peer": {"type": "boolean"}},
+        read_only=True,
+    ),
+]
+
+RESOURCES_LIST: List[Dict[str, Any]] = [
+    {"uri": "desklux://status", "name": "Live Unified Desk Display Status", "mimeType": "application/json"},
+    {"uri": "desklux://displays", "name": "Connected Displays & Hardware Capabilities", "mimeType": "application/json"},
+    {"uri": "desklux://calibration", "name": "Per-Display Nits Calibration Curves", "mimeType": "application/json"},
+    {"uri": "desklux://config", "name": "Sanitized Configuration (Tokens Redacted)", "mimeType": "application/json"},
+]
+
+PROMPTS_LIST: List[Dict[str, Any]] = [
+    {
+        "name": "match-desk-lighting",
+        "description": "Inspect all connected local & peer displays and synchronize them to matching calibrated nits.",
+        "arguments": [{"name": "target_nits", "required": False}],
+    },
+    {
+        "name": "oled-night-mode",
+        "description": "Engage comfortable low-glare OLED night mode across all displays and verify safety bounds.",
+        "arguments": [{"name": "nits", "required": False}],
+    },
+    {
+        "name": "calibrate-displays",
+        "description": "Guided multi-display visual luminance anchor calibration and cross-peer curve sync.",
+        "arguments": [{"name": "anchor_nits", "required": False}],
+    },
+]
+
+
+class DeskLuxAgentCore:
+    def __init__(self, port: int = DEFAULT_PORT) -> None:
+        self.port = port
+        self.session_id = f"desklux-py-{uuid.uuid4().hex[:12]}"
+        self._sse_lock = threading.Lock()
+        self._sse_queues: List["queue.Queue[Tuple[str, str]]"] = []
+
+    def subscribe_sse(self) -> "queue.Queue[Tuple[str, str]]":
+        q: "queue.Queue[Tuple[str, str]]" = queue.Queue(maxsize=32)
+        with self._sse_lock:
+            self._sse_queues.append(q)
+        return q
+
+    def unsubscribe_sse(self, q: "queue.Queue[Tuple[str, str]]") -> None:
+        with self._sse_lock:
+            if q in self._sse_queues:
+                self._sse_queues.remove(q)
+
+    def broadcast_sse(self, event_name: str = "status") -> None:
+        data = json.dumps(self.build_sse_status(), separators=(",", ":"))
+        with self._sse_lock:
+            for q in list(self._sse_queues):
+                try:
+                    q.put_nowait((event_name, data))
+                except queue.Full:
+                    pass
+
+    def build_sse_status(self) -> Dict[str, Any]:
+        cfg = load_config()
+        local_host = resolve_local_host(cfg)
+        peer_host, peer_url = resolve_primary_peer(cfg)
+        t_nits = float(cfg["targetNits"])
+        return {
+            "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "platform": host_os_key(),
+            "version": SERVER_VERSION,
+            "local_host": local_host,
+            "peer_host": peer_host,
+            "peer_configured": bool(peer_url),
+            "target_nits": t_nits,
+            "effective_max_nits": effective_max_nits(cfg),
+            "lock_to_swift_max": bool(cfg.get("lockToSwiftMax")),
+            "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True)),
+            "sync_peer": bool(cfg.get("syncPeer", True)),
+            "primary_source": cfg.get("primarySource", "auto"),
+            "agent_safety": {
+                "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
+                "min_nits": cfg["agentMinNits"],
+                "max_nits": cfg["agentMaxNits"],
+                "allow_display_power": bool(cfg.get("agentAllowDisplayPower", True)),
+                "allow_lock": bool(cfg.get("agentAllowLock", False)),
+            },
+        }
+
+    def build_unified_status(self, refresh: bool = True, include_peer: bool = True) -> Dict[str, Any]:
+        cfg = load_config()
+        local_host = resolve_local_host(cfg)
+        peer_host, peer_url = resolve_primary_peer(cfg)
+        hw = _query_local_hardware_state(cfg) if refresh else {"backend": "cached"}
+        peer_online, peer_rtt, peer_detail = (False, 0, "skipped")
+        if include_peer and peer_url:
+            peer_online, peer_rtt, peer_detail = _ping_peer_mesh(peer_url)
+        t_nits = float(cfg["targetNits"])
+        return {
+            "ok": True,
+            "platform": host_os_key(),
+            "runtime": "python-stdlib",
+            "version": SERVER_VERSION,
+            "local_host": local_host,
+            "peer_host": peer_host,
+            "target_nits": t_nits,
+            "effective_max_nits": effective_max_nits(cfg),
+            "lock_to_swift_max": bool(cfg.get("lockToSwiftMax")),
+            "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True)),
+            "sync_peer": bool(cfg.get("syncPeer", True)),
+            "primary_source": cfg.get("primarySource", "auto"),
+            "hardware": hw,
+            "displays": {
+                "swift": {
+                    "label": cfg["displays"]["swift"]["label"],
+                    "estimated_nits": min(t_nits, float(cfg["displays"]["swift"]["maxSdrNits"])),
+                    "sdr_percent": nits_to_swift_sdr_pct(cfg, t_nits),
+                },
+                "legion": {
+                    "label": cfg["displays"]["legion"]["label"],
+                    "estimated_nits": t_nits,
+                    "wmi_percent": nits_to_legion_wmi(cfg, t_nits),
+                },
+                "retina": {
+                    "label": cfg["displays"]["retina"]["label"],
+                    "nits": nits_to_retina_nits(cfg, t_nits),
+                },
+            },
+            "peer": {
+                "name": peer_host,
+                "url": peer_url,
+                "configured": bool(peer_url),
+                "online": peer_online,
+                "rtt_ms": peer_rtt,
+                "detail": peer_detail,
+            },
+            "schedule": cfg["schedule"],
+            "agent_safety": {
+                "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
+                "port": self.port,
+                "min_nits": cfg["agentMinNits"],
+                "max_nits": cfg["agentMaxNits"],
+                "allow_display_power": bool(cfg.get("agentAllowDisplayPower", True)),
+                "allow_lock": bool(cfg.get("agentAllowLock", False)),
+            },
+        }
+
+    def build_displays_snapshot(self, include_peer: bool = True) -> Dict[str, Any]:
+        st = self.build_unified_status(refresh=True, include_peer=include_peer)
+        return {
+            "ok": True,
+            "local_host": st["local_host"],
+            "peer_host": st["peer_host"],
+            "displays": st["displays"],
+            "hardware": st["hardware"],
+            "peer": st["peer"],
+        }
+
+    def build_calibration_snapshot(self) -> Dict[str, Any]:
+        cfg = load_config()
+        return {
+            "ok": True,
+            "target_nits": cfg["targetNits"],
+            "effective_max_nits": effective_max_nits(cfg),
+            "nits_steps": cfg["nitsSteps"],
+            "swift": cfg["displays"]["swift"],
+            "legion": cfg["displays"]["legion"],
+            "retina": cfg["displays"]["retina"],
+        }
+
+    def build_agent_manifest(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        base = f"http://127.0.0.1:{self.port}"
+        return {
+            "name": "desklux",
+            "title": "DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite",
+            "version": SERVER_VERSION,
+            "platform": host_os_key(),
+            "protocol": "mcp-streamable-http",
+            "endpoints": {
+                "mcp": f"{base}/mcp",
+                "openapi": f"{base}/openapi.json",
+                "status": f"{base}/api/v1/status",
+                "displays": f"{base}/api/v1/displays",
+                "calibration": f"{base}/api/v1/calibration",
+                "config": f"{base}/api/v1/config",
+                "diagnostics": f"{base}/api/v1/diagnostics",
+                "events_sse": f"{base}/api/v1/events",
+                "tool_invoke": f"{base}/api/v1/tool/{{name}}",
+            },
+            "capabilities": {
+                "tools": len(TOOLS_LIST),
+                "resources": len(RESOURCES_LIST),
+                "prompts": len(PROMPTS_LIST),
+                "sse": True,
+                "stdio_cli": "python3 mcp/desklux_mcp.py",
+            },
+            "security": {
+                "loopback_only_default": True,
+                "browser_origin_rejected": True,
+                "bearer_token_configured": bool(effective_remote_token(cfg)),
+                "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
+                "agent_min_nits": cfg["agentMinNits"],
+                "agent_max_nits": cfg["agentMaxNits"],
+                "agent_allow_display_power": bool(cfg.get("agentAllowDisplayPower", True)),
+                "agent_allow_lock": bool(cfg.get("agentAllowLock", False)),
+            },
+        }
+
+    def build_openapi(self) -> Dict[str, Any]:
+        return {
+            "openapi": "3.1.0",
+            "info": {
+                "title": "DeskLux Local AI Agent & Control API",
+                "version": SERVER_VERSION,
+                "description": "Zero-cloud local HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power.",
+            },
+            "servers": [{"url": f"http://127.0.0.1:{self.port}"}],
+            "paths": {
+                "/mcp": {
+                    "post": {"summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"},
+                    "get": {"summary": "MCP transport metadata"},
+                    "delete": {"summary": "Close MCP session"},
+                },
+                "/.well-known/agent.json": {"get": {"summary": "Machine-readable AI agent discovery manifest"}},
+                "/openapi.json": {"get": {"summary": "OpenAPI 3.1.0 specification"}},
+                "/api/v1/status": {"get": {"summary": "Unified live status across all local and peer displays"}},
+                "/api/v1/displays": {"get": {"summary": "Connected displays and hardware capabilities"}},
+                "/api/v1/calibration": {
+                    "get": {"summary": "Per-display calibration curves and trim offsets"},
+                    "post": {"summary": "Update or reset calibration curves"},
+                },
+                "/api/v1/config": {
+                    "get": {"summary": "Sanitized configuration (tokens redacted)"},
+                    "post": {"summary": "Update preferences and safety guardrails"},
+                },
+                "/api/v1/diagnostics": {"get": {"summary": "Run non-destructive hardware and peer diagnostics"}},
+                "/api/v1/events": {"get": {"summary": "Server-Sent Events (SSE) real-time status stream"}},
+                "/api/v1/brightness": {"post": {"summary": "Control luminance (get/set_nits/set_percent/step/ramp/match_all)"}},
+                "/api/v1/preset": {"post": {"summary": "Apply, list, save, or delete lighting presets"}},
+                "/api/v1/power": {"post": {"summary": "Control keep-awake display sleep, desk-off, and wake"}},
+                "/api/v1/peers": {"post": {"summary": "List, ping, upsert, or remove peer workstations"}},
+                "/api/v1/sync": {"post": {"summary": "Trigger sync, toggle auto-sync, set primary source, or push config"}},
+                "/api/v1/schedule": {"post": {"summary": "Read or update time-of-day/circadian schedules"}},
+                "/api/v1/tool/{name}": {"post": {"summary": "Direct REST invocation of any DeskLux MCP tool by name"}},
+            },
+        }
+
+    def _check_nits_bounds(self, cfg: Dict[str, Any], nits: float, force: bool) -> Optional[Dict[str, Any]]:
+        if force:
+            return None
+        lo, hi = float(cfg["agentMinNits"]), float(cfg["agentMaxNits"])
+        if nits < lo or nits > hi:
+            return {
+                "ok": False,
+                "error": "nits_out_of_agent_bounds",
+                "requested_nits": nits,
+                "agent_min_nits": lo,
+                "agent_max_nits": hi,
+                "hint": "Pass force=true only if the user explicitly requested brightness outside the safety bounds, or update agent_min_nits/agent_max_nits via desklux_config.",
+            }
+        return None
+
+    @staticmethod
+    def _normalize_target(raw: str) -> Optional[str]:
+        s = raw.strip().lower()
+        if s in ("", "all", "*"):
+            return None
+        if s in ("swift", "pg32ucdp", "asus", "external"):
+            return "swift"
+        if s in ("legion", "laptop", "internal", "wmi"):
+            return "legion"
+        if s in ("retina", "mac", "xdr", "macbook"):
+            return "retina"
+        return s
+
+    # --- 10 Tools ---
+
+    def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        if name == "desklux_status":
+            return True, self.build_unified_status(
+                refresh=bool(args.get("refresh", True)),
+                include_peer=bool(args.get("include_peer", True)),
+            )
+        if name == "desklux_brightness":
+            return self._exec_brightness(args)
+        if name == "desklux_preset":
+            return self._exec_preset(args)
+        if name == "desklux_display_power":
+            return self._exec_display_power(args)
+        if name == "desklux_calibration":
+            return self._exec_calibration(args)
+        if name == "desklux_peers":
+            return self._exec_peers(args)
+        if name == "desklux_sync":
+            return self._exec_sync(args)
+        if name == "desklux_schedule":
+            return self._exec_schedule(args)
+        if name == "desklux_config":
+            return self._exec_config(args)
+        if name == "desklux_diagnostics":
+            return self._exec_diagnostics(args)
+        return False, {"ok": False, "error": "unknown_tool", "tool": name}
+
+    def _exec_brightness(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "get").strip().lower()
+        raw_target = str(args.get("target") or "all").strip().lower()
+        include_peer = bool(args.get("include_peer", True))
+        show_osd = bool(args.get("show_osd", False))
+        force = bool(args.get("force", False))
+
+        if raw_target == "local":
+            include_peer = False
+        only_disp = None if raw_target in ("all", "local", "peer") else self._normalize_target(raw_target)
+        if raw_target == "peer":
+            only_disp = "legion" if host_os_key() == "macos" else "retina"
+
+        if action == "get":
+            return True, self.build_unified_status(refresh=True, include_peer=include_peer)
+
+        if action == "match_all":
+            res = _apply_local_brightness(cfg, float(cfg["targetNits"]), only_display=None, include_peer=include_peer, show_osd=show_osd)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "match_all", "result": res}
+
+        if action == "set_nits":
+            if args.get("nits") is None:
+                return False, {"ok": False, "error": "missing_nits"}
+            req_nits = float(args["nits"])
+            err = self._check_nits_bounds(cfg, req_nits, force)
+            if err:
+                return False, err
+            clamped = clamp_target_nits(cfg, req_nits)
+            if only_disp is None:
+                cfg["targetNits"] = int(round(clamped))
+                save_config(cfg)
+            res = _apply_local_brightness(cfg, clamped, only_display=only_disp, include_peer=include_peer, show_osd=show_osd)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "set_nits", "target": raw_target, "result": res}
+
+        if action == "set_percent":
+            if args.get("percent") is None:
+                return False, {"ok": False, "error": "missing_percent"}
+            pct = max(0.0, min(100.0, float(args["percent"])))
+            if only_disp == "legion":
+                mapped = legion_wmi_to_nits(cfg, int(round(pct)))
+            elif only_disp == "swift":
+                mapped = swift_sdr_pct_to_nits(cfg, pct)
+            else:
+                mapped = round(15.0 + (pct / 100.0) * (effective_max_nits(cfg) - 15.0))
+            err = self._check_nits_bounds(cfg, mapped, force)
+            if err:
+                return False, err
+            if only_disp is None:
+                cfg["targetNits"] = int(round(clamp_target_nits(cfg, mapped)))
+                save_config(cfg)
+            res = _apply_local_brightness(cfg, mapped, only_display=only_disp, include_peer=include_peer, show_osd=show_osd)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "set_percent", "target": raw_target, "percent": pct, "mapped_nits": mapped, "result": res}
+
+        if action == "step":
+            if args.get("nits_delta") is not None:
+                next_n = clamp_target_nits(cfg, float(cfg["targetNits"]) + float(args["nits_delta"]))
+            else:
+                delta = int(args.get("delta", 1))
+                next_n = step_nits(cfg, float(cfg["targetNits"]), delta)
+            err = self._check_nits_bounds(cfg, next_n, force)
+            if err:
+                return False, err
+            if only_disp is None:
+                cfg["targetNits"] = int(round(next_n))
+                save_config(cfg)
+            res = _apply_local_brightness(cfg, next_n, only_display=only_disp, include_peer=include_peer, show_osd=show_osd)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "step", "next_nits": next_n, "result": res}
+
+        if action == "ramp":
+            target_nits = args.get("nits")
+            if target_nits is None and args.get("percent") is not None:
+                pct = max(0.0, min(100.0, float(args["percent"])))
+                target_nits = round(15.0 + (pct / 100.0) * (effective_max_nits(cfg) - 15.0))
+            if target_nits is None:
+                return False, {"ok": False, "error": "missing_nits_or_percent"}
+            clamped = clamp_target_nits(cfg, float(target_nits))
+            err = self._check_nits_bounds(cfg, clamped, force)
+            if err:
+                return False, err
+            duration_ms = max(100, min(5000, int(args.get("duration_ms", 400))))
+            steps = max(2, min(20, int(args.get("steps", 4))))
+            start_n = float(cfg["targetNits"])
+            delay_s = 0.0 if _no_hardware() else max(0.02, (duration_ms / 1000.0) / steps)
+            last_res: Dict[str, Any] = {}
+            for i in range(1, steps + 1):
+                cur = round(start_n + (clamped - start_n) * (i / steps))
+                is_last = i == steps
+                last_res = _apply_local_brightness(cfg, cur, only_display=only_disp, include_peer=include_peer and is_last, show_osd=show_osd and is_last)
+                if not is_last and delay_s > 0:
+                    time.sleep(delay_s)
+            if only_disp is None:
+                cfg["targetNits"] = int(round(clamped))
+                save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "ramp", "from_nits": start_n, "to_nits": clamped, "steps": steps, "duration_ms": duration_ms, "result": last_res}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_preset(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "apply").strip().lower()
+        preset_name = str(args.get("preset") or "").strip().lower()
+        include_peer = bool(args.get("include_peer", True))
+        show_osd = bool(args.get("show_osd", True))
+        force = bool(args.get("force", False))
+
+        if action == "list":
+            return True, {
+                "ok": True,
+                "presets": all_presets(cfg),
+                "configured_presets": cfg["presets"],
+                "built_in_presets": BUILT_IN_PRESETS,
+                "current_target_nits": cfg["targetNits"],
+            }
+
+        if action == "save":
+            if not preset_name:
+                return False, {"ok": False, "error": "missing_preset_name"}
+            if args.get("nits") is None:
+                return False, {"ok": False, "error": "missing_nits"}
+            clean = max(15.0, min(500.0, round(float(args["nits"]))))
+            cfg["presets"][preset_name] = int(clean)
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "save", "preset": preset_name, "nits": clean, "presets": all_presets(cfg)}
+
+        if action == "delete":
+            if not preset_name:
+                return False, {"ok": False, "error": "missing_preset_name"}
+            removed = preset_name in cfg["presets"]
+            if removed:
+                del cfg["presets"][preset_name]
+                save_config(cfg)
+                self.broadcast_sse("status")
+            return removed, {"ok": removed, "action": "delete", "preset": preset_name}
+
+        if action == "apply":
+            presets = all_presets(cfg)
+            if preset_name == "custom":
+                if args.get("nits") is None:
+                    return False, {"ok": False, "error": "missing_nits_for_custom_preset"}
+                target_n = max(15.0, min(500.0, round(float(args["nits"]))))
+            elif preset_name in presets:
+                target_n = presets[preset_name]
+            else:
+                return False, {"ok": False, "error": "unknown_preset", "preset": preset_name, "available": sorted(presets.keys())}
+            err = self._check_nits_bounds(cfg, target_n, force)
+            if err:
+                return False, err
+            if "lock_to_swift_max" in args and args["lock_to_swift_max"] is not None:
+                cfg["lockToSwiftMax"] = bool(args["lock_to_swift_max"])
+            clamped = clamp_target_nits(cfg, target_n)
+            cfg["targetNits"] = int(round(clamped))
+            save_config(cfg)
+            res = _apply_local_brightness(cfg, clamped, include_peer=include_peer, show_osd=show_osd)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "apply", "preset": preset_name, "target_nits": clamped, "result": res}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_display_power(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "status").strip().lower()
+        scope = str(args.get("scope") or "all").strip().lower()
+        dry_run = bool(args.get("dry_run", False))
+        lock_ws = bool(args.get("lock", False))
+        delay_ms = max(0, min(10000, int(args.get("delay_ms", 220))))
+
+        if action == "status":
+            return True, {
+                "ok": True,
+                "platform": host_os_key(),
+                "agent_allow_display_power": bool(cfg.get("agentAllowDisplayPower", True)),
+                "agent_allow_lock": bool(cfg.get("agentAllowLock", False)),
+            }
+
+        if not cfg.get("agentAllowDisplayPower", True) and not dry_run:
+            return False, {
+                "ok": False,
+                "error": "display_power_disabled_by_config",
+                "hint": "Set agentAllowDisplayPower=true in ~/.config/desk-brightness/config.json to allow AI agents to sleep/wake displays.",
+            }
+
+        if lock_ws and not cfg.get("agentAllowLock", False) and not dry_run:
+            return False, {
+                "ok": False,
+                "error": "workstation_lock_disabled_by_config",
+                "hint": "Set agentAllowLock=true in ~/.config/desk-brightness/config.json to allow AI agents to lock the workstation.",
+            }
+
+        if action == "displays_wake":
+            if dry_run or _no_hardware():
+                return True, {"ok": True, "action": action, "scope": scope, "dry_run": True}
+            cli_args = ["wake", "--json"]
+            if scope == "local":
+                cli_args.append("--local")
+            elif scope == "peer":
+                cli_args.append("--peer-only")
+            ok, out, err = _run_local_cli(cli_args, timeout=8.0)
+            self.broadcast_sse("status")
+            return ok, {"ok": ok, "action": action, "scope": scope, "stdout": out, "error": err or None}
+
+        if action in ("displays_off_awake", "desk_off"):
+            keep_awake = action == "displays_off_awake" or bool(args.get("keep_awake", False))
+            mute_sonos = bool(args.get("mute_sonos", action == "desk_off"))
+            if dry_run or _no_hardware():
+                return True, {
+                    "ok": True,
+                    "action": action,
+                    "scope": scope,
+                    "keep_awake": keep_awake,
+                    "mute_sonos": mute_sonos,
+                    "lock": lock_ws,
+                    "delay_ms": delay_ms,
+                    "dry_run": True,
+                }
+            if keep_awake and not mute_sonos and not lock_ws:
+                cli_args = ["displays-off", "--json"]
+                if scope == "local":
+                    cli_args.append("--local")
+                elif scope == "peer":
+                    cli_args.append("--peer-only")
+                ok, out, err = _run_local_cli(cli_args, timeout=8.0)
+                self.broadcast_sse("status")
+                return ok, {"ok": ok, "action": action, "scope": scope, "stdout": out, "error": err or None}
+
+            # Full desk-off script invocation
+            my_os = host_os_key()
+            if my_os == "windows":
+                script = REPO_ROOT / "windows" / "bin" / "desk-off.py"
+                cmd = [sys.executable, str(script), "--delay-ms", str(delay_ms)]
+                if scope == "local":
+                    cmd.append("--no-peer")
+                if keep_awake:
+                    cmd.append("--keep-awake")
+                if not mute_sonos:
+                    cmd.append("--no-sonos")
+                if lock_ws:
+                    cmd.append("--lock")
+            elif my_os == "macos":
+                script = REPO_ROOT / "macos" / "cli" / "desk-off"
+                cmd = [sys.executable, str(script)]
+                if scope == "local":
+                    cmd.append("--local")
+                if not mute_sonos:
+                    cmd.append("--no-sonos")
+                if lock_ws:
+                    cmd.append("--lock")
+            else:
+                return False, {"ok": False, "error": "desk_off_unsupported_on_linux"}
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+                self.broadcast_sse("status")
+                return res.returncode == 0, {"ok": res.returncode == 0, "action": action, "scope": scope, "stdout": res.stdout.strip(), "stderr": res.stderr.strip()}
+            except Exception as exc:
+                return False, {"ok": False, "error": str(exc)}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_calibration(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "get").strip().lower()
+        display = str(args.get("display") or "all").strip().lower()
+
+        if action == "get":
+            return True, self.build_calibration_snapshot()
+
+        if action == "reset":
+            if display in ("all", "swift"):
+                cfg["displays"]["swift"] = copy.deepcopy(DEFAULT_CONFIG["displays"]["swift"])
+            if display in ("all", "legion"):
+                cfg["displays"]["legion"] = copy.deepcopy(DEFAULT_CONFIG["displays"]["legion"])
+            if display in ("all", "retina"):
+                cfg["displays"]["retina"] = copy.deepcopy(DEFAULT_CONFIG["displays"]["retina"])
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "reset", "display": display, "calibration": self.build_calibration_snapshot()}
+
+        if action == "upsert_anchor":
+            ref_nits = float(args.get("reference_nits") if args.get("reference_nits") is not None else cfg["targetNits"])
+            leg_wmi = args.get("legion_wmi")
+            sw_sdr = args.get("swift_sdr_percent")
+            ret_n = args.get("retina_measured_nits")
+            raw_v = args.get("raw_value")
+            if raw_v is not None:
+                if display == "legion" and leg_wmi is None:
+                    leg_wmi = int(round(float(raw_v)))
+                elif display == "swift" and sw_sdr is None:
+                    sw_sdr = int(round(float(raw_v)))
+                elif display == "retina" and ret_n is None:
+                    ret_n = float(raw_v)
+
+            def upsert(curve: List[List[float]], x: float, y: float) -> List[List[float]]:
+                pts = [list(p) for p in curve if abs(float(p[0]) - x) > 8.0]
+                pts.append([round(x, 1), round(y, 1)])
+                pts.sort(key=lambda p: p[0])
+                return pts
+
+            updated: List[str] = []
+            if leg_wmi is not None:
+                val = max(0, min(100, int(leg_wmi)))
+                cfg["displays"]["legion"]["wmiCurve"] = upsert(cfg["displays"]["legion"]["wmiCurve"], ref_nits, val)
+                updated.append(f"legion={val}%")
+            if sw_sdr is not None:
+                val = max(0, min(100, int(sw_sdr)))
+                cfg["displays"]["swift"]["sdrCurve"] = upsert(cfg["displays"]["swift"]["sdrCurve"], ref_nits, val)
+                updated.append(f"swift={val}%")
+            if ret_n is not None and ref_nits >= 20:
+                scale = max(0.6, min(1.6, round(float(ret_n) / ref_nits, 3)))
+                cfg["displays"]["retina"]["nitsScale"] = scale
+                updated.append(f"retina_scale={scale}")
+            if not updated:
+                return False, {"ok": False, "error": "no_anchor_values_provided"}
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "upsert_anchor", "reference_nits": ref_nits, "updated": updated, "calibration": self.build_calibration_snapshot()}
+
+        if action == "set_curve":
+            curve = args.get("curve")
+            if not isinstance(curve, list) or len(curve) < 2:
+                return False, {"ok": False, "error": "invalid_curve"}
+            parsed: List[List[float]] = []
+            for item in curve:
+                if isinstance(item, list) and len(item) >= 2:
+                    x = max(15.0, min(500.0, round(float(item[0]), 1)))
+                    y = max(0.0, min(100.0, round(float(item[1]), 1)))
+                    parsed.append([x, y])
+            if len(parsed) < 2:
+                return False, {"ok": False, "error": "invalid_curve_points"}
+            parsed.sort(key=lambda p: p[0])
+            if display == "swift":
+                cfg["displays"]["swift"]["sdrCurve"] = parsed
+            elif display == "legion":
+                cfg["displays"]["legion"]["wmiCurve"] = parsed
+            else:
+                return False, {"ok": False, "error": "curve_only_supported_for_swift_or_legion"}
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "set_curve", "display": display, "points": len(parsed), "calibration": self.build_calibration_snapshot()}
+
+        if action == "set_trim":
+            if args.get("nits_scale") is not None:
+                sc = max(0.6, min(1.6, round(float(args["nits_scale"]), 3)))
+                if display == "swift":
+                    cfg["displays"]["swift"]["hdrNitsScale"] = sc
+                else:
+                    cfg["displays"]["retina"]["nitsScale"] = sc
+            if args.get("nits_offset") is not None:
+                off = max(-100.0, min(100.0, round(float(args["nits_offset"]), 1)))
+                if display == "swift":
+                    cfg["displays"]["swift"]["hdrNitsOffset"] = off
+                else:
+                    cfg["displays"]["retina"]["nitsOffset"] = off
+            if args.get("trim_offset") is not None:
+                cfg["displays"]["legion"]["trimOffset"] = max(-15, min(15, int(args["trim_offset"])))
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "set_trim", "display": display, "calibration": self.build_calibration_snapshot()}
+
+        if action == "push_to_peer":
+            if _no_hardware():
+                return True, {"ok": True, "action": "push_to_peer", "detail": "dry_mode_skipped"}
+            ok, out, err = _run_local_cli(["sync-config"], timeout=8.0)
+            return ok, {"ok": ok, "action": "push_to_peer", "detail": out or err}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_peers(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "list").strip().lower()
+
+        if action == "list":
+            p_name, p_url = resolve_primary_peer(cfg)
+            return True, {
+                "ok": True,
+                "local_host": resolve_local_host(cfg),
+                "active_peer": {"name": p_name, "url": p_url, "configured": bool(p_url)},
+                "configured_peers": cfg["peers"],
+            }
+
+        if action == "ping":
+            target_name = str(args.get("name") or "").strip()
+            p_name, p_url = resolve_primary_peer(cfg)
+            if target_name:
+                for p in cfg["peers"]:
+                    if isinstance(p, dict) and str(p.get("name", "")).lower() == target_name.lower():
+                        p_name, p_url = str(p["name"]), str(p.get("url") or "")
+                        break
+            online, rtt, detail = _ping_peer_mesh(p_url)
+            return True, {"ok": True, "peer": target_name or p_name, "online": online, "rtt_ms": rtt, "detail": detail}
+
+        if action == "upsert":
+            name = str(args.get("name") or "").strip()
+            url = str(args.get("url") or "").strip().rstrip("/")
+            os_val = str(args.get("os") or ("windows" if host_os_key() == "macos" else "macos")).strip().lower()
+            ts_ip = str(args.get("tailscale_ip") or "").strip()
+            enabled = bool(args.get("enabled", True))
+            if not name or not url:
+                return False, {"ok": False, "error": "missing_name_or_url"}
+            if not (url.startswith("http://") or url.startswith("https://")):
+                return False, {"ok": False, "error": "invalid_url_scheme"}
+            updated = False
+            for p in cfg["peers"]:
+                if isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower():
+                    p["os"] = os_val
+                    p["url"] = url
+                    if ts_ip:
+                        p["tailscaleIp"] = ts_ip
+                    p["enabled"] = enabled
+                    updated = True
+                    break
+            if not updated:
+                cfg["peers"].append({"name": name, "os": os_val, "url": url, "tailscaleIp": ts_ip, "enabled": enabled})
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "upsert", "name": name, "os": os_val, "url": url, "enabled": enabled, "peers": cfg["peers"]}
+
+        if action == "remove":
+            name = str(args.get("name") or "").strip()
+            if not name:
+                return False, {"ok": False, "error": "missing_name"}
+            before = len(cfg["peers"])
+            cfg["peers"] = [p for p in cfg["peers"] if not (isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower())]
+            removed = before - len(cfg["peers"])
+            if removed > 0:
+                save_config(cfg)
+                self.broadcast_sse("status")
+            return removed > 0, {"ok": removed > 0, "action": "remove", "name": name, "removed": removed}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_sync(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "trigger_sync").strip().lower()
+        show_osd = bool(args.get("show_osd", False))
+
+        if action == "enable_auto_sync":
+            cfg["syncPeer"] = True
+            cfg["followLaptopKeys"] = True
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "sync_peer": True, "follow_laptop_keys": True}
+
+        if action == "disable_auto_sync":
+            cfg["syncPeer"] = False
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "sync_peer": False, "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True))}
+
+        if action == "set_primary_source":
+            src = str(args.get("source") or "auto").strip().lower()
+            if src not in ("auto", "local", "swift", "retina", "legion", "peer"):
+                return False, {"ok": False, "error": "invalid_source", "source": src}
+            cfg["primarySource"] = src
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "primary_source": src}
+
+        if action == "push_config":
+            if _no_hardware():
+                return True, {"ok": True, "action": action, "detail": "dry_mode_skipped"}
+            ok, out, err = _run_local_cli(["sync-config"], timeout=8.0)
+            return ok, {"ok": ok, "action": action, "detail": out or err}
+
+        if action == "trigger_sync":
+            nits = args.get("nits")
+            if nits is not None:
+                n_val = float(nits)
+                err = self._check_nits_bounds(cfg, n_val, bool(args.get("force", False)))
+                if err:
+                    return False, err
+                cfg["targetNits"] = int(round(clamp_target_nits(cfg, n_val)))
+                save_config(cfg)
+            res = _apply_local_brightness(cfg, float(cfg["targetNits"]), include_peer=True, show_osd=show_osd)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "source": str(args.get("source") or cfg["primarySource"]), "result": res}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_schedule(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "get").strip().lower()
+
+        if action == "get":
+            return True, {"ok": True, "schedule": cfg["schedule"], "active_entry_now": resolve_active_schedule_entry(cfg["schedule"])}
+
+        if action == "enable":
+            cfg["schedule"]["enabled"] = True
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "schedule": cfg["schedule"]}
+
+        if action == "disable":
+            cfg["schedule"]["enabled"] = False
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "schedule": cfg["schedule"]}
+
+        if action == "clear":
+            cfg["schedule"]["enabled"] = False
+            cfg["schedule"]["entries"] = []
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "schedule": cfg["schedule"]}
+
+        if action == "set":
+            if "enabled" in args and args["enabled"] is not None:
+                cfg["schedule"]["enabled"] = bool(args["enabled"])
+            if args.get("mode"):
+                mode = str(args["mode"]).strip().lower()
+                if mode not in ("time_of_day", "circadian"):
+                    return False, {"ok": False, "error": "invalid_schedule_mode", "mode": mode}
+                cfg["schedule"]["mode"] = mode
+            if isinstance(args.get("entries"), list):
+                next_entries: List[Dict[str, Any]] = []
+                for item in args["entries"]:
+                    if not isinstance(item, dict):
+                        continue
+                    t = str(item.get("time") or "").strip()
+                    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", t):
+                        return False, {"ok": False, "error": "invalid_time_format", "time": t, "hint": "Use 24-hour HH:MM format, e.g. '07:30' or '21:00'."}
+                    n = max(15.0, min(500.0, round(float(item.get("nits", 200)))))
+                    entry: Dict[str, Any] = {"time": t, "nits": int(n)}
+                    if item.get("preset"):
+                        entry["preset"] = str(item["preset"])
+                    if item.get("label"):
+                        entry["label"] = str(item["label"])
+                    next_entries.append(entry)
+                next_entries.sort(key=lambda e: e["time"])
+                cfg["schedule"]["entries"] = next_entries
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "schedule": cfg["schedule"], "active_entry_now": resolve_active_schedule_entry(cfg["schedule"])}
+
+        if action == "apply_now":
+            active = resolve_active_schedule_entry(cfg["schedule"])
+            if not active:
+                return False, {"ok": False, "error": "no_schedule_entries"}
+            err = self._check_nits_bounds(cfg, float(active["nits"]), bool(args.get("force", False)))
+            if err:
+                return False, err
+            cfg["targetNits"] = int(round(clamp_target_nits(cfg, float(active["nits"]))))
+            save_config(cfg)
+            res = _apply_local_brightness(cfg, float(active["nits"]), include_peer=True, show_osd=False)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": action, "applied_entry": active, "result": res}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_config(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        action = str(args.get("action") or "get").strip().lower()
+        if action == "get":
+            return True, {"ok": True, "config_path": str(get_config_path()), "config": sanitize_config(cfg)}
+
+        if action == "set":
+            updates = args.get("updates") if isinstance(args.get("updates"), dict) else args
+            changed: List[str] = []
+            bool_map = {
+                "lock_to_swift_max": "lockToSwiftMax",
+                "follow_laptop_keys": "followLaptopKeys",
+                "sync_peer": "syncPeer",
+                "agent_allow_display_power": "agentAllowDisplayPower",
+                "agent_allow_lock": "agentAllowLock",
+            }
+            for snake, camel in bool_map.items():
+                if snake in updates and updates[snake] is not None:
+                    cfg[camel] = bool(updates[snake])
+                    changed.append(snake)
+            str_map = {
+                "primary_source": "primarySource",
+                "local_name": "localName",
+                "sonos_ip": "sonosIp",
+                "sonos_interface": "sonosInterface",
+            }
+            for snake, camel in str_map.items():
+                if snake in updates and updates[snake] is not None:
+                    cfg[camel] = str(updates[snake]).strip()
+                    changed.append(snake)
+            if "agent_min_nits" in updates and updates["agent_min_nits"] is not None:
+                cfg["agentMinNits"] = max(15.0, min(500.0, round(float(updates["agent_min_nits"]))))
+                changed.append("agent_min_nits")
+            if "agent_max_nits" in updates and updates["agent_max_nits"] is not None:
+                cfg["agentMaxNits"] = max(float(cfg["agentMinNits"]), min(500.0, round(float(updates["agent_max_nits"]))))
+                changed.append("agent_max_nits")
+            if "agent_mcp_port" in updates and updates["agent_mcp_port"] is not None:
+                p = int(updates["agent_mcp_port"])
+                if 1024 <= p <= 65535:
+                    cfg["agentMcpPort"] = p
+                    changed.append("agent_mcp_port")
+            cfg = ensure_valid_config(cfg)
+            save_config(cfg)
+            self.broadcast_sse("status")
+            return True, {"ok": True, "action": "set", "changed": changed, "config": sanitize_config(cfg)}
+
+        return False, {"ok": False, "error": "invalid_action", "action": action}
+
+    def _exec_diagnostics(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        cfg = load_config()
+        check_peer = bool(args.get("check_peer", True))
+        local_host = resolve_local_host(cfg)
+        peer_name, peer_url = resolve_primary_peer(cfg)
+        cli_path = _find_local_cli()
+        hw = _query_local_hardware_state(cfg)
+        peer_check = None
+        if check_peer:
+            online, rtt, detail = _ping_peer_mesh(peer_url)
+            peer_check = {"peer": peer_name, "configured": bool(peer_url), "online": online, "rtt_ms": rtt, "detail": detail}
+        issues: List[str] = []
+        if not peer_url:
+            issues.append("Peer mesh endpoint not configured (local-only mode active).")
+        if cli_path is None and host_os_key() in ("windows", "macos") and not _no_hardware():
+            issues.append("Native desktop CLI not found; operating in Python fallback mode.")
+        return True, {
+            "ok": True,
+            "platform": host_os_key(),
+            "runtime": "python-stdlib",
+            "version": SERVER_VERSION,
+            "local_host": local_host,
+            "config": {"path": str(get_config_path()), "exists": get_config_path().exists(), "valid": True},
+            "native_cli": str(cli_path) if cli_path else None,
+            "hardware": hw,
+            "peer_mesh": peer_check,
+            "issues": issues,
+        }
+
+    # --- Resources & Prompts ---
+
+    def read_resource(self, uri: str) -> Optional[str]:
+        if uri == "desklux://status":
+            return json.dumps(self.build_unified_status(refresh=True, include_peer=True), indent=2)
+        if uri == "desklux://displays":
+            return json.dumps(self.build_displays_snapshot(include_peer=True), indent=2)
+        if uri == "desklux://calibration":
+            return json.dumps(self.build_calibration_snapshot(), indent=2)
+        if uri == "desklux://config":
+            return json.dumps(sanitize_config(load_config()), indent=2)
+        return None
+
+    def get_prompt(self, name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if name == "match-desk-lighting":
+            nits = str(args.get("target_nits") or "current reference display luminance")
+            return {
+                "description": "Synchronize all desk displays to matching calibrated nits.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": f"Call desklux_status to inspect all displays, then match every active monitor to {nits} using desklux_brightness (match_all or set_nits) and confirm peer sync succeeded.",
+                    },
+                }],
+            }
+        if name == "oled-night-mode":
+            nits = str(args.get("nits") or "90")
+            return {
+                "description": "Switch all displays to low-glare OLED night mode.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": f"Call desklux_preset(action='apply', preset='night_oled') or smoothly ramp to {nits} nits via desklux_brightness(action='ramp', nits={nits}), then verify all displays via desklux_status.",
+                    },
+                }],
+            }
+        if name == "calibrate-displays":
+            anchor = str(args.get("anchor_nits") or "240")
+            return {
+                "description": "Calibrate multi-display nits curves at an anchor point and sync to peer.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": f"Read current curves with desklux_calibration(action='get'), jump all displays to {anchor} nits with desklux_brightness(action='set_nits', nits={anchor}), guide visual matching across Swift, Retina, and Legion, then save the anchor and push to peer via desklux_calibration(action='upsert_anchor', push_to_peer=true).",
+                    },
+                }],
+            }
+        return None
+
+    # --- JSON-RPC 2.0 MCP Processor ---
+
+    def process_jsonrpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method = str(req.get("method") or "")
+        has_id = "id" in req
+        req_id = req.get("id")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+        if not has_id or method.startswith("notifications/"):
+            return None
+
+        try:
+            if method == "initialize":
+                req_ver = str(params.get("protocolVersion") or "2025-11-25")
+                negotiated = req_ver if req_ver in SUPPORTED_PROTOCOLS else "2025-11-25"
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": {"listChanged": False},
+                            "resources": {"subscribe": False, "listChanged": False},
+                            "prompts": {"listChanged": False},
+                        },
+                        "serverInfo": {
+                            "name": "desklux",
+                            "title": "DeskLux 3-Display Nits Brightness & Power Suite",
+                            "version": SERVER_VERSION,
+                        },
+                        "instructions": (
+                            "Controls synchronized nits-calibrated brightness, calibration curves, lighting presets, schedules, "
+                            "peer workstation sync, and keep-awake display power across Windows and macOS. "
+                            "Call desklux_status first when current display luminance is unknown, and respect configured "
+                            "agent_min_nits / agent_max_nits safety guardrails unless the user explicitly asks to override."
+                        ),
+                    },
+                }
+
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_LIST}}
+
+            if method == "tools/call":
+                tool_name = str(params.get("name") or "")
+                t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                ok, payload = self.execute_tool(tool_name, t_args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                        "structuredContent": payload,
+                        "isError": not ok,
+                    },
+                }
+
+            if method == "resources/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES_LIST}}
+
+            if method == "resources/read":
+                uri = str(params.get("uri") or "")
+                content = self.read_resource(uri)
+                if content is None:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": content}]},
+                }
+
+            if method == "prompts/list":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": PROMPTS_LIST}}
+
+            if method == "prompts/get":
+                p_name = str(params.get("name") or "")
+                p_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                prompt = self.get_prompt(p_name, p_args)
+                if prompt is None:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown prompt: {p_name}"}}
+                return {"jsonrpc": "2.0", "id": req_id, "result": prompt}
+
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}
+
+
+# ---------------------------------------------------------------------------
+# Streamable HTTP MCP + REST API v1 + OpenAPI 3.1 + Agent Manifest + SSE
+# ---------------------------------------------------------------------------
+
+def _is_loopback_ip(ip: str) -> bool:
+    return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost") or ip.startswith("127.")
+
+
+def _authorize(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> bool:
+    expected = effective_remote_token(cfg)
+    auth_hdr = headers.get("Authorization")
+    x_tok = headers.get("X-DeskLux-Token")
+    presented = auth_hdr is not None or x_tok is not None
+    token = ""
+    if auth_hdr and auth_hdr.lower().startswith("bearer "):
+        token = auth_hdr[7:].strip()
+    elif x_tok:
+        token = x_tok.strip()
+
+    if not _is_loopback_ip(remote_ip):
+        return bool(expected and token and hmac.compare_digest(token, expected))
+    if presented and expected:
+        return bool(token and hmac.compare_digest(token, expected))
+    if os.environ.get("DESKLUX_REQUIRE_TOKEN", "").strip() == "1" and expected:
+        return bool(token and hmac.compare_digest(token, expected))
+    return True
+
+
+def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.server.ThreadingHTTPServer:
+    class DeskLuxHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None, head_only: bool = False) -> None:
+            body = json.dumps(obj, separators=(",", ":")).encode("utf-8") if obj is not None else b""
+            self.send_response(code)
+            if obj is not None:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if not head_only and body:
+                self.wfile.write(body)
+
+        def _preflight(self, head_only: bool = False) -> Optional[Dict[str, Any]]:
+            if self.headers.get("Origin") is not None:
+                self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"}, head_only=head_only)
+                return None
+            cfg = load_config()
+            remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            if not _authorize(remote_ip, self.headers, cfg):
+                self._send_json(401, {"ok": False, "error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}, head_only=head_only)
+                return None
+            return cfg
+
+        def _route(self) -> str:
+            return urllib.parse.urlsplit(self.path).path.strip("/").lower()
+
+        def _read_body(self) -> bytes:
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return b""
+            length = max(0, min(262144, int(raw_len)))
+            return self.rfile.read(length) if length else b""
+
+        def do_HEAD(self) -> None:
+            self._handle_get(head_only=True)
+
+        def do_GET(self) -> None:
+            self._handle_get(head_only=False)
+
+        def _handle_get(self, head_only: bool) -> None:
+            cfg = self._preflight(head_only=head_only)
+            if cfg is None:
+                return
+            route = self._route()
+
+            if route == ".well-known/agent.json":
+                self._send_json(200, core.build_agent_manifest(cfg), head_only=head_only)
+                return
+            if route == "openapi.json":
+                self._send_json(200, core.build_openapi(), head_only=head_only)
+                return
+            if not cfg.get("agentMcpEnabled", True):
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agentMcpEnabled=true in config.json."}, head_only=head_only)
+                return
+
+            if route == "mcp":
+                self._send_json(
+                    200,
+                    {
+                        "name": "desklux",
+                        "version": SERVER_VERSION,
+                        "platform": host_os_key(),
+                        "transport": "streamable-http",
+                        "endpoint": f"http://127.0.0.1:{core.port}/mcp",
+                        "events_sse": f"http://127.0.0.1:{core.port}/api/v1/events",
+                        "openapi": f"http://127.0.0.1:{core.port}/openapi.json",
+                        "agent_manifest": f"http://127.0.0.1:{core.port}/.well-known/agent.json",
+                        "agent_min_nits": cfg["agentMinNits"],
+                        "agent_max_nits": cfg["agentMaxNits"],
+                    },
+                    {"Mcp-Session-Id": core.session_id},
+                    head_only=head_only,
+                )
+                return
+
+            if route == "api/v1/events" and not head_only:
+                self._handle_sse()
+                return
+            if route == "api/v1/status":
+                self._send_json(200, core.build_unified_status(refresh=True, include_peer=True), head_only=head_only)
+                return
+            if route == "api/v1/displays":
+                self._send_json(200, core.build_displays_snapshot(include_peer=True), head_only=head_only)
+                return
+            if route == "api/v1/calibration":
+                self._send_json(200, core.build_calibration_snapshot(), head_only=head_only)
+                return
+            if route == "api/v1/config":
+                self._send_json(200, sanitize_config(cfg), head_only=head_only)
+                return
+            if route == "api/v1/diagnostics":
+                _, diag = core.execute_tool("desklux_diagnostics", {"check_peer": True})
+                self._send_json(200, diag, head_only=head_only)
+                return
+            self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route}, head_only=head_only)
+
+        def _handle_sse(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            initial = json.dumps(core.build_sse_status(), separators=(",", ":"))
+            self.wfile.write(f"event: status\ndata: {initial}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+            q = core.subscribe_sse()
+            try:
+                while True:
+                    try:
+                        ev, payload = q.get(timeout=20.0)
+                        self.wfile.write(f"event: {ev}\ndata: {payload}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+            except Exception:
+                pass
+            finally:
+                core.unsubscribe_sse(q)
+
+        def do_DELETE(self) -> None:
+            cfg = self._preflight()
+            if cfg is None:
+                return
+            if self._route() == "mcp":
+                self._send_json(204, None, {"Mcp-Session-Id": core.session_id})
+                return
+            self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+
+        def do_POST(self) -> None:
+            cfg = self._preflight()
+            if cfg is None:
+                return
+            if not cfg.get("agentMcpEnabled", True):
+                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agentMcpEnabled=true in config.json."})
+                return
+            route = self._route()
+            body = self._read_body()
+
+            if route == "mcp":
+                extra = {"Mcp-Session-Id": core.session_id}
+                if not body:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Empty JSON-RPC payload"}}, extra)
+                    return
+                try:
+                    req = json.loads(body.decode("utf-8"))
+                except Exception as exc:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}, extra)
+                    return
+                if not isinstance(req, dict):
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request object"}}, extra)
+                    return
+                resp = core.process_jsonrpc(req)
+                if resp is None:
+                    self._send_json(202, None, extra)
+                    return
+                self._send_json(200, resp, extra)
+                return
+
+            rest_map = {
+                "api/v1/brightness": "desklux_brightness",
+                "api/v1/preset": "desklux_preset",
+                "api/v1/power": "desklux_display_power",
+                "api/v1/calibration": "desklux_calibration",
+                "api/v1/peers": "desklux_peers",
+                "api/v1/sync": "desklux_sync",
+                "api/v1/schedule": "desklux_schedule",
+                "api/v1/config": "desklux_config",
+                "api/v1/diagnostics": "desklux_diagnostics",
+            }
+            tool_name = rest_map.get(route)
+            if tool_name is None and route.startswith("api/v1/tool/"):
+                tool_name = route[len("api/v1/tool/"):]
+
+            if tool_name:
+                try:
+                    args = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(args, dict):
+                        args = {}
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": "invalid_json", "detail": str(exc)})
+                    return
+                ok, payload = core.execute_tool(tool_name, args)
+                self._send_json(200 if ok else 400, payload)
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route})
+
+    class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    srv = ReusableThreadingHTTPServer((host, port), DeskLuxHandler)
+    core.port = srv.server_address[1]
+    return srv
+
+
+# ---------------------------------------------------------------------------
+# Stdio MCP Proxy + Standalone Fallback
+# ---------------------------------------------------------------------------
+
+def proxy_to_live_http(raw_line: str, base_url: str, token: str) -> Optional[Tuple[int, str]]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/mcp",
+        data=raw_line.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        if exc.code in (400, 401, 403, 503):
+            return exc.code, body
+        return None
+    except Exception:
+        return None
+
+
+def run_stdio_server() -> int:
+    cfg = load_config()
+    port = effective_mcp_port(cfg)
+    base_url = os.environ.get("DESKLUX_URL", f"http://127.0.0.1:{port}").rstrip("/")
+    token = effective_remote_token(cfg)
+    force_standalone = os.environ.get("DESKLUX_STANDALONE", "").strip() == "1"
+    core = DeskLuxAgentCore(port=port)
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+
+        if not force_standalone:
+            proxied = proxy_to_live_http(line, base_url, token)
+            if proxied is not None:
+                status, body = proxied
+                if status == 202 or not body.strip():
+                    continue
+                sys.stdout.write(body.strip() + "\n")
+                sys.stdout.flush()
+                continue
+
+        try:
+            req = json.loads(line)
+        except Exception as exc:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+            sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if not isinstance(req, dict):
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}
+            sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = core.process_jsonrpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Client Config Generator & Isolated Self-Test Suite
+# ---------------------------------------------------------------------------
+
+def format_client_config(client: str) -> str:
+    cfg = load_config(create_if_missing=False)
+    port = effective_mcp_port(cfg)
+    script_path = str(Path(__file__).resolve())
+    c = (client or "http").strip().lower()
+
+    if c == "vscode":
+        obj: Dict[str, Any] = {"servers": {"desklux": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}}}
+    elif c in ("stdio", "claude"):
+        obj = {"mcpServers": {"desklux": {"command": "python3", "args": [script_path]}}}
+    elif c in ("http", "cursor", "antigravity", "codex"):
+        obj = {"mcpServers": {"desklux": {"url": f"http://127.0.0.1:{port}/mcp"}}}
+    else:
+        obj = {"mcpServers": {"desklux": {"url": f"http://127.0.0.1:{port}/mcp"}}}
+    return json.dumps(obj, indent=2)
+
+
+def run_self_test() -> int:
+    """Comprehensive isolated self-test against a temporary config dir (zero mutation to user config)."""
+    orig_env = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="desklux-mcp-selftest-") as tmpdir:
+        tmp_cfg = Path(tmpdir) / "config.json"
+        os.environ["DESKLUX_CONFIG_PATH"] = str(tmp_cfg)
+        os.environ["DESKLUX_STANDALONE"] = "1"
+        os.environ["DESKLUX_NO_HARDWARE"] = "1"
+        os.environ.pop("DESKLUX_MCP_TOKEN", None)
+        os.environ.pop("DESKLUX_REQUIRE_TOKEN", None)
+
+        try:
+            core = DeskLuxAgentCore(port=0)
+
+            # 1. MCP Protocol Handshake (2024-11-05 & 2026-01-26), notifications, ping
+            for proto in ("2024-11-05", "2026-01-26"):
+                init = core.process_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": proto}})
+                assert init and init["result"]["protocolVersion"] == proto, f"Handshake failed for {proto}"
+            assert core.process_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+            ping = core.process_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            assert ping and ping["result"] == {}
+
+            # 2. Tools, Resources, Prompts discovery
+            tl = core.process_jsonrpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+            tools = tl["result"]["tools"]
+            assert len(tools) == 10, f"Expected 10 tools, got {len(tools)}"
+            for t in tools:
+                assert "annotations" in t and "readOnlyHint" in t["annotations"]
+
+            rl = core.process_jsonrpc({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
+            assert len(rl["result"]["resources"]) == 4
+            pl = core.process_jsonrpc({"jsonrpc": "2.0", "id": 5, "method": "prompts/list"})
+            assert len(pl["result"]["prompts"]) == 3
+            for p_name in ("match-desk-lighting", "oled-night-mode", "calibrate-displays"):
+                pr = core.process_jsonrpc({"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": p_name}})
+                assert pr and pr["result"]["messages"]
+
+            # 3. Tool calls: config + secret redaction
+            cfg = load_config()
+            cfg["agentRemoteToken"] = "test-secret-token-xyz"
+            cfg["agentMinNits"] = 40
+            cfg["agentMaxNits"] = 300
+            save_config(cfg)
+
+            r_cfg = core.process_jsonrpc({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "desklux://config"}})
+            cfg_txt = r_cfg["result"]["contents"][0]["text"]
+            assert "test-secret-token-xyz" not in cfg_txt and "***REDACTED***" in cfg_txt, "Secret redaction failed!"
+
+            def call_tool(name: str, arguments: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+                resp = core.process_jsonrpc({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+                res = resp["result"]
+                return (not res["isError"]), res["structuredContent"]
+
+            # 4. Exercise all 10 tools
+            ok, st = call_tool("desklux_status", {"include_peer": False})
+            assert ok and st["ok"] and st["target_nits"] == 240
+
+            ok, br_err = call_tool("desklux_brightness", {"action": "set_nits", "nits": 450})
+            assert (not ok) and br_err["error"] == "nits_out_of_agent_bounds", "Safety bound did not enforce!"
+
+            ok, br_ok = call_tool("desklux_brightness", {"action": "set_nits", "nits": 180})
+            assert ok and br_ok["result"]["target_nits"] == 180
+            ok, br_step = call_tool("desklux_brightness", {"action": "step", "delta": 1})
+            assert ok and br_step["next_nits"] == 205
+            ok, br_ramp = call_tool("desklux_brightness", {"action": "ramp", "nits": 150, "steps": 3, "duration_ms": 150})
+            assert ok and br_ramp["to_nits"] == 150
+
+            ok, pr_save = call_tool("desklux_preset", {"action": "save", "preset": "coding", "nits": 195})
+            assert ok and pr_save["nits"] == 195
+            ok, pr_apply = call_tool("desklux_preset", {"action": "apply", "preset": "coding"})
+            assert ok and pr_apply["target_nits"] == 195
+            ok, pr_del = call_tool("desklux_preset", {"action": "delete", "preset": "coding"})
+            assert ok
+
+            ok, pwr_st = call_tool("desklux_display_power", {"action": "status"})
+            assert ok and pwr_st["agent_allow_lock"] is False
+            ok, pwr_blk = call_tool("desklux_display_power", {"action": "desk_off", "lock": True, "dry_run": False})
+            assert (not ok) and pwr_blk["error"] == "workstation_lock_disabled_by_config"
+            ok, pwr_dry = call_tool("desklux_display_power", {"action": "displays_off_awake", "scope": "local", "dry_run": True})
+            assert ok and pwr_dry["dry_run"] is True
+
+            ok, cal_up = call_tool("desklux_calibration", {"action": "upsert_anchor", "display": "legion", "reference_nits": 200, "legion_wmi": 64})
+            assert ok and cal_up["ok"]
+            ok, cal_rst = call_tool("desklux_calibration", {"action": "reset", "display": "legion"})
+            assert ok
+
+            ok, peer_up = call_tool("desklux_peers", {"action": "upsert", "name": "studio-mac", "os": "macos", "url": "https://studio-mac.example.ts.net:8443", "tailscale_ip": "100.64.0.10"})
+            assert ok and len(peer_up["peers"]) == 1
+            ok, peer_rm = call_tool("desklux_peers", {"action": "remove", "name": "studio-mac"})
+            assert ok and peer_rm["removed"] == 1
+
+            ok, sy_src = call_tool("desklux_sync", {"action": "set_primary_source", "source": "local"})
+            assert ok and sy_src["primary_source"] == "local"
+            ok, sy_tr = call_tool("desklux_sync", {"action": "trigger_sync"})
+            assert ok
+
+            ok, sch_set = call_tool("desklux_schedule", {"action": "set", "enabled": True, "mode": "circadian", "entries": [{"time": "08:00", "nits": 220}, {"time": "21:00", "nits": 95}]})
+            assert ok and sch_set["schedule"]["mode"] == "circadian"
+            ok, sch_get = call_tool("desklux_schedule", {"action": "get"})
+            assert ok and sch_get["active_entry_now"] is not None
+
+            ok, cfg_set = call_tool("desklux_config", {"action": "set", "updates": {"lock_to_swift_max": True}})
+            assert ok and cfg_set["config"]["lockToSwiftMax"] is True
+
+            ok, diag = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and diag["config"]["valid"] is True
+
+            # 5. Live Embedded HTTP + OpenAPI + Manifest + SSE + Security Guardrail checks
+            srv = make_http_server("127.0.0.1", 0, core)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+
+                # Origin header rejected with 403
+                conn.request("GET", "/api/v1/status", headers={"Origin": "https://evil.example"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 403, f"Expected 403 on Origin header, got {r.status}"
+
+                # Wrong Bearer token rejected with 401
+                conn.request("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 401, f"Expected 401 on wrong token, got {r.status}"
+
+                # Valid Bearer token accepted with 200 + Cache-Control: no-store
+                conn.request("GET", "/api/v1/config", headers={"Authorization": "Bearer test-secret-token-xyz"})
+                r = conn.getresponse()
+                body = r.read().decode("utf-8")
+                assert r.status == 200
+                assert "no-store" in (r.getheader("Cache-Control") or "")
+                assert "test-secret-token-xyz" not in body and "***REDACTED***" in body
+
+                # OpenAPI 3.1 & Agent Manifest
+                conn.request("GET", "/openapi.json")
+                r = conn.getresponse()
+                oa = json.loads(r.read().decode("utf-8"))
+                assert r.status == 200 and oa["openapi"] == "3.1.0"
+
+                conn.request("GET", "/.well-known/agent.json")
+                r = conn.getresponse()
+                mf = json.loads(r.read().decode("utf-8"))
+                assert r.status == 200 and mf["capabilities"]["tools"] == 10
+
+                # Streamable HTTP POST /mcp
+                mcp_body = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}).encode("utf-8")
+                conn.request("POST", "/mcp", body=mcp_body, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                mcp_resp = json.loads(r.read().decode("utf-8"))
+                assert r.status == 200 and len(mcp_resp["result"]["tools"]) == 10
+                assert r.getheader("Mcp-Session-Id")
+
+                # Live SSE /api/v1/events initial status frame
+                sse_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                sse_conn.request("GET", "/api/v1/events")
+                sse_r = sse_conn.getresponse()
+                assert sse_r.status == 200 and "text/event-stream" in (sse_r.getheader("Content-Type") or "")
+                ev_line = sse_r.fp.readline().decode("utf-8").strip()
+                data_line = sse_r.fp.readline().decode("utf-8").strip()
+                assert ev_line == "event: status" and data_line.startswith("data: {")
+                sse_conn.close()
+
+                # Kill switch test (agentMcpEnabled=False -> 503)
+                cfg = load_config()
+                cfg["agentMcpEnabled"] = False
+                save_config(cfg)
+                conn.request("POST", "/mcp", body=mcp_body, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 503, f"Expected 503 when disabled, got {r.status}"
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            print(json.dumps({
+                "ok": True,
+                "version": SERVER_VERSION,
+                "tools": 10,
+                "resources": 4,
+                "prompts": 3,
+                "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401", "kill_switch_503"],
+                "isolated_config": str(tmp_cfg),
+            }, indent=2))
+            return 0
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="DeskLux universal zero-dependency MCP & REST/SSE server")
+    parser.add_argument("--http", action="store_true", help="Run loopback HTTP MCP + REST v1 + OpenAPI 3.1 + SSE server")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --http mode (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=0, help="Bind port for --http mode (default: config or 18432)")
+    parser.add_argument("--print-config", nargs="?", const="http", metavar="CLIENT",
+                        help="Print MCP client config JSON (http|stdio|claude|cursor|antigravity|codex|vscode)")
+    parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite (zero user config mutation)")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.print_config is not None:
+        print(format_client_config(args.print_config))
+        return 0
+
+    if args.http:
+        cfg = load_config()
+        port = args.port if args.port > 0 else effective_mcp_port(cfg)
+        host = args.host
+        if not _is_loopback_ip(host) and not effective_remote_token(cfg):
+            print("Refusing non-loopback bind without DESKLUX_MCP_TOKEN or agentRemoteToken configured.", file=sys.stderr)
+            return 2
+        core = DeskLuxAgentCore(port=port)
+        srv = make_http_server(host, port, core)
+        print(f"DeskLux MCP/REST/SSE listening on http://{host}:{srv.server_address[1]} (/mcp, /openapi.json, /.well-known/agent.json, /api/v1/events)", file=sys.stderr, flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        return 0
+
+    return run_stdio_server()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,146 @@
+# MCP & AI Agent Integration (`desklux` v1.3.0)
+
+`desklux` ships as a **first-class, AI-agent-native multi-display luminance and display-power platform** with zero cloud dependencies. Whenever `DeskLux.app` (macOS), `DeskLuxWin.exe` (Windows 11), or `python3 mcp/desklux_mcp.py --http` is running, it exposes:
+
+- **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18432/mcp` (zero runtime dependencies; protocol versions `2024-11-05` through `2026-01-26`)
+- **Universal Stdio MCP:** `python3 mcp/desklux_mcp.py` (macOS / Windows / Linux, zero pip packages, live HTTP proxy + full standalone fallback) or native `DeskLuxWin.exe --mcp` (Windows, zero Python needed)
+- **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18432/openapi.json` & `/api/v1/*`
+- **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18432/api/v1/events`
+- **Agent Discovery Manifest:** `GET http://127.0.0.1:18432/.well-known/agent.json`
+
+Override defaults with `DESKLUX_MCP_PORT`, `DESKLUX_MCP_TOKEN`, `DESKLUX_URL`, or `DESKLUX_CONFIG_PATH`.
+
+---
+
+## 1-Step Client Setup
+
+### Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies)
+Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**:
+```json
+{
+  "mcpServers": {
+    "desklux": {
+      "url": "http://127.0.0.1:18432/mcp"
+    }
+  }
+}
+```
+**VS Code (`.vscode/mcp.json`):**
+```json
+{
+  "servers": {
+    "desklux": {
+      "type": "http",
+      "url": "http://127.0.0.1:18432/mcp"
+    }
+  }
+}
+```
+
+### Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows)
+Cross-platform Python 3.9+ stdlib (zero pip installs):
+```json
+{
+  "mcpServers": {
+    "desklux": {
+      "command": "python3",
+      "args": ["/absolute/path/to/desklux/mcp/desklux_mcp.py"]
+    }
+  }
+}
+```
+Windows native (zero Python required):
+```json
+{
+  "mcpServers": {
+    "desklux": {
+      "command": "C:\\path\\to\\DeskLuxWin.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+### CLI Config Generators
+```bash
+python3 mcp/desklux_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]
+# Or using the native desktop binaries:
+DeskLuxWin.exe --mcp-config [http|stdio|claude|vscode|python]
+/Applications/DeskLux.app/Contents/MacOS/DeskLux mcp-config [http|stdio|claude|cursor|antigravity|codex|vscode]
+```
+
+---
+
+## MCP Capabilities
+
+### 10 Tools (with MCP Annotations & `structuredContent`)
+
+| Tool | Read-Only | Destructive | What It Controls |
+|---|---|---|---|
+| `desklux_status` | Yes | No | Unified live snapshot: all local & peer displays (nits & %), HDR/DDC/WMI/BetterDisplay health, power state, peer RTT, sync mode, schedule, guardrails |
+| `desklux_brightness` | No | No | `get`, `set_nits`, `set_percent`, `step`, smooth `ramp`, or `match_all` targeting `all`, `local`, `peer`, `swift`, `retina`, or `legion` (enforces `agent_min_nits`/`agent_max_nits`) |
+| `desklux_preset` | No | No | Apply 1-call lighting presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`) or `list`/`save`/`delete` custom presets |
+| `desklux_display_power` | No | Yes | `status`, `displays_off_awake`, `displays_wake`, or `desk_off` (with optional `mute_sonos`, opt-in `lock`, `dry_run`) across `all`, `local`, or `peer` |
+| `desklux_calibration` | No | No | `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, or `push_to_peer` for per-display nits curves and trims |
+| `desklux_peers` | No | No | `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations and mesh sync routes |
+| `desklux_sync` | No | No | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config` |
+| `desklux_schedule` | No | No | `get`, `set`, `enable`, `disable`, `apply_now`, or `clear` time-of-day / circadian schedules |
+| `desklux_config` | No | No | `get` (secrets redacted) or `set` whitelisted preferences and AI agent guardrails |
+| `desklux_diagnostics` | Yes | No | Non-destructive check of CCD/HDR, DDC/CI, WMI, BetterDisplay loopback TCP, peer mesh reachability, power helpers, and config validity |
+
+### 4 Live Resources (`resources/read`)
+- `desklux://status` — Full unified state JSON across all local & peer displays
+- `desklux://displays` — Connected displays and hardware capabilities
+- `desklux://calibration` — Per-display nits calibration curves, anchors, and trims
+- `desklux://config` — Current `~/.config/desk-brightness/config.json` (`agentRemoteToken` automatically redacted)
+
+### 3 Built-In Prompts (`prompts/get`)
+- `match-desk-lighting` (`target_nits` optional)
+- `oled-night-mode` (`nits` optional, default `90`)
+- `calibrate-displays` (`anchor_nits` optional, default `240`)
+
+---
+
+## Local REST API v1 & Live SSE
+
+```bash
+# Discover capabilities and OpenAPI 3.1 schema
+curl -s http://127.0.0.1:18432/.well-known/agent.json
+curl -s http://127.0.0.1:18432/openapi.json
+
+# Read unified status or sanitized config
+curl -s http://127.0.0.1:18432/api/v1/status
+curl -s http://127.0.0.1:18432/api/v1/config
+
+# Smoothly ramp all displays to OLED night lighting
+curl -s -X POST http://127.0.0.1:18432/api/v1/brightness \
+  -H "Content-Type: application/json" \
+  -d '{"action":"ramp","nits":90,"duration_ms":600,"steps":6}'
+
+# Apply a 1-call preset or invoke any MCP tool directly
+curl -s -X POST http://127.0.0.1:18432/api/v1/tool/desklux_preset \
+  -H "Content-Type: application/json" \
+  -d '{"action":"apply","preset":"studio"}'
+
+# Subscribe to real-time SSE state updates
+curl -N http://127.0.0.1:18432/api/v1/events
+```
+
+---
+
+## Safety & Security Guardrails
+
+- **Luminance Bounds (`agentMinNits` default `15`, `agentMaxNits` default `450`):** Prevents extreme brightness jumps unless the caller explicitly passes `"force": true`.
+- **Loopback-Only by Default (`127.0.0.1:18432`):** All HTTP endpoints reject browser `Origin:` headers with `403 browser_origin_forbidden` and send `Cache-Control: no-store`.
+- **Optional Remote Bearer Auth:** Set `"agentRemoteToken"` (or `DESKLUX_MCP_TOKEN`) and `"agentAllowRemote": true` to authorize remote LAN/Tailscale agents with constant-time `Authorization: Bearer <token>` checks.
+- **Display Power & Lock Gates:** `"agentAllowDisplayPower"` (default `true`) controls monitor sleep/wake; `"agentAllowLock"` defaults strictly to `false` so agents cannot lock your desktop unless opted in.
+- **Master Kill Switch:** Set `"agentMcpEnabled": false` in `~/.config/desk-brightness/config.json` to immediately return `503 agent_mcp_disabled` on `/mcp` and `/api/v1/*`.
+
+---
+
+## Isolated Self-Test
+
+Verify the complete MCP handshake, all 10 tools, 4 resources, 3 prompts, OpenAPI 3.1, Agent Manifest, SSE stream, secret redaction, CSRF `403`, Bearer `401`, and kill-switch `503` without touching your real config or monitors:
+```bash
+python3 mcp/desklux_mcp.py --self-test
+```

@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "targetNits": 240,
+  "lockToSwiftMax": false,
+  "followLaptopKeys": true,
+  "syncPeer": true,
+  "primarySource": "auto",
+  "localName": "",
+  "peerName": "",
+  "peerUrl": "",
+  "peers": [
+    {
+      "name": "studio-mac",
+      "os": "macos",
+      "url": "https://studio-mac.example.ts.net:8443",
+      "tailscaleIp": "100.64.0.10",
+      "enabled": true
+    },
+    {
+      "name": "desk-pc",
+      "os": "windows",
+      "url": "https://desk-pc.example.ts.net:8443",
+      "tailscaleIp": "100.64.0.20",
+      "enabled": true
+    }
+  ],
+  "sonosIp": "192.168.1.20",
+  "sonosInterface": "",
+  "schedule": {
+    "enabled": false,
+    "mode": "time_of_day",
+    "entries": [
+      {
+        "time": "07:30",
+        "nits": 240,
+        "preset": "match",
+        "label": "Morning"
+      },
+      {
+        "time": "18:30",
+        "nits": 140,
+        "preset": "evening",
+        "label": "Evening"
+      },
+      {
+        "time": "21:30",
+        "nits": 90,
+        "preset": "night_oled",
+        "label": "Night OLED"
+      }
+    ]
+  },
+  "agentMcpEnabled": true,
+  "agentMcpPort": 18432,
+  "agentRemoteToken": "",
+  "agentAllowRemote": false,
+  "agentMinNits": 15,
+  "agentMaxNits": 450,
+  "agentAllowDisplayPower": true,
+  "agentAllowLock": false,
+  "nitsSteps": [
+    40,
+    60,
+    80,
+    100,
+    120,
+    145,
+    175,
+    205,
+    240,
+    265,
+    310,
+    370,
+    440,
+    500
+  ],
+  "presets": {
+    "night": 90,
+    "dim": 140,
+    "desk": 200,
+    "match": 240,
+    "bright": 265,
+    "max": 450
+  },
+  "displays": {
+    "swift": {
+      "label": "ASUS PG32UCDP (Swift)",
+      "edidPrefix": "AUS32F4",
+      "friendlyMatch": "PG32UCDP",
+      "macName": "Swift",
+      "maxSdrNits": 265,
+      "minHdrSdrWhiteNits": 80,
+      "maxHdrSdrWhiteNits": 480,
+      "hdrNitsScale": 1.0,
+      "hdrNitsOffset": 0.0,
+      "sdrCurve": [
+        [25, 0],
+        [60, 14],
+        [100, 30],
+        [140, 46],
+        [180, 64],
+        [220, 82],
+        [265, 100]
+      ]
+    },
+    "legion": {
+      "label": "Legion Pro 7 OLED",
+      "edidPrefix": "SDC420B",
+      "maxNits": 500,
+      "minNits": 15,
+      "trimOffset": 0,
+      "keepSdrWhiteAtBaseline": true,
+      "wmiCurve": [
+        [15, 5],
+        [40, 18],
+        [80, 32],
+        [100, 41],
+        [120, 44],
+        [160, 54],
+        [200, 62],
+        [240, 70],
+        [264, 75],
+        [320, 83],
+        [400, 92],
+        [500, 100]
+      ]
+    },
+    "retina": {
+      "label": "MacBook Pro XDR (Retina)",
+      "macName": "Retina",
+      "maxNits": 500,
+      "minNits": 15,
+      "nitsScale": 1.205,
+      "nitsOffset": 0.0
+    }
+  }
+}

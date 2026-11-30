@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""
+desk-brightness — 3-display nits-calibrated brightness controller (macOS).
+Delegates to native /Applications/DeskLux.app/Contents/MacOS/DeskLux when installed
+for instant startup, native OSD, and 1:1 parity with Windows DeskLuxWin.exe; falls back
+cleanly to direct BetterDisplay HTTP (:55777) + Tailscale Peer Mesh (:8443).
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+NATIVE_APP_BIN = Path("/Applications/DeskLux.app/Contents/MacOS/DeskLux")
+CFG_PATH = Path(os.environ.get("DESKLUX_CONFIG_PATH") or (HOME / ".config" / "desk-brightness" / "config.json"))
+MESH_PEERS = HOME / ".config" / "antigravity-mesh" / "peers.json"
+MESH_TOKEN = HOME / ".config" / "antigravity-mesh" / "token"
+TAILSCALE_BIN = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+BD_HTTP = "http://127.0.0.1:55777"
+PEER_WIN_EXE = r'"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"'
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "version": 1,
+    "targetNits": 240,
+    "lockToSwiftMax": False,
+    "followLaptopKeys": True,
+    "syncPeer": True,
+    "nitsSteps": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500],
+    "presets": {"night": 90, "dim": 140, "desk": 200, "match": 240, "bright": 265, "max": 450},
+    "displays": {
+        "swift": {
+            "label": "ASUS PG32UCDP (Swift)",
+            "edidPrefix": "AUS32F4",
+            "friendlyMatch": "PG32UCDP",
+            "macName": "Swift",
+            "maxSdrNits": 265,
+            "minHdrSdrWhiteNits": 80,
+            "maxHdrSdrWhiteNits": 480,
+            "hdrNitsScale": 1.0,
+            "hdrNitsOffset": 0.0,
+            "sdrCurve": [[25, 0], [60, 14], [100, 30], [140, 46], [180, 64], [220, 82], [265, 100]],
+        },
+        "legion": {
+            "label": "Legion Pro 7 OLED",
+            "edidPrefix": "SDC420B",
+            "maxNits": 500,
+            "minNits": 15,
+            "trimOffset": 0,
+            "keepSdrWhiteAtBaseline": True,
+            "wmiCurve": [
+                [15, 5], [40, 18], [80, 32], [100, 41], [120, 44], [160, 54],
+                [200, 62], [240, 70], [264, 75], [320, 83], [400, 92], [500, 100],
+            ],
+        },
+        "retina": {
+            "label": "MacBook Pro XDR (Retina)",
+            "macName": "Retina",
+            "maxNits": 500,
+            "minNits": 15,
+            "nitsScale": 1.205,
+            "nitsOffset": 0.0,
+        },
+    },
+}
+
+
+def load_json_safe(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_config() -> dict[str, Any]:
+    if CFG_PATH.exists():
+        data = load_json_safe(CFG_PATH)
+        if data:
+            return data
+    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CFG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
+    return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CFG_PATH.parent / f"config.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    tmp.replace(CFG_PATH)
+
+
+def resolve_local_name(cfg: dict[str, Any]) -> str:
+    env_name = os.environ.get("DESKLUX_LOCAL_NAME", "").strip()
+    if env_name:
+        return env_name
+    for entry in cfg.get("peers") or []:
+        if isinstance(entry, dict) and entry.get("enabled", True) and str(entry.get("os", "")).lower() in ("macos", "darwin"):
+            if entry.get("name"):
+                return str(entry["name"]).strip()
+    if cfg.get("localName"):
+        return str(cfg["localName"]).strip()
+    mesh = load_json_safe(MESH_PEERS)
+    if mesh.get("self"):
+        return str(mesh["self"]).strip()
+    return socket.gethostname().split(".")[0].lower() or "studio-mac"
+
+
+def resolve_windows_peer(cfg: dict[str, Any]) -> tuple[str, str]:
+    env_url = os.environ.get("DESKLUX_PEER_URL", "").strip().rstrip("/")
+    env_name = os.environ.get("DESKLUX_PEER_NAME", "").strip()
+    if env_url:
+        return (env_name or "win-peer", env_url)
+
+    for entry in cfg.get("peers") or []:
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        if str(entry.get("os", "")).lower() == "windows" and entry.get("url"):
+            return (str(entry.get("name") or "win-peer").strip(), str(entry["url"]).strip().rstrip("/"))
+
+    if cfg.get("peerUrl"):
+        return (str(cfg.get("peerName") or "win-peer").strip(), str(cfg["peerUrl"]).strip().rstrip("/"))
+
+    mesh = load_json_safe(MESH_PEERS)
+    self_name = str(mesh.get("self") or "").lower()
+    peers = mesh.get("peers") or {}
+    preferred = str(cfg.get("peerName") or "").strip()
+    if preferred and isinstance(peers.get(preferred), dict) and peers[preferred].get("url"):
+        return (preferred, str(peers[preferred]["url"]).strip().rstrip("/"))
+    for name, info in peers.items():
+        if name.lower() == self_name or not isinstance(info, dict):
+            continue
+        if str(info.get("os", "")).lower() == "windows" and info.get("url"):
+            return (name, str(info["url"]).strip().rstrip("/"))
+
+    return (preferred or "win-peer", "")
+
+
+def interp_forward(curve: list[list[float]], x: float) -> float:
+    pts = sorted([p for p in curve if len(p) >= 2], key=lambda p: p[0])
+    if not pts:
+        return 50.0
+    if x <= pts[0][0]:
+        return float(pts[0][1])
+    if x >= pts[-1][0]:
+        return float(pts[-1][1])
+    for i in range(len(pts) - 1):
+        x0, y0 = float(pts[i][0]), float(pts[i][1])
+        x1, y1 = float(pts[i + 1][0]), float(pts[i + 1][1])
+        if x0 <= x <= x1:
+            t = (x - x0) / (x1 - x0) if (x1 - x0) > 1e-6 else 0.0
+            return y0 + t * (y1 - y0)
+    return float(pts[-1][1])
+
+
+def effective_max(cfg: dict[str, Any]) -> float:
+    if cfg.get("lockToSwiftMax"):
+        return float(cfg.get("displays", {}).get("swift", {}).get("maxSdrNits", 265))
+    return 500.0
+
+
+def clamp_nits(cfg: dict[str, Any], nits: float) -> float:
+    return max(15.0, min(effective_max(cfg), round(nits)))
+
+
+def step_nits(cfg: dict[str, Any], cur: float, delta: int) -> float:
+    if delta == 0:
+        return clamp_nits(cfg, cur)
+    lim = effective_max(cfg) + 0.5
+    steps = sorted(float(s) for s in cfg.get("nitsSteps", DEFAULT_CONFIG["nitsSteps"]) if float(s) <= lim)
+    if not steps:
+        return clamp_nits(cfg, cur)
+    if delta > 0:
+        cand = [i for i, s in enumerate(steps) if s > cur + 2.0]
+        if not cand:
+            return steps[-1]
+        return steps[min(len(steps) - 1, cand[0] + delta - 1)]
+    else:
+        cand = [i for i, s in enumerate(steps) if s < cur - 2.0]
+        if not cand:
+            return steps[0]
+        return steps[max(0, cand[-1] + delta + 1)]
+
+
+def nits_to_retina(cfg: dict[str, Any], nits: float) -> float:
+    r = cfg.get("displays", {}).get("retina", {})
+    scale = float(r.get("nitsScale", 1.0))
+    offset = float(r.get("nitsOffset", 0.0))
+    val = nits * scale + offset
+    return round(max(float(r.get("minNits", 15)), min(float(r.get("maxNits", 500)), val)), 1)
+
+
+def retina_to_target_nits(cfg: dict[str, Any], ret_nits: float) -> float:
+    r = cfg.get("displays", {}).get("retina", {})
+    scale = float(r.get("nitsScale", 1.0)) or 1.0
+    offset = float(r.get("nitsOffset", 0.0))
+    return round((ret_nits - offset) / scale, 1)
+
+
+def nits_to_swift_01(cfg: dict[str, Any], nits: float) -> float:
+    s = cfg.get("displays", {}).get("swift", {})
+    max_sdr = float(s.get("maxSdrNits", 265))
+    curve = s.get("sdrCurve", DEFAULT_CONFIG["displays"]["swift"]["sdrCurve"])
+    pct = interp_forward(curve, max(15.0, min(max_sdr, nits)))
+    return round(max(0.0, min(1.0, pct / 100.0)), 3)
+
+
+def bd_http(path: str, timeout: float = 1.0) -> tuple[bool, str]:
+    try:
+        with urllib.request.urlopen(f"{BD_HTTP}/{path}", timeout=timeout) as resp:
+            txt = resp.read().decode("utf-8", errors="replace").strip()
+            if "Failed." in txt:
+                return False, txt
+            return True, txt
+    except Exception as exc:
+        return False, str(exc)
+
+
+def get_mac_state(cfg: dict[str, Any]) -> dict[str, Any]:
+    r_name = urllib.parse.quote(cfg.get("displays", {}).get("retina", {}).get("macName", "Retina"))
+    s_name = urllib.parse.quote(cfg.get("displays", {}).get("swift", {}).get("macName", "Swift"))
+    ok_rn, rn = bd_http(f"get?name={r_name}&brightnessNits")
+    ok_rb, rb = bd_http(f"get?name={r_name}&brightness")
+    ok_sb, sb = bd_http(f"get?name={s_name}&brightness")
+    ok_sh, sh = bd_http(f"get?name={s_name}&hdr")
+
+    def pf(ok: bool, s: str) -> float | None:
+        if not ok:
+            return None
+        try:
+            return round(float(s), 3)
+        except Exception:
+            return None
+
+    return {
+        "retinaPresent": ok_rn or ok_rb,
+        "retinaNits": pf(ok_rn, rn),
+        "retinaBrightness": pf(ok_rb, rb),
+        "swiftPresent": ok_sb,
+        "swiftBrightness": pf(ok_sb, sb),
+        "swiftHdr": ok_sh and sh.lower() in ("on", "1", "true"),
+    }
+
+
+def apply_mac(cfg: dict[str, Any], target_nits: float, only_display: str | None = None, show_osd: bool = False) -> dict[str, Any]:
+    t0 = time.monotonic()
+    local_host = resolve_local_name(cfg)
+    r_name = urllib.parse.quote(cfg.get("displays", {}).get("retina", {}).get("macName", "Retina"))
+    s_name = urllib.parse.quote(cfg.get("displays", {}).get("swift", {}).get("macName", "Swift"))
+
+    do_retina = not only_display or only_display.lower() == "retina"
+    do_swift = not only_display or only_display.lower() == "swift"
+
+    ret_nits = nits_to_retina(cfg, target_nits)
+    swift_01 = nits_to_swift_01(cfg, target_nits)
+    out: dict[str, Any] = {"retinaTargetNits": ret_nits, "swiftTarget01": swift_01}
+
+    if do_retina:
+        ok, err = bd_http(f"set?name={r_name}&brightnessNits={ret_nits:.1f}")
+        out["retinaOk"] = ok
+        if not ok:
+            out["retinaError"] = err
+    if do_swift:
+        ok_chk, _ = bd_http(f"get?name={s_name}&brightness")
+        if ok_chk:
+            ok_s, err_s = bd_http(f"set?name={s_name}&brightness={swift_01:.3f}")
+            out["swiftOwner"] = local_host
+            out["swiftOk"] = ok_s
+            if not ok_s:
+                out["swiftError"] = err_s
+    if show_osd:
+        pct = max(0.0, min(1.0, target_nits / max(80.0, effective_max(cfg))))
+        label = urllib.parse.quote(f"Desk {int(round(target_nits))} nits")
+        bd_http(f"perform?name={r_name}&osd={pct:.3f}&specifier=brightness,text={label}", timeout=0.6)
+
+    out["durationMs"] = int((time.monotonic() - t0) * 1000)
+    return out
+
+
+def check_peer_online(peer_name: str, peer_url: str) -> bool | None:
+    if not TAILSCALE_BIN.exists():
+        return None
+    needles = {peer_name.lower()} if peer_name else set()
+    if peer_url:
+        host_part = (urllib.parse.urlparse(peer_url).hostname or "").lower()
+        if host_part:
+            needles.add(host_part)
+            needles.add(host_part.split(".")[0])
+    needles.discard("")
+    if not needles:
+        return None
+    try:
+        res = subprocess.run([str(TAILSCALE_BIN), "status", "--json"], capture_output=True, text=True, timeout=1.0)
+        if res.returncode != 0:
+            return None
+        data = json.loads(res.stdout)
+        for peer in (data.get("Peer") or {}).values():
+            host = (peer.get("HostName") or "").lower()
+            dns = (peer.get("DNSName") or "").lower().rstrip(".")
+            if any(n and (n == host or n in dns) for n in needles):
+                return bool(peer.get("Online", False))
+    except Exception:
+        return None
+    return None
+
+
+def call_peer(cfg: dict[str, Any], args_str: str, timeout: float = 2.6) -> dict[str, Any]:
+    t0 = time.monotonic()
+    peer_name, peer_url = resolve_windows_peer(cfg)
+    if not peer_url:
+        return {"ok": True, "skipped": True, "peer": peer_name, "reason": f"{peer_name} not configured", "durationMs": int((time.monotonic() - t0) * 1000)}
+
+    online = check_peer_online(peer_name, peer_url)
+    if online is False:
+        return {"ok": True, "skipped": True, "peer": peer_name, "reason": f"{peer_name} offline/asleep", "durationMs": int((time.monotonic() - t0) * 1000)}
+    try:
+        token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+        url = peer_url.rstrip("/") + "/v1/exec"
+    except Exception as exc:
+        return {"ok": False, "peer": peer_name, "error": f"mesh config error: {exc}"}
+
+    payload = json.dumps({"command": f"{PEER_WIN_EXE} {args_str}", "shell": "cmd", "timeout": 5}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        out = (body.get("stdout") or "").strip()
+        parsed = None
+        if out.startswith("{"):
+            try:
+                parsed = json.loads(out)
+            except Exception:
+                pass
+        return {
+            "ok": bool(body.get("ok")),
+            "peer": peer_name,
+            "durationMs": int((time.monotonic() - t0) * 1000),
+            "parsed": parsed,
+            "stdout": out if parsed is None else None,
+            "error": (body.get("stderr") or "").strip() or None,
+        }
+    except Exception as exc:
+        return {"ok": False, "peer": peer_name, "durationMs": int((time.monotonic() - t0) * 1000), "error": str(exc)}
+
+
+def strip_nits_suffix(raw: str) -> str:
+    s = raw.strip()
+    low = s.lower()
+    if low.endswith("nits"):
+        s = s[:-4]
+    elif low.endswith("nit"):
+        s = s[:-3]
+    elif low.endswith("n") and len(s) > 1:
+        s = s[:-1]
+    elif s.endswith("%"):
+        s = s[:-1]
+    return s.strip()
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    force_python = "--python" in argv
+    if force_python:
+        argv = [a for a in argv if a != "--python"]
+    elif NATIVE_APP_BIN.exists() and os.access(NATIVE_APP_BIN, os.X_OK):
+        native_args = argv if argv else ["status"]
+        os.execv(str(NATIVE_APP_BIN), [str(NATIVE_APP_BIN), *native_args])
+
+    as_json = "--json" in argv
+    local_only = "--local" in argv or "--local-only" in argv
+    show_osd = "--osd" in argv
+    only_display = None
+    cleaned: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--display" and i + 1 < len(argv):
+            only_display = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--display="):
+            only_display = a.split("=", 1)[1]
+            i += 1
+            continue
+        if a in ("--json", "--local", "--local-only", "--osd"):
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+
+    cmd = cleaned[0].lower() if cleaned else "status"
+    cfg = load_config()
+    local_host = resolve_local_name(cfg)
+    peer_host, _ = resolve_windows_peer(cfg)
+
+    if cmd in ("help", "-h", "--help"):
+        print(
+            "desk-brightness (macOS) — 3-Display Nits Brightness Sync\n"
+            "  desk-brightness status [--local] [--json]\n"
+            "  desk-brightness set <nits|preset|+delta|-delta> [--local] [--display swift|legion|retina] [--osd] [--json]\n"
+            "  desk-brightness step <+1|-1> [--local] [--display swift|legion|retina] [--osd] [--json]\n"
+            "  desk-brightness preset <night|dim|desk|match|bright|max> [--local] [--osd]\n"
+            "  desk-brightness sync [--local] [--osd]    (match peer + Swift to current Retina nits)\n"
+        )
+        return 0
+
+    if cmd == "status":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_mac = pool.submit(get_mac_state, cfg)
+            f_leg = pool.submit(call_peer, cfg, "status --local --json") if not local_only else None
+            mac = f_mac.result()
+            leg = f_leg.result() if f_leg else {"skipped": True, "peer": peer_host}
+        report = {"localHost": local_host, "peerHost": peer_host, "targetNits": cfg.get("targetNits"), "mac": mac, "peer": leg}
+        if as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"DeskLux Target: {cfg.get('targetNits')} nits")
+            print(f"  Retina [{local_host}]: {mac.get('retinaNits')} nits (slider={round((mac.get('retinaBrightness') or 0)*100, 1)}%)")
+            if mac.get("swiftPresent"):
+                print(f"  Swift  [{local_host}]: {round((mac.get('swiftBrightness') or 0)*100)}% (HDR={mac.get('swiftHdr')})")
+            lp = leg.get("parsed") if isinstance(leg, dict) else None
+            if lp and isinstance(lp, dict):
+                loc = lp.get("local") or {}
+                if loc.get("swift"):
+                    sw = loc["swift"]
+                    print(f"  Swift  [{peer_host} · {sw.get('controlMode')}]: ~{sw.get('estimatedNits')} nits (SDRWhite={sw.get('sdrWhiteLevel')})")
+                if loc.get("legion"):
+                    lg = loc["legion"]
+                    print(f"  Legion [{peer_host} · {lg.get('controlMode')}]: ~{lg.get('estimatedNits')} nits (WMI={lg.get('wmiBrightness')}%)")
+            elif leg.get("skipped"):
+                print(f"  {peer_host}: skipped ({leg.get('reason', 'local-only')})")
+            else:
+                print(f"  {peer_host}: offline/error ({leg.get('error')})")
+        return 0
+
+    if cmd == "sync":
+        mac = get_mac_state(cfg)
+        ret_nits = mac.get("retinaNits")
+        if ret_nits is None:
+            print("Unable to read Retina nits from BetterDisplay", file=sys.stderr)
+            return 1
+        target = clamp_nits(cfg, retina_to_target_nits(cfg, float(ret_nits)))
+    elif cmd == "step":
+        try:
+            delta = int(cleaned[1]) if len(cleaned) > 1 else 1
+        except ValueError:
+            print(f"Invalid step integer: {cleaned[1]}", file=sys.stderr)
+            return 2
+        target = step_nits(cfg, float(cfg.get("targetNits", 240)), delta)
+    elif cmd == "preset":
+        name = cleaned[1].lower() if len(cleaned) > 1 else ""
+        presets = {k.lower(): float(v) for k, v in (cfg.get("presets") or {}).items()}
+        if name not in presets:
+            print(f"Unknown preset '{name}'. Available: {', '.join(sorted(presets))}", file=sys.stderr)
+            return 2
+        target = clamp_nits(cfg, presets[name])
+    elif cmd == "set":
+        if len(cleaned) < 2:
+            print("Usage: desk-brightness set <nits|preset|+delta|-delta>", file=sys.stderr)
+            return 2
+        raw = cleaned[1].strip()
+        num_part = strip_nits_suffix(raw)
+        presets = {k.lower(): float(v) for k, v in (cfg.get("presets") or {}).items()}
+        try:
+            if raw.lower() in presets:
+                target = clamp_nits(cfg, presets[raw.lower()])
+            elif num_part.startswith(("+", "-")):
+                target = clamp_nits(cfg, float(cfg.get("targetNits", 240)) + float(num_part))
+            else:
+                target = clamp_nits(cfg, float(num_part))
+        except ValueError:
+            print(f"Invalid nits/preset value: {raw}", file=sys.stderr)
+            return 2
+    else:
+        print(f"Unknown command: {cmd}", file=sys.stderr)
+        return 2
+
+    t0 = time.monotonic()
+    clean_disp = only_display.lower() if only_display and only_display.lower() in ("swift", "legion", "retina") else None
+    leg_cmd = f"set {int(round(target))} --local --json"
+    if clean_disp:
+        leg_cmd += f" --display {clean_disp}"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_mac = pool.submit(apply_mac, cfg, target, clean_disp, show_osd)
+        run_leg = (not local_only) and cfg.get("syncPeer", True) and (not clean_disp or clean_disp != "retina")
+        f_leg = pool.submit(call_peer, cfg, leg_cmd) if run_leg else None
+        mac_res = f_mac.result()
+        leg_res = f_leg.result() if f_leg else {"ok": True, "skipped": True, "peer": peer_host}
+
+    if not clean_disp:
+        cfg["targetNits"] = int(round(target))
+        save_config(cfg)
+
+    total_ms = int((time.monotonic() - t0) * 1000)
+    summary = {"targetNits": int(round(target)), "totalMs": total_ms, "mac": mac_res, "peer": leg_res}
+    if as_json:
+        print(json.dumps(summary, indent=2))
+    else:
+        leg_msg = "skipped" if leg_res.get("skipped") else ("ok" if leg_res.get("ok") else f"err: {leg_res.get('error')}")
+        print(f"Desk {int(round(target))} nits ({total_ms}ms) | Retina={mac_res.get('retinaTargetNits')}n | {peer_host}={leg_msg} ({leg_res.get('durationMs', 0)}ms)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,36 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+
+# macOS build outputs
+dist/
+macos/**/dist/
+*.dSYM/
+*.app/
+*.icns
+macos/display-off-kbd/display-off-kbd
+
+# .NET / Windows build outputs
+windows/DeskLuxWin/bin/
+windows/DeskLuxWin/obj/
+windows/DeskLuxWin/publish/
+windows/DeskLuxWin/publish_stage/
+*.exe
+*.dll
+*.pdb
+*.user
+*.suo
+*.cache
+
+# Local runtime state & secrets (NEVER commit)
+config.json
+*.log
+*.env
+*.key
+*.pem

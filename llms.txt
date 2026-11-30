@@ -1,0 +1,42 @@
+# DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.0)
+
+> Zero-cloud, nits-calibrated multi-display brightness controller, Calibration Patch Studio, keep-awake Display-Off pipeline, and embedded MCP/REST/OpenAPI/SSE AI-agent server across macOS and Windows 11.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (embedded in DeskLux.app & DeskLuxWin.exe):** `http://127.0.0.1:18432/mcp`
+- **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/desklux_mcp.py`
+- **Stdio MCP (Windows native, zero Python):** `DeskLuxWin.exe --mcp`
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18432/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18432/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18432/.well-known/agent.json`
+
+## MCP Tools (10)
+- `desklux_status` (read-only): Unified live snapshot across all local & peer displays (nits & %), HDR/DDC/WMI/BetterDisplay link health, power state, peer RTT, sync mode, schedule, and safety bounds
+- `desklux_brightness`: `get`, `set_nits`, `set_percent`, `step`, smooth `ramp`, or `match_all` targeting `all`, `local`, `peer`, `swift`, `retina`, or `legion` (enforces `agent_min_nits`/`agent_max_nits`)
+- `desklux_preset`: Apply 1-call presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`) or `list`/`save`/`delete` custom presets
+- `desklux_display_power`: `status`, `displays_off_awake`, `displays_wake`, or `desk_off` (with optional Sonos mute and opt-in workstation lock) across `local`, `peer`, or `all`
+- `desklux_calibration`: `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, or `push_to_peer` for per-display nits curves and Retina/Swift/Legion trims
+- `desklux_peers`: `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations and mesh sync routes
+- `desklux_sync`: `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config`
+- `desklux_schedule`: `get`, `set`, `enable`, `disable`, `apply_now`, or `clear` time-of-day/circadian brightness schedules
+- `desklux_config`: `get` (tokens redacted) or `set` whitelisted preferences and AI agent guardrails
+- `desklux_diagnostics` (read-only): Non-destructive check of Win32 CCD/HDR, DDC/CI, WMI, BetterDisplay loopback TCP, peer mesh reachability, power helpers, and config validity
+
+## MCP Resources (4)
+- `desklux://status`
+- `desklux://displays`
+- `desklux://calibration`
+- `desklux://config` (secrets redacted)
+
+## MCP Prompts (3)
+- `match-desk-lighting`
+- `oled-night-mode`
+- `calibrate-displays`
+
+## Key Documentation
+- [README.md](README.md): Overview, parity matrix, quickstart, build instructions, and configuration
+- [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, security guardrails, and self-test
+- [skills/desklux/SKILL.md](skills/desklux/SKILL.md): Portable cross-agent skill instructions
+- [config/config.example.json](config/config.example.json): Shared `~/.config/desk-brightness/config.json` schema
+- [SECURITY.md](SECURITY.md): Security model and vulnerability reporting

@@ -1,0 +1,559 @@
+<Window x:Class="DeskLuxWin.UI.DeskLuxWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:DeskLuxWin.UI"
+        Title="DeskLux"
+        Width="424"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        ShowInTaskbar="False"
+        Topmost="True"
+        Background="Transparent"
+        Foreground="#F5F7FA"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="GoldBrush" Color="#FFB84D"/>
+        <SolidColorBrush x:Key="GoldSoftBrush" Color="#33FFB84D"/>
+        <SolidColorBrush x:Key="GoldActiveBrush" Color="#47FFB84D"/>
+        <SolidColorBrush x:Key="GoldBorderBrush" Color="#8CFFB84D"/>
+        <SolidColorBrush x:Key="GoldMatchBrush" Color="#26FFB84D"/>
+        <SolidColorBrush x:Key="CyanBrush" Color="#60CDFF"/>
+        <SolidColorBrush x:Key="CyanSoftBrush" Color="#2E60CDFF"/>
+        <SolidColorBrush x:Key="GreenBrush" Color="#4CDF7A"/>
+        <SolidColorBrush x:Key="GreenSoftBrush" Color="#2B4CDF7A"/>
+        <SolidColorBrush x:Key="VioletBrush" Color="#A78BFA"/>
+        <SolidColorBrush x:Key="CoralBrush" Color="#FF6B6B"/>
+        <SolidColorBrush x:Key="CoralSoftBrush" Color="#2BFF6B6B"/>
+        <SolidColorBrush x:Key="CardBgBrush" Color="#11FFFFFF"/>
+        <SolidColorBrush x:Key="CardBorderBrush" Color="#14FFFFFF"/>
+        <SolidColorBrush x:Key="PillBgBrush" Color="#1BFFFFFF"/>
+        <SolidColorBrush x:Key="TextPrimary" Color="#F5F7FA"/>
+        <SolidColorBrush x:Key="TextSecondary" Color="#A6B0BE"/>
+        <SolidColorBrush x:Key="NeutralPillBg" Color="#2B8E98A8"/>
+
+        <ui:IntEqualsToVisConverter x:Key="TabVis"/>
+        <ui:IntEqualsToBrushConverter x:Key="TabBg" MatchBrush="#29FFFFFF" NormalBrush="Transparent"/>
+        <ui:IntEqualsToBrushConverter x:Key="TabFg" MatchBrush="#F5F7FA" NormalBrush="#A6B0BE"/>
+        <ui:BoolToBrushConverter x:Key="ToggleBg" TrueBrush="#33FFB84D" FalseBrush="#1BFFFFFF"/>
+        <ui:BoolToBrushConverter x:Key="ToggleFg" TrueBrush="#FFB84D" FalseBrush="#A6B0BE"/>
+        <ui:BoolToBrushConverter x:Key="PresetBg" TrueBrush="{StaticResource GoldActiveBrush}" FalseBrush="{StaticResource PillBgBrush}"/>
+        <ui:BoolToBrushConverter x:Key="PresetMatchBg" TrueBrush="{StaticResource GoldActiveBrush}" FalseBrush="{StaticResource GoldMatchBrush}"/>
+        <ui:BoolToBrushConverter x:Key="PresetFg" TrueBrush="{StaticResource GoldBrush}" FalseBrush="{StaticResource TextPrimary}"/>
+        <ui:BoolToBrushConverter x:Key="PresetBorder" TrueBrush="{StaticResource GoldBorderBrush}" FalseBrush="Transparent"/>
+        <ui:TriStateToBrushConverter x:Key="PeerPillBg" ZeroBrush="{StaticResource NeutralPillBg}" OneBrush="{StaticResource GreenSoftBrush}" TwoBrush="{StaticResource CoralSoftBrush}"/>
+        <ui:TriStateToBrushConverter x:Key="PeerPillFg" ZeroBrush="{StaticResource TextSecondary}" OneBrush="{StaticResource GreenBrush}" TwoBrush="{StaticResource CoralBrush}"/>
+
+        <Style x:Key="FlatBtn" TargetType="Button">
+            <Setter Property="Background" Value="{StaticResource PillBgBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="ui:CornerProps.Radius" Value="8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{Binding Path=(ui:CornerProps.Radius), RelativeSource={RelativeSource TemplatedParent}}"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.68"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="LuxSlider" TargetType="Slider">
+            <Setter Property="IsMoveToPointEnabled" Value="True"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center" Height="20">
+                            <Border Height="5" CornerRadius="2.5" Background="#2EFFFFFF" VerticalAlignment="Center"/>
+                            <Track x:Name="PART_Track" VerticalAlignment="Center">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5" CornerRadius="2.5,0,0,2.5" Background="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="5" Background="Transparent"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Width="15" Height="15" Cursor="Hand">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Ellipse Fill="#FFFFFF" Stroke="#48000000" StrokeThickness="1">
+                                                    <Ellipse.Effect>
+                                                        <DropShadowEffect BlurRadius="4" ShadowDepth="1" Opacity="0.35" Color="#000000"/>
+                                                    </Ellipse.Effect>
+                                                </Ellipse>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.50"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
+
+    <!-- 404px inner card matching macOS DeskLuxPopoverView 1:1 -->
+    <Border Margin="10"
+            Width="404"
+            CornerRadius="16"
+            Background="#F512161E"
+            BorderBrush="#2EFFFFFF"
+            BorderThickness="1">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.62" Color="#000000"/>
+        </Border.Effect>
+
+        <StackPanel>
+            <!-- HEADER BAR -->
+            <Grid Margin="14,11,14,11">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <!-- Vector 8-ray Solar Emblem (exact twin of macOS sun.max.fill emblem) -->
+                <Border Width="32" Height="32" CornerRadius="9" Background="{StaticResource GoldSoftBrush}" Margin="0,0,10,0">
+                    <Canvas Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Ellipse Width="6.4" Height="6.4" Canvas.Left="5.8" Canvas.Top="5.8" Fill="#FFB84D"/>
+                        <Line X1="9" Y1="1.2" X2="9" Y2="3.6" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="9" Y1="14.4" X2="9" Y2="16.8" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="1.2" Y1="9" X2="3.6" Y2="9" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="14.4" Y1="9" X2="16.8" Y2="9" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="3.5" Y1="3.5" X2="5.2" Y2="5.2" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="12.8" Y1="12.8" X2="14.5" Y2="14.5" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="14.5" Y1="3.5" X2="12.8" Y2="5.2" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                        <Line X1="5.2" Y1="12.8" X2="3.5" Y2="14.5" Stroke="#FFB84D" StrokeThickness="1.7" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    </Canvas>
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="DeskLux" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}"/>
+                    <TextBlock Text="3-Display Nits Sync · Swift · Retina · Legion" FontSize="10.5" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="7" Content="↻" FontSize="12.5" FontWeight="SemiBold"
+                            Width="26" Height="24" IsEnabled="{Binding NotRefreshing}" Click="Refresh_Click" ToolTip="Refresh all 3 displays" Margin="0,0,6,0"/>
+                    <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="11" Padding="8,4"
+                            Background="{Binding PeerPillState, Converter={StaticResource PeerPillBg}}"
+                            Foreground="{Binding PeerPillState, Converter={StaticResource PeerPillFg}}"
+                            IsEnabled="{Binding NotRefreshing}" Click="Refresh_Click"
+                            ToolTip="Click to reconnect &amp; refresh peer status">
+                        <TextBlock Text="{Binding PeerHeaderPillText}" FontSize="10" FontWeight="SemiBold"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <Border Height="1" Background="#1AFFFFFF"/>
+
+            <!-- SEGMENTED TABS -->
+            <Border CornerRadius="10" Background="#14FFFFFF" Padding="3" Margin="14,10,14,8">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Content="Control" Height="27" FontSize="12" FontWeight="SemiBold"
+                            Background="{Binding ActiveTab, Converter={StaticResource TabBg}, ConverterParameter=0}"
+                            Foreground="{Binding ActiveTab, Converter={StaticResource TabFg}, ConverterParameter=0}"
+                            Click="TabControl_Click"/>
+                    <Button Grid.Column="1" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Content="Calibrate &amp; Match" Height="27" FontSize="12" FontWeight="SemiBold"
+                            Background="{Binding ActiveTab, Converter={StaticResource TabBg}, ConverterParameter=1}"
+                            Foreground="{Binding ActiveTab, Converter={StaticResource TabFg}, ConverterParameter=1}"
+                            Click="TabCalibrate_Click"/>
+                </Grid>
+            </Border>
+
+            <!-- TAB 0: CONTROL -->
+            <StackPanel Margin="14,0,14,10" Visibility="{Binding ActiveTab, Converter={StaticResource TabVis}, ConverterParameter=0}">
+                <!-- Master Unified Luminance Card -->
+                <Border CornerRadius="12" Background="{StaticResource CardBgBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1" Padding="12" Margin="0,0,0,9">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,7">
+                            <TextBlock Text="ALL DISPLAYS · TARGET LUMINANCE" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding TargetNitsLabel}" FontSize="16.5" FontWeight="Bold" Foreground="{StaticResource GoldBrush}" HorizontalAlignment="Right"/>
+                        </Grid>
+
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="−" FontSize="12" FontWeight="Bold"
+                                    Width="22" Height="20" Margin="0,0,7,0" Click="MasterStepDown_Click"/>
+                            <Slider Grid.Column="1" Style="{StaticResource LuxSlider}"
+                                    Foreground="{StaticResource GoldBrush}"
+                                    Minimum="15"
+                                    Maximum="{Binding MasterMaxNits}"
+                                    Value="{Binding TargetNits, Mode=TwoWay}"/>
+                            <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="+" FontSize="12" FontWeight="Bold"
+                                    Width="22" Height="20" Margin="7,0,0,0" Click="MasterStepUp_Click"/>
+                        </Grid>
+
+                        <!-- 6 Two-Line Quick Preset Chips (dynamic from config, exact twin of macOS) -->
+                        <UniformGrid Columns="6">
+                            <Button Style="{StaticResource FlatBtn}" Margin="0,0,4,0" Padding="0,5" Tag="night" Click="Preset_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsPresetNight, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsPresetNight, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsPresetNight, Converter={StaticResource PresetFg}}">
+                                <StackPanel HorizontalAlignment="Center">
+                                    <TextBlock Text="Night" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PresetNightNits}" FontSize="9.5" Opacity="0.82" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource FlatBtn}" Margin="0,0,4,0" Padding="0,5" Tag="dim" Click="Preset_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsPresetDim, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsPresetDim, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsPresetDim, Converter={StaticResource PresetFg}}">
+                                <StackPanel HorizontalAlignment="Center">
+                                    <TextBlock Text="Dim" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PresetDimNits}" FontSize="9.5" Opacity="0.82" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource FlatBtn}" Margin="0,0,4,0" Padding="0,5" Tag="desk" Click="Preset_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsPresetDesk, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsPresetDesk, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsPresetDesk, Converter={StaticResource PresetFg}}">
+                                <StackPanel HorizontalAlignment="Center">
+                                    <TextBlock Text="Desk" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PresetDeskNits}" FontSize="9.5" Opacity="0.82" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource FlatBtn}" Margin="0,0,4,0" Padding="0,5" Tag="match" Click="Preset_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsPresetMatch, Converter={StaticResource PresetMatchBg}}"
+                                    BorderBrush="{Binding IsPresetMatch, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{StaticResource GoldBrush}">
+                                <StackPanel HorizontalAlignment="Center">
+                                    <TextBlock Text="Match" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PresetMatchNits}" FontSize="9.5" Opacity="0.82" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource FlatBtn}" Margin="0,0,4,0" Padding="0,5" Tag="bright" Click="Preset_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsPresetBright, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsPresetBright, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsPresetBright, Converter={StaticResource PresetFg}}">
+                                <StackPanel HorizontalAlignment="Center">
+                                    <TextBlock Text="Bright" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PresetBrightNits}" FontSize="9.5" Opacity="0.82" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource FlatBtn}" Padding="0,5" Tag="max" Click="Preset_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsPresetMax, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsPresetMax, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsPresetMax, Converter={StaticResource PresetFg}}">
+                                <StackPanel HorizontalAlignment="Center">
+                                    <TextBlock Text="Max" FontSize="10.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding PresetMaxNits}" FontSize="9.5" Opacity="0.82" HorizontalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </UniformGrid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Display 1: ASUS PG32UCDP (Cyan) -->
+                <Border CornerRadius="11" Background="{StaticResource CardBgBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1" Padding="11,9" Margin="0,0,0,9">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="ASUS PG32UCDP" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Bottom"/>
+                            <TextBlock Grid.Column="1" Text="{Binding SwiftBadge}" FontSize="10" FontWeight="Medium" Foreground="{StaticResource CyanBrush}"
+                                       Margin="6,0,6,1" TextTrimming="CharacterEllipsis" VerticalAlignment="Bottom"/>
+                            <TextBlock Grid.Column="2" Text="{Binding SwiftReadout}" FontSize="12" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Bottom"/>
+                        </Grid>
+                        <Slider Style="{StaticResource LuxSlider}" Foreground="{StaticResource CyanBrush}"
+                                IsEnabled="{Binding SwiftAvailable}"
+                                Minimum="{Binding SwiftMin}" Maximum="{Binding SwiftMax}"
+                                Value="{Binding SwiftValue, Mode=TwoWay}"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Display 2: MacBook Pro XDR (Green — identical order to macOS!) -->
+                <Border CornerRadius="11" Background="{StaticResource CardBgBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1" Padding="11,9" Margin="0,0,0,9">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="MacBook Pro XDR" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Bottom"/>
+                            <TextBlock Grid.Column="1" Text="{Binding RetinaBadge}" FontSize="10" FontWeight="Medium" Foreground="{StaticResource GreenBrush}"
+                                       Margin="6,0,6,1" TextTrimming="CharacterEllipsis" VerticalAlignment="Bottom"/>
+                            <TextBlock Grid.Column="2" Text="{Binding RetinaReadout}" FontSize="12" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Bottom"/>
+                        </Grid>
+                        <Slider Style="{StaticResource LuxSlider}" Foreground="{StaticResource GreenBrush}"
+                                IsEnabled="{Binding MacOnline}"
+                                Minimum="{Binding RetinaMinNits}" Maximum="{Binding RetinaMaxNits}"
+                                Value="{Binding RetinaNits, Mode=TwoWay}"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Display 3: Legion Pro 7 OLED (Violet — identical order to macOS!) -->
+                <Border CornerRadius="11" Background="{StaticResource CardBgBrush}" BorderBrush="{StaticResource CardBorderBrush}" BorderThickness="1" Padding="11,9" Margin="0,0,0,9">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Legion Pro 7 OLED" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Bottom"/>
+                            <TextBlock Grid.Column="1" Text="{Binding LegionBadge}" FontSize="10" FontWeight="Medium" Foreground="{StaticResource VioletBrush}"
+                                       Margin="6,0,6,1" TextTrimming="CharacterEllipsis" VerticalAlignment="Bottom"/>
+                            <TextBlock Grid.Column="2" Text="{Binding LegionReadout}" FontSize="12" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Bottom"/>
+                        </Grid>
+                        <Slider Style="{StaticResource LuxSlider}" Foreground="{StaticResource VioletBrush}"
+                                Minimum="0" Maximum="100"
+                                Value="{Binding LegionWmi, Mode=TwoWay}"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- 3-Pill Toggle Row (1:1 parity with macOS DeskLuxPopoverView) -->
+                <UniformGrid Columns="3" Margin="0,0,0,8">
+                    <Button Style="{StaticResource FlatBtn}" Padding="6,7" Margin="0,0,6,0" FontSize="10.5" FontWeight="SemiBold"
+                            Background="{Binding SyncPeer, Converter={StaticResource ToggleBg}}"
+                            Foreground="{Binding SyncPeer, Converter={StaticResource ToggleFg}}"
+                            Content="{Binding SyncPeerButtonLabel}" Click="ToggleSyncPeer_Click"/>
+                    <Button Style="{StaticResource FlatBtn}" Padding="6,7" Margin="0,0,6,0" FontSize="10.5" FontWeight="SemiBold"
+                            Background="{Binding LockToSwiftMax, Converter={StaticResource ToggleBg}}"
+                            Foreground="{Binding LockToSwiftMax, Converter={StaticResource ToggleFg}}"
+                            Content="{Binding CapSwiftLabel}" Click="ToggleCapSwift_Click"/>
+                    <Button Style="{StaticResource FlatBtn}" Padding="6,7" FontSize="10.5" FontWeight="SemiBold"
+                            Background="{Binding FollowLaptopKeys, Converter={StaticResource ToggleBg}}"
+                            Foreground="{Binding FollowLaptopKeys, Converter={StaticResource ToggleFg}}"
+                            Content="⌨ Follow Fn" Click="ToggleFollowFn_Click"/>
+                </UniformGrid>
+
+                <!-- Bottom Action Row: Match Local (Ctrl+Alt+L) + Mesh Displays-Off (Keep Machines Awake) -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="7"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Grid.Column="0" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10"
+                            Padding="11,8" BorderThickness="1" BorderBrush="#4D60CDFF"
+                            Background="#2660CDFF" Foreground="{StaticResource CyanBrush}"
+                            FontSize="11" FontWeight="SemiBold"
+                            Content="✦ Match Local" Click="MatchLocal_Click"
+                            ToolTip="Sync all 3 displays to current local Swift / Legion brightness (Ctrl+Alt+L)"/>
+                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10"
+                            HorizontalContentAlignment="Stretch"
+                            Padding="10,8" BorderThickness="1" BorderBrush="#52A78BFA"
+                            Click="DisplaysOffKeepAwake_Click"
+                            ToolTip="Turn off ASUS PG32UCDP, MacBook Pro XDR, and Legion Pro 7 OLED while keeping both machines awake (audio stays on)">
+                        <Button.Background>
+                            <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                <GradientStop Color="#29A78BFA" Offset="0"/>
+                                <GradientStop Color="#1C60CDFF" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Button.Background>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                <TextBlock Text="☾" FontSize="12" FontWeight="Bold" Foreground="{StaticResource VioletBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="Displays Off" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <Border Grid.Column="1" CornerRadius="9" Padding="6.5,2.5" Background="#2460CDFF" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding DisplaysOffScopePill}" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource CyanBrush}"/>
+                            </Border>
+                        </Grid>
+                    </Button>
+                </Grid>
+            </StackPanel>
+
+            <!-- TAB 1: CALIBRATE & MATCH (1:1 parity with macOS DeskLuxPopoverView) -->
+            <StackPanel Margin="14,0,14,10" Visibility="{Binding ActiveTab, Converter={StaticResource TabVis}, ConverterParameter=1}">
+                <!-- 1. Anchor Jumps -->
+                <Border CornerRadius="11" Background="{StaticResource CardBgBrush}" Padding="11" Margin="0,0,0,9">
+                    <StackPanel>
+                        <TextBlock Text="1. PICK ANCHOR LUMINANCE" FontSize="10" FontWeight="Bold" Foreground="{StaticResource GoldBrush}" Margin="0,0,0,5"/>
+                        <TextBlock Text="Jump all 3 displays to an anchor point, open the Calibration Studio, then nudge Retina &amp; Legion to match Swift visually."
+                                   TextWrapping="Wrap" FontSize="10.8" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,8"/>
+                        <UniformGrid Columns="4">
+                            <Button Style="{StaticResource FlatBtn}" Content="100 nits" Padding="0,6" Margin="0,0,5,0" FontSize="11" FontWeight="SemiBold" Tag="100" Click="CalAnchor_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsAnchor100, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsAnchor100, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsAnchor100, Converter={StaticResource PresetFg}}"/>
+                            <Button Style="{StaticResource FlatBtn}" Content="160 nits" Padding="0,6" Margin="0,0,5,0" FontSize="11" FontWeight="SemiBold" Tag="160" Click="CalAnchor_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsAnchor160, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsAnchor160, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsAnchor160, Converter={StaticResource PresetFg}}"/>
+                            <Button Style="{StaticResource FlatBtn}" Content="240 nits" Padding="0,6" Margin="0,0,5,0" FontSize="11" FontWeight="SemiBold" Tag="240" Click="CalAnchor_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsAnchor240, Converter={StaticResource PresetMatchBg}}"
+                                    BorderBrush="{Binding IsAnchor240, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{StaticResource GoldBrush}"/>
+                            <Button Style="{StaticResource FlatBtn}" Content="265 nits" Padding="0,6" FontSize="11" FontWeight="SemiBold" Tag="265" Click="CalAnchor_Click"
+                                    BorderThickness="1"
+                                    Background="{Binding IsAnchor265, Converter={StaticResource PresetBg}}"
+                                    BorderBrush="{Binding IsAnchor265, Converter={StaticResource PresetBorder}}"
+                                    Foreground="{Binding IsAnchor265, Converter={StaticResource PresetFg}}"/>
+                        </UniformGrid>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. Match & Trim Per Display -->
+                <Border CornerRadius="11" Background="{StaticResource CardBgBrush}" Padding="11" Margin="0,0,0,9">
+                    <StackPanel>
+                        <TextBlock Text="2. MATCH &amp; TRIM PER DISPLAY" FontSize="10" FontWeight="Bold" Foreground="{StaticResource CyanBrush}" Margin="0,0,0,7"/>
+
+                        <Grid Margin="0,0,0,7">
+                            <TextBlock Text="{Binding SwiftRefHeader}" FontSize="11.5" Foreground="{StaticResource TextSecondary}"/>
+                            <TextBlock Text="{Binding SwiftReadout}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource CyanBrush}" HorizontalAlignment="Right"/>
+                        </Grid>
+
+                        <!-- MacBook XDR (Retina) + Scale Trim -->
+                        <Grid Margin="0,0,0,3">
+                            <TextBlock Text="MacBook XDR (Retina)" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                            <TextBlock Text="{Binding RetinaReadout}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource GreenBrush}" HorizontalAlignment="Right"/>
+                        </Grid>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="−" Width="22" Height="20" Margin="0,0,6,0" IsEnabled="{Binding MacOnline}" Click="RetinaMinus_Click"/>
+                            <Slider Grid.Column="1" Style="{StaticResource LuxSlider}" Foreground="{StaticResource GreenBrush}" IsEnabled="{Binding MacOnline}" Minimum="{Binding RetinaMinNits}" Maximum="{Binding RetinaMaxNits}" Value="{Binding RetinaNits, Mode=TwoWay}"/>
+                            <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="+" Width="22" Height="20" Margin="6,0,0,0" IsEnabled="{Binding MacOnline}" Click="RetinaPlus_Click"/>
+                        </Grid>
+                        <Grid Margin="0,0,0,7">
+                            <TextBlock Text="{Binding RetinaScaleLabel}" FontSize="10" FontFamily="Consolas" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="5" Content="−0.01" FontSize="10" FontFamily="Consolas" Padding="7,2" Margin="0,0,5,0" Click="RetinaScaleMinus_Click"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="5" Content="+0.01" FontSize="10" FontFamily="Consolas" Padding="7,2" Click="RetinaScalePlus_Click"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <Border Height="1" Background="#14FFFFFF" Margin="0,0,0,7"/>
+
+                        <!-- Legion OLED (WMI) + WMI Trim -->
+                        <Grid Margin="0,0,0,3">
+                            <TextBlock Text="Legion OLED (WMI)" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+                            <TextBlock Text="{Binding LegionReadout}" FontSize="11.5" FontWeight="Bold" Foreground="{StaticResource VioletBrush}" HorizontalAlignment="Right"/>
+                        </Grid>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="−" Width="22" Height="20" Margin="0,0,6,0" Click="LegionMinus_Click"/>
+                            <Slider Grid.Column="1" Style="{StaticResource LuxSlider}" Foreground="{StaticResource VioletBrush}" Minimum="0" Maximum="100" Value="{Binding LegionWmi, Mode=TwoWay}"/>
+                            <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="+" Width="22" Height="20" Margin="6,0,0,0" Click="LegionPlus_Click"/>
+                        </Grid>
+                        <Grid>
+                            <TextBlock Text="{Binding LegionTrimLabel}" FontSize="10" FontFamily="Consolas" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="5" Content="−1%" FontSize="10" FontFamily="Consolas" Padding="7,2" Margin="0,0,5,0" Click="LegionTrimMinus_Click"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="5" Content="+1%" FontSize="10" FontFamily="Consolas" Padding="7,2" Click="LegionTrimPlus_Click"/>
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- 3. Calibration Studio + Save Anchor -->
+                <Grid Margin="0,0,0,9">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="7"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Content="◫ Calibration Studio" Padding="8,8" FontSize="11.5" FontWeight="SemiBold"
+                            Background="{StaticResource CyanSoftBrush}" Foreground="{StaticResource CyanBrush}" Click="TogglePatches_Click"/>
+                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Content="✓ Save Anchor + Sync" Padding="8,8" FontSize="11.5" FontWeight="SemiBold"
+                            Background="{StaticResource GoldSoftBrush}" Foreground="{StaticResource GoldBrush}" Click="SaveCalibration_Click"/>
+                </Grid>
+
+                <!-- 4. Curve Summary + Push Config -->
+                <Border CornerRadius="10" Background="#0CFFFFFF" Padding="10">
+                    <StackPanel>
+                        <TextBlock Text="{Binding CurveSummary}" FontSize="10" FontFamily="Consolas" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"/>
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="7" Content="{Binding PushConfigButtonLabel}" FontSize="10.5" FontWeight="SemiBold"
+                                Padding="9,4.5" Margin="0,6,0,0" HorizontalAlignment="Right" Click="PushConfig_Click"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- FOOTER BAR (exact twin of macOS footerBar) -->
+            <Border Height="1" Background="#1AFFFFFF"/>
+            <Grid Margin="14,8,14,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding StatusMessage}" FontSize="10.5" Foreground="{StaticResource TextSecondary}"
+                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <TextBlock Grid.Column="1" Text="Ctrl+Alt+D" FontSize="9.5" FontWeight="SemiBold" FontFamily="Consolas"
+                           Foreground="#BFA6B0BE" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <Button Grid.Column="2" Style="{StaticResource FlatBtn}" Background="Transparent" Foreground="{StaticResource TextSecondary}"
+                        Content="Quit" FontSize="11" FontWeight="Medium" Padding="4,1" Click="Quit_Click"/>
+            </Grid>
+        </StackPanel>
+    </Border>
+</Window>

@@ -1,0 +1,789 @@
+import Foundation
+
+struct SwiftDisplayConfig: Codable, Sendable {
+    var label: String
+    var edidPrefix: String
+    var friendlyMatch: String
+    var macName: String
+    var maxSdrNits: Double
+    var minHdrSdrWhiteNits: Double
+    var maxHdrSdrWhiteNits: Double
+    var hdrNitsScale: Double
+    var hdrNitsOffset: Double
+    var sdrCurve: [[Double]]
+
+    static let defaultSdrCurve: [[Double]] = [
+        [25, 0], [60, 14], [100, 30], [140, 46], [180, 64], [220, 82], [265, 100]
+    ]
+
+    init(
+        label: String = "ASUS PG32UCDP (Swift)",
+        edidPrefix: String = "AUS32F4",
+        friendlyMatch: String = "PG32UCDP",
+        macName: String = "Swift",
+        maxSdrNits: Double = 265,
+        minHdrSdrWhiteNits: Double = 80,
+        maxHdrSdrWhiteNits: Double = 480,
+        hdrNitsScale: Double = 1.0,
+        hdrNitsOffset: Double = 0.0,
+        sdrCurve: [[Double]] = SwiftDisplayConfig.defaultSdrCurve
+    ) {
+        self.label = label
+        self.edidPrefix = edidPrefix
+        self.friendlyMatch = friendlyMatch
+        self.macName = macName
+        self.maxSdrNits = maxSdrNits
+        self.minHdrSdrWhiteNits = minHdrSdrWhiteNits
+        self.maxHdrSdrWhiteNits = maxHdrSdrWhiteNits
+        self.hdrNitsScale = hdrNitsScale
+        self.hdrNitsOffset = hdrNitsOffset
+        self.sdrCurve = sdrCurve
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? "ASUS PG32UCDP (Swift)"
+        self.edidPrefix = try c.decodeIfPresent(String.self, forKey: .edidPrefix) ?? "AUS32F4"
+        self.friendlyMatch = try c.decodeIfPresent(String.self, forKey: .friendlyMatch) ?? "PG32UCDP"
+        self.macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Swift"
+        self.maxSdrNits = try c.decodeIfPresent(Double.self, forKey: .maxSdrNits) ?? 265
+        self.minHdrSdrWhiteNits = try c.decodeIfPresent(Double.self, forKey: .minHdrSdrWhiteNits) ?? 80
+        self.maxHdrSdrWhiteNits = try c.decodeIfPresent(Double.self, forKey: .maxHdrSdrWhiteNits) ?? 480
+        self.hdrNitsScale = try c.decodeIfPresent(Double.self, forKey: .hdrNitsScale) ?? 1.0
+        self.hdrNitsOffset = try c.decodeIfPresent(Double.self, forKey: .hdrNitsOffset) ?? 0.0
+        let decodedCurve = try c.decodeIfPresent([[Double]].self, forKey: .sdrCurve) ?? Self.defaultSdrCurve
+        self.sdrCurve = decodedCurve.count >= 2 ? decodedCurve : Self.defaultSdrCurve
+    }
+}
+
+struct LegionDisplayConfig: Codable, Sendable {
+    var label: String
+    var edidPrefix: String
+    var maxNits: Double
+    var minNits: Double
+    var trimOffset: Int
+    var keepSdrWhiteAtBaseline: Bool
+    var wmiCurve: [[Double]]
+
+    static let defaultWmiCurve: [[Double]] = [
+        [15, 5], [40, 18], [80, 32], [100, 41], [120, 44], [160, 54],
+        [200, 62], [240, 70], [264, 75], [320, 83], [400, 92], [500, 100]
+    ]
+
+    init(
+        label: String = "Legion Pro 7 OLED",
+        edidPrefix: String = "SDC420B",
+        maxNits: Double = 500,
+        minNits: Double = 15,
+        trimOffset: Int = 0,
+        keepSdrWhiteAtBaseline: Bool = true,
+        wmiCurve: [[Double]] = LegionDisplayConfig.defaultWmiCurve
+    ) {
+        self.label = label
+        self.edidPrefix = edidPrefix
+        self.maxNits = maxNits
+        self.minNits = minNits
+        self.trimOffset = trimOffset
+        self.keepSdrWhiteAtBaseline = keepSdrWhiteAtBaseline
+        self.wmiCurve = wmiCurve
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? "Legion Pro 7 OLED"
+        self.edidPrefix = try c.decodeIfPresent(String.self, forKey: .edidPrefix) ?? "SDC420B"
+        self.maxNits = try c.decodeIfPresent(Double.self, forKey: .maxNits) ?? 500
+        self.minNits = try c.decodeIfPresent(Double.self, forKey: .minNits) ?? 15
+        self.trimOffset = try c.decodeIfPresent(Int.self, forKey: .trimOffset) ?? 0
+        self.keepSdrWhiteAtBaseline = try c.decodeIfPresent(Bool.self, forKey: .keepSdrWhiteAtBaseline) ?? true
+        let decodedCurve = try c.decodeIfPresent([[Double]].self, forKey: .wmiCurve) ?? Self.defaultWmiCurve
+        self.wmiCurve = decodedCurve.count >= 2 ? decodedCurve : Self.defaultWmiCurve
+    }
+}
+
+struct RetinaDisplayConfig: Codable, Sendable {
+    var label: String
+    var macName: String
+    var maxNits: Double
+    var minNits: Double
+    var nitsScale: Double
+    var nitsOffset: Double
+
+    init(
+        label: String = "MacBook Pro XDR (Retina)",
+        macName: String = "Retina",
+        maxNits: Double = 500,
+        minNits: Double = 15,
+        nitsScale: Double = 1.205,
+        nitsOffset: Double = 0.0
+    ) {
+        self.label = label
+        self.macName = macName
+        self.maxNits = maxNits
+        self.minNits = minNits
+        self.nitsScale = nitsScale
+        self.nitsOffset = nitsOffset
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? "MacBook Pro XDR (Retina)"
+        self.macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Retina"
+        self.maxNits = try c.decodeIfPresent(Double.self, forKey: .maxNits) ?? 500
+        self.minNits = try c.decodeIfPresent(Double.self, forKey: .minNits) ?? 15
+        self.nitsScale = try c.decodeIfPresent(Double.self, forKey: .nitsScale) ?? 1.205
+        self.nitsOffset = try c.decodeIfPresent(Double.self, forKey: .nitsOffset) ?? 0.0
+    }
+}
+
+struct DisplaysConfig: Codable, Sendable {
+    var swift: SwiftDisplayConfig
+    var legion: LegionDisplayConfig
+    var retina: RetinaDisplayConfig
+
+    init(
+        swift: SwiftDisplayConfig = SwiftDisplayConfig(),
+        legion: LegionDisplayConfig = LegionDisplayConfig(),
+        retina: RetinaDisplayConfig = RetinaDisplayConfig()
+    ) {
+        self.swift = swift
+        self.legion = legion
+        self.retina = retina
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.swift = try c.decodeIfPresent(SwiftDisplayConfig.self, forKey: .swift) ?? SwiftDisplayConfig()
+        self.legion = try c.decodeIfPresent(LegionDisplayConfig.self, forKey: .legion) ?? LegionDisplayConfig()
+        self.retina = try c.decodeIfPresent(RetinaDisplayConfig.self, forKey: .retina) ?? RetinaDisplayConfig()
+    }
+}
+
+struct PeerEntryConfig: Codable, Sendable {
+    var name: String
+    var os: String
+    var url: String
+    var tailscaleIp: String
+    var enabled: Bool
+
+    init(name: String = "", os: String = "", url: String = "", tailscaleIp: String = "", enabled: Bool = true) {
+        self.name = name
+        self.os = os
+        self.url = url
+        self.tailscaleIp = tailscaleIp
+        self.enabled = enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.os = try c.decodeIfPresent(String.self, forKey: .os) ?? ""
+        self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.tailscaleIp = try c.decodeIfPresent(String.self, forKey: .tailscaleIp) ?? ""
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+}
+
+struct ScheduleEntryConfig: Codable, Sendable {
+    var time: String
+    var nits: Double
+    var preset: String?
+    var label: String?
+
+    init(time: String = "08:00", nits: Double = 240, preset: String? = nil, label: String? = nil) {
+        self.time = time
+        self.nits = nits
+        self.preset = preset
+        self.label = label
+    }
+}
+
+struct ScheduleConfig: Codable, Sendable {
+    var enabled: Bool
+    var mode: String
+    var entries: [ScheduleEntryConfig]
+
+    static let defaultEntries: [ScheduleEntryConfig] = [
+        ScheduleEntryConfig(time: "07:30", nits: 240, preset: "match", label: "Morning"),
+        ScheduleEntryConfig(time: "18:30", nits: 140, preset: "evening", label: "Evening"),
+        ScheduleEntryConfig(time: "21:30", nits: 90, preset: "night_oled", label: "Night OLED")
+    ]
+
+    init(enabled: Bool = false, mode: String = "time_of_day", entries: [ScheduleEntryConfig] = ScheduleConfig.defaultEntries) {
+        self.enabled = enabled
+        self.mode = mode
+        self.entries = entries
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "time_of_day"
+        self.entries = try c.decodeIfPresent([ScheduleEntryConfig].self, forKey: .entries) ?? Self.defaultEntries
+    }
+}
+
+struct DeskLuxConfig: Codable, Sendable {
+    var version: Int
+    var targetNits: Double
+    var lockToSwiftMax: Bool
+    var followLaptopKeys: Bool
+    var syncPeer: Bool
+    var primarySource: String
+    var localName: String
+    var peerName: String
+    var peerUrl: String
+    var peers: [PeerEntryConfig]
+    var sonosIp: String
+    var sonosInterface: String
+    var schedule: ScheduleConfig
+
+    // AI Agent / Embedded MCP Guardrails
+    var agentMcpEnabled: Bool
+    var agentMcpPort: Int
+    var agentRemoteToken: String
+    var agentAllowRemote: Bool
+    var agentMinNits: Double
+    var agentMaxNits: Double
+    var agentAllowDisplayPower: Bool
+    var agentAllowLock: Bool
+
+    var nitsSteps: [Double]
+    var presets: [String: Double]
+    var displays: DisplaysConfig
+
+    static let defaultSteps: [Double] = [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500]
+    static let defaultPresets: [String: Double] = [
+        "night": 90, "dim": 140, "desk": 200, "match": 240, "bright": 265, "max": 450
+    ]
+    static let builtInLightingPresets: [String: Double] = [
+        "darkroom": 40, "night_oled": 90, "evening": 140, "studio": 200,
+        "match": 240, "daylight": 265, "max": 450
+    ]
+
+    struct PresetItem: Identifiable, Sendable {
+        let key: String
+        let label: String
+        var id: String { key }
+    }
+
+    static let orderedPresetKeys: [PresetItem] = [
+        PresetItem(key: "night", label: "Night"),
+        PresetItem(key: "dim", label: "Dim"),
+        PresetItem(key: "desk", label: "Desk"),
+        PresetItem(key: "match", label: "Match"),
+        PresetItem(key: "bright", label: "Bright"),
+        PresetItem(key: "max", label: "Max")
+    ]
+
+    enum CodingKeys: String, CodingKey {
+        case version, targetNits, lockToSwiftMax, followLaptopKeys, syncPeer
+        case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
+        case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentAllowRemote
+        case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock
+        case nitsSteps, presets, displays, effectiveMaxNits
+    }
+
+    init(
+        version: Int = 1,
+        targetNits: Double = 240,
+        lockToSwiftMax: Bool = false,
+        followLaptopKeys: Bool = true,
+        syncPeer: Bool = true,
+        primarySource: String = "auto",
+        localName: String = "",
+        peerName: String = "",
+        peerUrl: String = "",
+        peers: [PeerEntryConfig] = [],
+        sonosIp: String = "",
+        sonosInterface: String = "",
+        schedule: ScheduleConfig = ScheduleConfig(),
+        agentMcpEnabled: Bool = true,
+        agentMcpPort: Int = 18432,
+        agentRemoteToken: String = "",
+        agentAllowRemote: Bool = false,
+        agentMinNits: Double = 15,
+        agentMaxNits: Double = 450,
+        agentAllowDisplayPower: Bool = true,
+        agentAllowLock: Bool = false,
+        nitsSteps: [Double] = DeskLuxConfig.defaultSteps,
+        presets: [String: Double] = DeskLuxConfig.defaultPresets,
+        displays: DisplaysConfig = DisplaysConfig()
+    ) {
+        self.version = version
+        self.targetNits = targetNits
+        self.lockToSwiftMax = lockToSwiftMax
+        self.followLaptopKeys = followLaptopKeys
+        self.syncPeer = syncPeer
+        self.primarySource = primarySource
+        self.localName = localName
+        self.peerName = peerName
+        self.peerUrl = peerUrl
+        self.peers = peers
+        self.sonosIp = sonosIp
+        self.sonosInterface = sonosInterface
+        self.schedule = schedule
+        self.agentMcpEnabled = agentMcpEnabled
+        self.agentMcpPort = (1024...65535).contains(agentMcpPort) ? agentMcpPort : 18432
+        self.agentRemoteToken = agentRemoteToken
+        self.agentAllowRemote = agentAllowRemote
+        self.agentMinNits = min(max(agentMinNits, 15.0), 500.0)
+        self.agentMaxNits = min(max(agentMaxNits, self.agentMinNits), 500.0)
+        self.agentAllowDisplayPower = agentAllowDisplayPower
+        self.agentAllowLock = agentAllowLock
+        self.nitsSteps = nitsSteps.sorted()
+        self.presets = presets
+        self.displays = displays
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.targetNits = try c.decodeIfPresent(Double.self, forKey: .targetNits) ?? 240
+        self.lockToSwiftMax = try c.decodeIfPresent(Bool.self, forKey: .lockToSwiftMax) ?? false
+        self.followLaptopKeys = try c.decodeIfPresent(Bool.self, forKey: .followLaptopKeys) ?? true
+        self.syncPeer = try c.decodeIfPresent(Bool.self, forKey: .syncPeer) ?? true
+        self.primarySource = try c.decodeIfPresent(String.self, forKey: .primarySource) ?? "auto"
+        self.localName = try c.decodeIfPresent(String.self, forKey: .localName) ?? ""
+        self.peerName = try c.decodeIfPresent(String.self, forKey: .peerName) ?? ""
+        self.peerUrl = try c.decodeIfPresent(String.self, forKey: .peerUrl) ?? ""
+        self.peers = try c.decodeIfPresent([PeerEntryConfig].self, forKey: .peers) ?? []
+        self.sonosIp = try c.decodeIfPresent(String.self, forKey: .sonosIp) ?? ""
+        self.sonosInterface = try c.decodeIfPresent(String.self, forKey: .sonosInterface) ?? ""
+        self.schedule = try c.decodeIfPresent(ScheduleConfig.self, forKey: .schedule) ?? ScheduleConfig()
+        self.agentMcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentMcpEnabled) ?? true
+        let decodedPort = try c.decodeIfPresent(Int.self, forKey: .agentMcpPort) ?? 18432
+        self.agentMcpPort = (1024...65535).contains(decodedPort) ? decodedPort : 18432
+        self.agentRemoteToken = try c.decodeIfPresent(String.self, forKey: .agentRemoteToken) ?? ""
+        self.agentAllowRemote = try c.decodeIfPresent(Bool.self, forKey: .agentAllowRemote) ?? false
+        let minN = try c.decodeIfPresent(Double.self, forKey: .agentMinNits) ?? 15.0
+        let maxN = try c.decodeIfPresent(Double.self, forKey: .agentMaxNits) ?? 450.0
+        self.agentMinNits = min(max(minN, 15.0), 500.0)
+        self.agentMaxNits = min(max(maxN, self.agentMinNits), 500.0)
+        self.agentAllowDisplayPower = try c.decodeIfPresent(Bool.self, forKey: .agentAllowDisplayPower) ?? true
+        self.agentAllowLock = try c.decodeIfPresent(Bool.self, forKey: .agentAllowLock) ?? false
+        let steps = try c.decodeIfPresent([Double].self, forKey: .nitsSteps) ?? Self.defaultSteps
+        self.nitsSteps = (steps.count >= 2 ? steps : Self.defaultSteps).sorted()
+        let pr = try c.decodeIfPresent([String: Double].self, forKey: .presets) ?? Self.defaultPresets
+        self.presets = pr.isEmpty ? Self.defaultPresets : pr
+        self.displays = try c.decodeIfPresent(DisplaysConfig.self, forKey: .displays) ?? DisplaysConfig()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(targetNits, forKey: .targetNits)
+        try c.encode(lockToSwiftMax, forKey: .lockToSwiftMax)
+        try c.encode(followLaptopKeys, forKey: .followLaptopKeys)
+        try c.encode(syncPeer, forKey: .syncPeer)
+        try c.encode(primarySource, forKey: .primarySource)
+        try c.encode(localName, forKey: .localName)
+        try c.encode(peerName, forKey: .peerName)
+        try c.encode(peerUrl, forKey: .peerUrl)
+        try c.encode(peers, forKey: .peers)
+        try c.encode(sonosIp, forKey: .sonosIp)
+        try c.encode(sonosInterface, forKey: .sonosInterface)
+        try c.encode(schedule, forKey: .schedule)
+        try c.encode(agentMcpEnabled, forKey: .agentMcpEnabled)
+        try c.encode(agentMcpPort, forKey: .agentMcpPort)
+        try c.encode(agentRemoteToken, forKey: .agentRemoteToken)
+        try c.encode(agentAllowRemote, forKey: .agentAllowRemote)
+        try c.encode(agentMinNits, forKey: .agentMinNits)
+        try c.encode(agentMaxNits, forKey: .agentMaxNits)
+        try c.encode(agentAllowDisplayPower, forKey: .agentAllowDisplayPower)
+        try c.encode(agentAllowLock, forKey: .agentAllowLock)
+        try c.encode(nitsSteps.sorted(), forKey: .nitsSteps)
+        try c.encode(presets, forKey: .presets)
+        try c.encode(displays, forKey: .displays)
+        try c.encode(effectiveMaxNits, forKey: .effectiveMaxNits)
+    }
+
+    static var configDir: URL {
+        if let custom = ProcessInfo.processInfo.environment["DESKLUX_CONFIG_PATH"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom).deletingLastPathComponent()
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("desk-brightness", isDirectory: true)
+    }
+
+    static var configURL: URL {
+        if let custom = ProcessInfo.processInfo.environment["DESKLUX_CONFIG_PATH"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom)
+        }
+        return configDir.appendingPathComponent("config.json", isDirectory: false)
+    }
+
+    static func load() -> DeskLuxConfig {
+        let url = configURL
+        if let data = try? Data(contentsOf: url),
+           let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: data) {
+            return cfg
+        }
+        let def = DeskLuxConfig()
+        def.save()
+        return def
+    }
+
+    func effectiveMcpPort() -> UInt16 {
+        if let env = ProcessInfo.processInfo.environment["DESKLUX_MCP_PORT"],
+           let p = Int(env.trimmingCharacters(in: .whitespacesAndNewlines)),
+           (1024...65535).contains(p) {
+            return UInt16(p)
+        }
+        return UInt16((1024...65535).contains(agentMcpPort) ? agentMcpPort : 18432)
+    }
+
+    func effectiveRemoteToken() -> String {
+        if let env = ProcessInfo.processInfo.environment["DESKLUX_MCP_TOKEN"] {
+            let trimmed = env.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func resolveLocalHostName() -> String {
+        if let env = ProcessInfo.processInfo.environment["DESKLUX_LOCAL_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return env
+        }
+        if let macEntry = peers.first(where: {
+            $0.enabled && !$0.name.isEmpty &&
+            ($0.os.lowercased() == "macos" || $0.os.lowercased() == "darwin")
+        }) {
+            return macEntry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let ln = localName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ln.isEmpty { return ln }
+        if let meshSelf = Self.readMeshSelfName() { return meshSelf }
+        let host = ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init) ?? ""
+        return host.isEmpty ? "studio-mac" : host.lowercased()
+    }
+
+    func resolveWindowsPeerEndpoint() -> (name: String, url: String?) {
+        let envUrl = ProcessInfo.processInfo.environment["DESKLUX_PEER_URL"]?.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t")) ?? ""
+        let envName = ProcessInfo.processInfo.environment["DESKLUX_PEER_NAME"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !envUrl.isEmpty {
+            return (envName.isEmpty ? "win-peer" : envName, envUrl)
+        }
+
+        if let winEntry = peers.first(where: {
+            $0.enabled && !$0.url.isEmpty && $0.os.lowercased() == "windows"
+        }) {
+            let n = winEntry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (n.isEmpty ? "win-peer" : n, winEntry.url.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t")))
+        }
+
+        let explicitUrl = peerUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+        let explicitName = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicitUrl.isEmpty {
+            return (explicitName.isEmpty ? "win-peer" : explicitName, explicitUrl)
+        }
+
+        let mesh = Self.readMeshPeerByOs("windows", preferredName: explicitName)
+        if let u = mesh.url, !u.isEmpty {
+            return (mesh.name ?? "win-peer", u)
+        }
+
+        return (explicitName.isEmpty ? "win-peer" : explicitName, nil)
+    }
+
+    private static func readMeshSelfName() -> String? {
+        let peersURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/antigravity-mesh/peers.json")
+        guard let data = try? Data(contentsOf: peersURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let selfName = root["self"] as? String else { return nil }
+        let trimmed = selfName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func readMeshPeerByOs(_ targetOs: String, preferredName: String) -> (name: String?, url: String?) {
+        let peersURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/antigravity-mesh/peers.json")
+        guard let data = try? Data(contentsOf: peersURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let peersMap = root["peers"] as? [String: Any] else { return (nil, nil) }
+        let selfName = (root["self"] as? String ?? "").lowercased()
+
+        if !preferredName.isEmpty,
+           let pref = peersMap[preferredName] as? [String: Any],
+           let u = pref["url"] as? String {
+            let clean = u.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+            if !clean.isEmpty { return (preferredName, clean) }
+        }
+
+        for (k, v) in peersMap.sorted(by: { $0.key < $1.key }) {
+            if k.lowercased() == selfName { continue }
+            guard let obj = v as? [String: Any] else { continue }
+            let osVal = (obj["os"] as? String ?? "").lowercased()
+            guard osVal == targetOs.lowercased() else { continue }
+            if let u = obj["url"] as? String {
+                let clean = u.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+                if !clean.isEmpty { return (k, clean) }
+            }
+        }
+        return (nil, nil)
+    }
+
+    func toJSONString() -> String? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func toSanitizedJSONString() -> String {
+        var copy = self
+        if !copy.agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copy.agentRemoteToken = "***REDACTED***"
+        }
+        return copy.toJSONString() ?? "{}"
+    }
+
+    @discardableResult
+    func save() -> Bool {
+        do {
+            let dir = Self.configDir
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(self)
+            try data.write(to: Self.configURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    var effectiveMaxNits: Double {
+        lockToSwiftMax ? displays.swift.maxSdrNits : 500.0
+    }
+
+    func clampTargetNits(_ nits: Double) -> Double {
+        min(max(nits.rounded(), 15.0), effectiveMaxNits)
+    }
+
+    func presetValue(named raw: String) -> Double? {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for (k, v) in presets where k.lowercased() == low {
+            return v
+        }
+        if let v = Self.builtInLightingPresets[low] {
+            return v
+        }
+        return nil
+    }
+
+    func allPresets() -> [String: Double] {
+        var merged = Self.builtInLightingPresets
+        for (k, v) in presets { merged[k] = v }
+        return merged
+    }
+
+    func stepNits(current: Double, delta: Int) -> Double {
+        if delta == 0 { return clampTargetNits(current) }
+        let lim = effectiveMaxNits + 0.5
+        let steps = nitsSteps.filter { $0 <= lim }.sorted()
+        guard !steps.isEmpty else { return clampTargetNits(current) }
+        if delta > 0 {
+            guard let idx = steps.firstIndex(where: { $0 > current + 2.0 }) else {
+                return steps[steps.count - 1]
+            }
+            let targetIdx = min(steps.count - 1, idx + delta - 1)
+            return steps[targetIdx]
+        } else {
+            guard let idx = steps.lastIndex(where: { $0 < current - 2.0 }) else {
+                return steps[0]
+            }
+            let targetIdx = max(0, idx + delta + 1)
+            return steps[targetIdx]
+        }
+    }
+
+    // MARK: - Curve Math (1:1 parity with DeskLuxWin)
+
+    static func interpolateForward(_ curve: [[Double]], x: Double) -> Double {
+        let pts = curve.filter { $0.count >= 2 }.sorted { $0[0] < $1[0] }
+        guard let first = pts.first, let last = pts.last else { return 50.0 }
+        if x <= first[0] { return first[1] }
+        if x >= last[0] { return last[1] }
+        for i in 0..<(pts.count - 1) {
+            let x0 = pts[i][0], y0 = pts[i][1]
+            let x1 = pts[i + 1][0], y1 = pts[i + 1][1]
+            if x >= x0 && x <= x1 {
+                let t = (x1 - x0) > 1e-6 ? (x - x0) / (x1 - x0) : 0.0
+                return y0 + t * (y1 - y0)
+            }
+        }
+        return last[1]
+    }
+
+    static func interpolateInverse(_ curve: [[Double]], y: Double) -> Double {
+        let pts = curve.filter { $0.count >= 2 }.sorted { $0[1] < $1[1] }
+        guard let first = pts.first, let last = pts.last else { return 200.0 }
+        if y <= first[1] { return first[0] }
+        if y >= last[1] { return last[0] }
+        for i in 0..<(pts.count - 1) {
+            let x0 = pts[i][0], y0 = pts[i][1]
+            let x1 = pts[i + 1][0], y1 = pts[i + 1][1]
+            if y >= y0 && y <= y1 {
+                let t = (y1 - y0) > 1e-6 ? (y - y0) / (y1 - y0) : 0.0
+                return x0 + t * (x1 - x0)
+            }
+        }
+        return last[0]
+    }
+
+    static func upsertCurvePoint(_ curve: inout [[Double]], nits: Double, rawValue: Double, mergeWindowNits: Double = 10.0) {
+        let roundedNits = nits.rounded()
+        let roundedRaw = (rawValue * 10.0).rounded() / 10.0
+        if let existing = curve.firstIndex(where: { $0.count >= 2 && abs($0[0] - roundedNits) <= mergeWindowNits }) {
+            curve[existing] = [roundedNits, roundedRaw]
+        } else {
+            curve.append([roundedNits, roundedRaw])
+        }
+
+        curve.sort { $0[0] < $1[0] }
+        if let idx = curve.firstIndex(where: { abs($0[0] - roundedNits) < 0.01 }) {
+            if idx > 0 {
+                for i in stride(from: idx - 1, through: 0, by: -1) {
+                    if curve[i][1] > curve[i + 1][1] { curve[i][1] = curve[i + 1][1] }
+                }
+            }
+            if idx + 1 < curve.count {
+                for i in (idx + 1)..<curve.count {
+                    if curve[i][1] < curve[i - 1][1] { curve[i][1] = curve[i - 1][1] }
+                }
+            }
+        }
+    }
+
+    // MARK: - Swift Mappings
+
+    func nitsToSwiftHdrSdrWhite(_ targetNits: Double) -> Int {
+        let s = displays.swift
+        let adjusted = (targetNits * s.hdrNitsScale) + s.hdrNitsOffset
+        let clamped = min(max(adjusted, s.minHdrSdrWhiteNits), s.maxHdrSdrWhiteNits)
+        let raw = Int(((clamped * 1000.0 / 80.0) / 50.0).rounded()) * 50
+        return min(max(raw, 1000), 6000)
+    }
+
+    func swiftHdrSdrWhiteToNits(_ sdrWhiteLevel: Int) -> Double {
+        let s = displays.swift
+        let rawNits = Double(sdrWhiteLevel) * 80.0 / 1000.0
+        let scale = abs(s.hdrNitsScale) > 1e-4 ? s.hdrNitsScale : 1.0
+        return (((rawNits - s.hdrNitsOffset) / scale) * 10.0).rounded() / 10.0
+    }
+
+    func nitsToSwiftSdrPercent(_ targetNits: Double) -> Int {
+        let clamped = min(max(targetNits, 15.0), displays.swift.maxSdrNits)
+        let pct = Int(Self.interpolateForward(displays.swift.sdrCurve, x: clamped).rounded())
+        return min(max(pct, 0), 100)
+    }
+
+    func swiftSdrPercentToNits(_ percent: Double) -> Double {
+        let clamped = min(max(percent, 0.0), 100.0)
+        return (Self.interpolateInverse(displays.swift.sdrCurve, y: clamped) * 10.0).rounded() / 10.0
+    }
+
+    // MARK: - Legion Mappings
+
+    func nitsToLegionWmi(_ targetNits: Double) -> Int {
+        let l = displays.legion
+        let clamped = min(max(targetNits, l.minNits), l.maxNits)
+        let raw = Self.interpolateForward(l.wmiCurve, x: clamped) + Double(l.trimOffset)
+        return min(max(Int(raw.rounded()), 0), 100)
+    }
+
+    func legionWmiToNits(_ wmiPercent: Int) -> Double {
+        let l = displays.legion
+        let adjusted = min(max(Double(wmiPercent - l.trimOffset), 0.0), 100.0)
+        return (Self.interpolateInverse(l.wmiCurve, y: adjusted) * 10.0).rounded() / 10.0
+    }
+
+    /// Finds an integer nits command value (15..500) that maps via DeskLuxWin's curve to the exact WMI percent.
+    func legionWmiToTargetCommandNits(_ wmiPercent: Int) -> Int? {
+        let target = min(max(wmiPercent, 0), 100)
+        if target < nitsToLegionWmi(15.0) { return nil }
+        var bestNits: Int?
+        var bestDiff = Int.max
+        for n in 15...500 {
+            let mapped = nitsToLegionWmi(Double(n))
+            let diff = abs(mapped - target)
+            if diff == 0 { return n }
+            if diff < bestDiff {
+                bestDiff = diff
+                bestNits = n
+            }
+        }
+        return bestDiff <= 1 ? bestNits : nil
+    }
+
+    // MARK: - Retina Mappings
+
+    func nitsToRetinaNits(_ targetNits: Double) -> Double {
+        let r = displays.retina
+        let val = (targetNits * r.nitsScale) + r.nitsOffset
+        let clamped = min(max(val, r.minNits), r.maxNits)
+        return (clamped * 10.0).rounded() / 10.0
+    }
+
+    func retinaNitsToTargetNits(_ retinaNits: Double) -> Double {
+        let r = displays.retina
+        let scale = abs(r.nitsScale) > 1e-4 ? r.nitsScale : 1.0
+        return (((retinaNits - r.nitsOffset) / scale) * 10.0).rounded() / 10.0
+    }
+}
+
+/// Watches ~/.config/desk-brightness for atomic config.json updates from Hammerspoon, Raycast, or DeskLuxWin.
+final class ConfigDirectoryWatcher {
+    private var fd: Int32 = -1
+    private var source: DispatchSourceFileSystemObject?
+    private var debounceWork: DispatchWorkItem?
+    private var ignoreUntil: Date = .distantPast
+    private let onChange: @Sendable () -> Void
+
+    init(onChange: @escaping @Sendable () -> Void) {
+        self.onChange = onChange
+        start()
+    }
+
+    func markSelfWrite() {
+        ignoreUntil = Date().addingTimeInterval(0.75)
+    }
+
+    private func start() {
+        let dir = DeskLuxConfig.configDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        fd = open(dir.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .extend],
+            queue: DispatchQueue.main
+        )
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            if Date() < self.ignoreUntil { return }
+            self.debounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, Date() >= self.ignoreUntil else { return }
+                self.onChange()
+            }
+            self.debounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        }
+        src.setCancelHandler { [fd = self.fd] in
+            if fd >= 0 { close(fd) }
+        }
+        src.resume()
+        source = src
+    }
+
+    deinit {
+        debounceWork?.cancel()
+        source?.cancel()
+    }
+}

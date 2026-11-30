@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""
+desk-off — Turn off all desk displays (Windows peer, MacBook XDR, external OLED)
+and optionally mute the desk speaker (Sonos Beam + active non-SPDIF Mac output).
+
+Execution order prevents external OLED Auto-Input-Switch wake races:
+  1. Immediately (in parallel):
+     - Mute Sonos Beam over local UPnP/SOAP (:1400) if configured & sync Beam.app / Hammerspoon
+     - Mute active macOS output ONLY when not using USB SPDIF Adapter (avoids double-mute)
+     - Release WarpKM remote control if active so keyboard wake returns cleanly to Mac
+     - Turn off Windows peer display(s) via Peer Mesh (:8443/v1/exec -> display-off.exe --now)
+       (fast-skips if Tailscale reports the peer is already offline/asleep)
+  2. Immediately after the Windows peer finishes (or skips/times out):
+     - Launch display-off-kbd (sleeps Mac displays via pmset displaysleepnow, blocks mouse/trackpad
+       wake, wakes cleanly on any real keyboard press or Touch ID).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import http.client
+import json
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+DESKLUX_CFG = Path(os.environ.get("DESKLUX_CONFIG_PATH") or (HOME / ".config" / "desk-brightness" / "config.json"))
+SONOS_CFG = HOME / ".config" / "sonos-beam" / "config.json"
+MESH_PEERS = HOME / ".config" / "antigravity-mesh" / "peers.json"
+MESH_TOKEN = HOME / ".config" / "antigravity-mesh" / "token"
+DISPLAY_OFF_KBD = HOME / ".local" / "bin" / "display-off-kbd"
+WARPKM_BIN = HOME / ".local" / "bin" / "warpkm"
+HS_BIN = Path("/opt/homebrew/bin/hs")
+TAILSCALE_BIN = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+SWITCH_AUDIO = Path("/opt/homebrew/bin/SwitchAudioSource")
+LOG_FILE = Path("/tmp/desk-off.log")
+
+WIN_DISPLAY_OFF_CMD = r"%USERPROFILE%\.local\bin\display-off.exe --now"
+
+
+def log(msg: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    line = f"[{ts}] {msg}\n"
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def resolve_windows_peer() -> tuple[str, str]:
+    env_url = os.environ.get("DESKLUX_PEER_URL", "").strip().rstrip("/")
+    env_name = os.environ.get("DESKLUX_PEER_NAME", "").strip()
+    if env_url:
+        return (env_name or "win-peer", env_url)
+
+    cfg = load_json(DESKLUX_CFG)
+    for entry in cfg.get("peers") or []:
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        if str(entry.get("os", "")).lower() == "windows" and entry.get("url"):
+            return (str(entry.get("name") or "win-peer").strip(), str(entry["url"]).strip().rstrip("/"))
+
+    if cfg.get("peerUrl"):
+        return (str(cfg.get("peerName") or "win-peer").strip(), str(cfg["peerUrl"]).strip().rstrip("/"))
+
+    mesh = load_json(MESH_PEERS)
+    self_name = str(mesh.get("self") or "").lower()
+    peers = mesh.get("peers") or {}
+    preferred = str(cfg.get("peerName") or "").strip()
+    if preferred and isinstance(peers.get(preferred), dict) and peers[preferred].get("url"):
+        return (preferred, str(peers[preferred]["url"]).strip().rstrip("/"))
+    for name, info in peers.items():
+        if name.lower() == self_name or not isinstance(info, dict):
+            continue
+        if str(info.get("os", "")).lower() == "windows" and info.get("url"):
+            return (name, str(info["url"]).strip().rstrip("/"))
+
+    return (preferred or "win-peer", "")
+
+
+def resolve_sonos_target() -> tuple[str, str, str]:
+    desklux_cfg = load_json(DESKLUX_CFG)
+    sonos_cfg = load_json(SONOS_CFG)
+    ip = (
+        os.environ.get("DESKLUX_SONOS_IP", "").strip()
+        or str(desklux_cfg.get("sonosIp") or desklux_cfg.get("sonos_ip") or "").strip()
+        or str(sonos_cfg.get("beam_ip") or "").strip()
+    )
+    iface = (
+        os.environ.get("DESKLUX_SONOS_INTERFACE", "").strip()
+        or str(desklux_cfg.get("sonosInterface") or desklux_cfg.get("sonos_interface") or "").strip()
+        or str(sonos_cfg.get("beam_interface") or "").strip()
+    )
+    room = str(sonos_cfg.get("beam_room") or "beam").strip()
+    return ip, room, iface
+
+
+def hs_available() -> bool:
+    if not HS_BIN.exists():
+        return False
+    try:
+        res = subprocess.run(
+            [str(HS_BIN), "-c", 'return "ok"'],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+        return res.returncode == 0 and "ok" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def mute_sonos_beam(dry_run: bool = False, sync_hs: bool = True) -> dict[str, Any]:
+    ip, room, iface = resolve_sonos_target()
+    if not ip:
+        return {"ok": True, "skipped": True, "reason": "sonos_ip not configured"}
+
+    if dry_run:
+        return {"ok": True, "dry_run": True, "ip": ip, "room": room, "interface": iface or None, "action": "would SetMute=1"}
+
+    payload = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        '<s:Body><u:SetMute xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
+        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>"
+        "</u:SetMute></s:Body></s:Envelope>"
+    ).encode("utf-8")
+
+    # Optional dedicated network interface (e.g., direct Ethernet air-gap link) via curl --interface;
+    # standard LAN Wi-Fi uses fast stdlib HTTP directly.
+    t0 = time.monotonic()
+    try:
+        if iface:
+            res = subprocess.run(
+                [
+                    "/usr/bin/curl",
+                    "-sS",
+                    "--interface",
+                    iface,
+                    "--max-time",
+                    "1.5",
+                    "-H",
+                    'Content-Type: text/xml; charset="utf-8"',
+                    "-H",
+                    'SOAPACTION: "urn:schemas-upnp-org:service:RenderingControl:1#SetMute"',
+                    "--data-binary",
+                    payload.decode("utf-8"),
+                    f"http://{ip}:1400/MediaRenderer/RenderingControl/Control",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            ok = res.returncode == 0
+            err = (res.stderr or "").strip() if not ok else ""
+        else:
+            conn = http.client.HTTPConnection(ip, 1400, timeout=1.5)
+            try:
+                conn.request(
+                    "POST",
+                    "/MediaRenderer/RenderingControl/Control",
+                    body=payload,
+                    headers={
+                        "Content-Type": 'text/xml; charset="utf-8"',
+                        "SOAPACTION": '"urn:schemas-upnp-org:service:RenderingControl:1#SetMute"',
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                ok = 200 <= resp.status < 300
+                err = "" if ok else f"HTTP {resp.status}"
+            finally:
+                conn.close()
+    except Exception as exc:
+        ok = False
+        err = str(exc)
+
+    ms = int((time.monotonic() - t0) * 1000)
+
+    if ok and sync_hs and HS_BIN.exists():
+        try:
+            subprocess.run(
+                [
+                    str(HS_BIN),
+                    "-c",
+                    'if SonosBeamCtrl then SonosBeamCtrl.muted = true; SonosBeamCtrl.mutedBySleep = false end; '
+                    'hs.distributednotifications.post("us.thisness.beam.stateChanged")',
+                ],
+                capture_output=True,
+                timeout=1.0,
+            )
+        except Exception:
+            pass
+
+    return {"ok": ok, "ip": ip, "room": room, "duration_ms": ms, "error": err}
+
+
+def mute_mac_non_spdif(dry_run: bool = False) -> dict[str, Any]:
+    out_name = ""
+    if SWITCH_AUDIO.exists():
+        try:
+            res = subprocess.run(
+                [str(SWITCH_AUDIO), "-c", "-t", "output"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            if res.returncode == 0:
+                out_name = (res.stdout or "").strip()
+        except Exception:
+            pass
+
+    low = out_name.lower()
+    if "spdif" in low or "optical" in low:
+        return {
+            "ok": True,
+            "skipped": True,
+            "output": out_name,
+            "reason": "USB SPDIF active — muted Sonos Beam directly to avoid CoreAudio double-mute",
+        }
+
+    if dry_run:
+        return {"ok": True, "dry_run": True, "output": out_name or "default", "action": "would mute macOS output"}
+
+    try:
+        res = subprocess.run(
+            ["/usr/bin/osascript", "-e", "set volume with output muted"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        return {
+            "ok": res.returncode == 0,
+            "output": out_name or "default",
+            "muted": res.returncode == 0,
+            "error": (res.stderr or "").strip(),
+        }
+    except Exception as exc:
+        return {"ok": False, "output": out_name or "default", "error": str(exc)}
+
+
+def release_warpkm_if_remote(dry_run: bool = False) -> dict[str, Any]:
+    if not WARPKM_BIN.exists():
+        return {"ok": True, "skipped": True, "reason": "warpkm not installed"}
+    try:
+        st = subprocess.run(
+            [str(WARPKM_BIN), "status"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+        data = json.loads(st.stdout) if st.returncode == 0 and st.stdout.strip() else {}
+        if not data.get("controlling_remote"):
+            return {"ok": True, "skipped": True, "reason": "not controlling remote"}
+        if dry_run:
+            return {"ok": True, "dry_run": True, "action": "would release WarpKM remote cursor"}
+        rel = subprocess.run(
+            [str(WARPKM_BIN), "release"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+        return {"ok": rel.returncode == 0, "released": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def check_peer_tailscale_online(peer_name: str, peer_url: str) -> bool | None:
+    """Return True if online, False if definitely offline/asleep, None if unknown."""
+    if not TAILSCALE_BIN.exists():
+        return None
+    needles = {peer_name.lower()} if peer_name else set()
+    if peer_url:
+        host_part = (urllib.parse.urlparse(peer_url).hostname or "").lower()
+        if host_part:
+            needles.add(host_part)
+            needles.add(host_part.split(".")[0])
+    needles.discard("")
+    if not needles:
+        return None
+    try:
+        res = subprocess.run(
+            [str(TAILSCALE_BIN), "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=1.2,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        data = json.loads(res.stdout)
+        for peer in (data.get("Peer") or {}).values():
+            host = (peer.get("HostName") or "").lower()
+            dns = (peer.get("DNSName") or "").lower().rstrip(".")
+            if any(n and (n == host or n in dns) for n in needles):
+                return bool(peer.get("Online", False))
+    except Exception:
+        return None
+    return None
+
+
+def sleep_peer_displays(dry_run: bool = False, timeout: float = 2.5, keep_awake: bool = False) -> dict[str, Any]:
+    t0 = time.monotonic()
+    peer_name, peer_url = resolve_windows_peer()
+    if not peer_url:
+        return {"ok": True, "skipped": True, "peer": peer_name, "reason": f"{peer_name} not configured"}
+
+    online = check_peer_tailscale_online(peer_name, peer_url)
+    if online is False:
+        return {
+            "ok": True,
+            "skipped": True,
+            "peer": peer_name,
+            "reason": f"{peer_name} is offline/asleep on Tailscale",
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    cmd = WIN_DISPLAY_OFF_CMD + (" --keep-awake" if keep_awake else "")
+    if dry_run:
+        cmd_dry = cmd + " --dry-run"
+        try:
+            token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+            url = peer_url.rstrip("/") + "/v1/exec"
+            payload = json.dumps({"command": cmd_dry, "shell": "cmd", "timeout": 5}).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return {
+                "ok": bool(body.get("ok")),
+                "peer": peer_name,
+                "dry_run": True,
+                "online": online,
+                "keep_awake": keep_awake,
+                "command": cmd_dry,
+                "remote_stdout": (body.get("stdout") or "").strip(),
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "peer": peer_name,
+                "dry_run": True,
+                "online": online,
+                "keep_awake": keep_awake,
+                "command": cmd_dry,
+                "error": str(exc),
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+
+    try:
+        token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+    except Exception as exc:
+        return {"ok": False, "peer": peer_name, "error": f"unable to read peer mesh token: {exc}"}
+
+    url = peer_url.rstrip("/") + "/v1/exec"
+    payload = json.dumps({"command": cmd, "shell": "cmd", "timeout": 6}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return {
+            "ok": bool(body.get("ok")),
+            "peer": peer_name,
+            "keep_awake": keep_awake,
+            "returncode": body.get("returncode"),
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "remote_duration_ms": body.get("duration_ms"),
+            "stdout": (body.get("stdout") or "").strip(),
+            "stderr": (body.get("stderr") or "").strip(),
+        }
+    except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
+        return {
+            "ok": False,
+            "peer": peer_name,
+            "reachable": False,
+            "keep_awake": keep_awake,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "error": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "peer": peer_name,
+            "keep_awake": keep_awake,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "error": str(exc),
+        }
+
+
+def wake_peer_displays(timeout: float = 2.5) -> dict[str, Any]:
+    t0 = time.monotonic()
+    peer_name, peer_url = resolve_windows_peer()
+    if not peer_url:
+        return {"ok": True, "skipped": True, "peer": peer_name, "reason": f"{peer_name} not configured"}
+    if check_peer_tailscale_online(peer_name, peer_url) is False:
+        return {"ok": True, "skipped": True, "peer": peer_name, "reason": f"{peer_name} offline"}
+    try:
+        token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+        url = peer_url.rstrip("/") + "/v1/exec"
+        payload = json.dumps(
+            {"command": r"%USERPROFILE%\.local\bin\display-off.exe --wake", "shell": "cmd", "timeout": 5}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return {
+            "ok": bool(body.get("ok")),
+            "peer": peer_name,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "stdout": (body.get("stdout") or "").strip(),
+        }
+    except Exception as exc:
+        return {"ok": False, "peer": peer_name, "duration_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
+
+
+def sleep_mac_and_asus_displays(
+    delay_ms: int = 250,
+    dry_run: bool = False,
+    prefer_hs: bool = True,
+    keep_awake: bool = False,
+) -> dict[str, Any]:
+    if not DISPLAY_OFF_KBD.exists():
+        return {"ok": False, "error": f"missing {DISPLAY_OFF_KBD}"}
+
+    ka_flag = " --keep-awake" if keep_awake else ""
+    if dry_run:
+        if prefer_hs and hs_available():
+            lua = f'local out, ok = hs.execute({json.dumps(str(DISPLAY_OFF_KBD) + " --dry-run" + ka_flag + " 2>&1")}); return tostring(ok) .. "\\n" .. tostring(out)'
+            res = subprocess.run([str(HS_BIN), "-c", lua], capture_output=True, text=True, timeout=5.0)
+            ok = res.returncode == 0 and "ListenEvent=1" in res.stdout and (not keep_awake or "KeepAwakeOk=1" in res.stdout)
+            return {
+                "ok": ok,
+                "dry_run": True,
+                "keep_awake": keep_awake,
+                "via": "hammerspoon",
+                "output": res.stdout.strip(),
+            }
+        cmd_args = [str(DISPLAY_OFF_KBD), "--dry-run"] + (["--keep-awake"] if keep_awake else [])
+        res = subprocess.run(cmd_args, capture_output=True, text=True, timeout=5.0)
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        return {
+            "ok": res.returncode == 0,
+            "dry_run": True,
+            "keep_awake": keep_awake,
+            "via": "direct",
+            "output": combined,
+        }
+
+    if prefer_hs and hs_available():
+        hs_args = f'{{ "--delay", {json.dumps(str(delay_ms))}' + (', "--keep-awake"' if keep_awake else '') + ' }'
+        lua = f'hs.task.new({json.dumps(str(DISPLAY_OFF_KBD))}, nil, {hs_args}):start(); return "spawned"'
+        res = subprocess.run([str(HS_BIN), "-c", lua], capture_output=True, text=True, timeout=2.0)
+        if res.returncode == 0 and "spawned" in (res.stdout or ""):
+            return {"ok": True, "via": "hammerspoon", "delay_ms": delay_ms, "keep_awake": keep_awake}
+
+    cmd_args = [str(DISPLAY_OFF_KBD), "--delay", str(delay_ms)] + (["--keep-awake"] if keep_awake else [])
+    proc = subprocess.Popen(
+        cmd_args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    return {"ok": True, "via": "direct", "pid": proc.pid, "delay_ms": delay_ms, "keep_awake": keep_awake}
+
+
+def cmd_status() -> dict[str, Any]:
+    mac_status: dict[str, Any] = {}
+    if DISPLAY_OFF_KBD.exists():
+        res = subprocess.run([str(DISPLAY_OFF_KBD), "--status"], capture_output=True, text=True, timeout=2.0)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                mac_status = json.loads(res.stdout.strip())
+            except Exception:
+                mac_status = {"raw": res.stdout.strip()}
+
+    sonos_ip, sonos_room, _ = resolve_sonos_target()
+    peer_name, peer_url = resolve_windows_peer()
+    peer_online = check_peer_tailscale_online(peer_name, peer_url)
+    return {
+        "mac_and_asus": mac_status,
+        "peer": peer_name,
+        "peer_tailscale_online": peer_online,
+        "sonos_beam": {"ip": sonos_ip or None, "room": sonos_room},
+        "hammerspoon_ipc": hs_available(),
+    }
+
+
+def cmd_wake(include_peer: bool = True, peer_timeout: float = 2.5) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_mac = pool.submit(_wake_mac_local)
+        f_leg = pool.submit(wake_peer_displays, peer_timeout) if include_peer else None
+        out["mac_and_asus"] = f_mac.result()
+        if f_leg is not None:
+            out["peer"] = f_leg.result()
+    out["ok"] = bool(out["mac_and_asus"].get("ok"))
+    return out
+
+
+def _wake_mac_local() -> dict[str, Any]:
+    if not DISPLAY_OFF_KBD.exists():
+        return {"ok": False, "error": f"missing {DISPLAY_OFF_KBD}"}
+    res = subprocess.run([str(DISPLAY_OFF_KBD), "--wake"], capture_output=True, text=True, timeout=3.0)
+    return {"ok": res.returncode == 0, "stderr": (res.stderr or "").strip()}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Turn off all desk displays (Windows peer, MacBook XDR, external OLED) with optional keep-awake & Sonos mute."
+    )
+    ap.add_argument("--dry-run", action="store_true", help="Verify every step without turning off displays or muting")
+    ap.add_argument("--status", action="store_true", help="Print JSON status of Mac guard, Windows peer, and Sonos")
+    ap.add_argument("--wake", action="store_true", help="Release keep-awake guards and wake all mesh displays")
+    ap.add_argument("--keep-awake", action="store_true", help="Hold OS system-awake assertions on both machines while displays stay off")
+    ap.add_argument("--displays-only", action="store_true", help="Turn off all displays while keeping machines awake and audio unmuted")
+    ap.add_argument("--no-mute", action="store_true", help="Skip muting Sonos Beam / Mac audio")
+    ap.add_argument("--no-legion", "--no-peer", dest="no_legion", action="store_true", help="Skip turning off Windows peer display")
+    ap.add_argument("--no-mac", "--no-local", dest="no_mac", action="store_true", help="Skip turning off local Mac displays")
+    ap.add_argument("--delay", type=int, default=250, help="Delay (ms) before pmset displaysleepnow (default: 250)")
+    ap.add_argument("--legion-timeout", "--peer-timeout", dest="legion_timeout", type=float, default=2.5, help="HTTP timeout (s) for Windows peer exec (default: 2.5)")
+    ap.add_argument("--direct-mac", action="store_true", help="Spawn display-off-kbd directly instead of via Hammerspoon")
+    ap.add_argument("--from-hs", action="store_true", help="Caller is Hammerspoon (skip redundant hs IPC callback)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON summary")
+    args = ap.parse_args()
+
+    if args.displays_only:
+        args.no_mute = True
+        args.keep_awake = True
+
+    if args.status:
+        print(json.dumps(cmd_status(), indent=2))
+        return 0
+
+    if args.wake:
+        res = cmd_wake(include_peer=not args.no_legion, peer_timeout=args.legion_timeout)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print("Mesh displays woken." if res.get("ok") else f"Wake error: {json.dumps(res)}")
+        return 0 if res.get("ok") else 1
+
+    t0 = time.monotonic()
+    log(
+        f"desk-off invoked (dry_run={args.dry_run}, keep_awake={args.keep_awake}, "
+        f"no_mute={args.no_mute}, no_legion={args.no_legion}, no_mac={args.no_mac})"
+    )
+
+    results: dict[str, Any] = {"keep_awake": bool(args.keep_awake)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs: dict[str, concurrent.futures.Future[dict[str, Any]]] = {}
+        if not args.no_mute:
+            futs["sonos_beam"] = pool.submit(mute_sonos_beam, args.dry_run, not args.from_hs)
+            futs["mac_audio"] = pool.submit(mute_mac_non_spdif, args.dry_run)
+        futs["warpkm"] = pool.submit(release_warpkm_if_remote, args.dry_run)
+        if not args.no_legion:
+            futs["peer"] = pool.submit(sleep_peer_displays, args.dry_run, args.legion_timeout, args.keep_awake)
+
+        for key, fut in futs.items():
+            try:
+                results[key] = fut.result()
+            except Exception as exc:
+                results[key] = {"ok": False, "error": str(exc)}
+
+    if not args.no_mac:
+        results["mac_and_asus"] = sleep_mac_and_asus_displays(
+            delay_ms=max(0, args.delay),
+            dry_run=args.dry_run,
+            prefer_hs=not args.direct_mac,
+            keep_awake=args.keep_awake,
+        )
+
+    if args.dry_run:
+        overall_ok = all(
+            bool(results[k].get("ok") or results[k].get("skipped"))
+            for k in ("mac_and_asus", "peer", "sonos_beam")
+            if k in results
+        )
+    elif not args.no_mac:
+        overall_ok = bool(results.get("mac_and_asus", {}).get("ok"))
+    elif not args.no_legion:
+        pr = results.get("peer", {})
+        overall_ok = bool(pr.get("ok") or pr.get("skipped"))
+    else:
+        overall_ok = True
+
+    results["ok"] = overall_ok
+    results["total_ms"] = int((time.monotonic() - t0) * 1000)
+    log(f"desk-off finished in {results['total_ms']}ms: {json.dumps(results)}")
+
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        parts = []
+        if "sonos_beam" in results:
+            sb = results["sonos_beam"]
+            if sb.get("skipped"):
+                parts.append("Sonos: skipped")
+            else:
+                parts.append(f"Sonos({sb.get('room','beam')}): {'dry-run' if sb.get('dry_run') else ('muted' if sb.get('ok') else 'err')}")
+        if "peer" in results:
+            pr = results["peer"]
+            pname = pr.get("peer", "Peer")
+            if pr.get("skipped"):
+                parts.append(f"{pname}: offline/skipped")
+            elif pr.get("dry_run"):
+                parts.append(f"{pname}: dry-run ok" if pr.get("ok") else f"{pname}: dry-run err")
+            else:
+                parts.append(f"{pname}: off (awake)" if (pr.get("ok") and args.keep_awake) else (f"{pname}: off" if pr.get("ok") else f"{pname}: unreachable"))
+        if "mac_and_asus" in results:
+            ma = results["mac_and_asus"]
+            if ma.get("dry_run"):
+                parts.append("Mac+OLED: dry-run ok" if ma.get("ok") else "Mac+OLED: dry-run err")
+            else:
+                parts.append("Mac+OLED: off (awake)" if (ma.get("ok") and args.keep_awake) else ("Mac+OLED: off" if ma.get("ok") else "Mac+OLED: err"))
+        print(" | ".join(parts) + f" ({results['total_ms']} ms)")
+
+    return 0 if overall_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

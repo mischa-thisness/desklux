@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-mcp-and-hygiene:
+    name: Python MCP Self-Test & Hygiene Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check all Python scripts
+        run: |
+          python3 -m py_compile \
+            mcp/desklux_mcp.py \
+            windows/bin/desk-off.py \
+            macos/cli/desk-brightness \
+            macos/cli/desk-off
+
+      - name: Validate example config JSON
+        run: |
+          python3 -c 'import json; d = json.load(open("config/config.example.json", encoding="utf-8")); assert d["agentMcpPort"] == 18432 and len(d["peers"]) >= 2'
+
+      - name: Run isolated MCP/REST/OpenAPI/SSE self-test
+        run: |
+          python3 mcp/desklux_mcp.py --self-test
+          python3 mcp/desklux_mcp.py --print-config http >/dev/null
+          python3 mcp/desklux_mcp.py --print-config stdio >/dev/null
+          python3 mcp/desklux_mcp.py --print-config vscode >/dev/null
+
+      - name: Check for hardcoded user paths or non-example private endpoints
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "obj", "publish", "publish_stage", "__pycache__"}
+          patterns = [
+              ("hardcoded_windows_user_path", re.compile(r"C:\\\\?Users\\\\?[A-Za-z0-9._-]+(?!\\<)", re.IGNORECASE)),
+              ("hardcoded_macos_user_path", re.compile(r"/Users/(?!<|\$)[A-Za-z0-9._-]+/")),
+              ("non_example_tailscale_fqdn", re.compile(r"\b[a-z0-9-]+\.(?!example\.ts\.net\b)[a-z0-9-]+\.ts\.net\b", re.IGNORECASE)),
+              ("bearer_literal_secret", re.compile(r"Authorization:\s*Bearer\s+(?!<|test-|wrong-|\$)[A-Za-z0-9._-]{16,}")),
+          ]
+          hits = []
+          for p in root.rglob("*"):
+              if not p.is_file() or any(part in skip_dirs for part in p.parts):
+                  continue
+              if len(p.parts) >= 3 and p.parts[0] == "windows" and p.parts[1] == "DeskLuxWin" and p.parts[2] == "bin":
+                  continue
+              if p.suffix.lower() in {".ico", ".png", ".exe", ".dll", ".pyc", ".icns"}:
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+              for label, rx in patterns:
+                  for m in rx.finditer(text):
+                      # Ignore generic example placeholders
+                      val = m.group(0)
+                      if "your-user" in val.lower() or "username" in val.lower():
+                          continue
+                      hits.append(f"{p}: [{label}] {val}")
+          if hits:
+              print("Hygiene violations found:\n" + "\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene check passed: 0 violations.")
+          PY
+
+  windows-dotnet-build:
+    name: Windows DeskLuxWin (.NET 8 Release)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build DeskLuxWin
+        run: dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release --nologo
+
+      - name: Verify DeskLuxWin --mcp-config output
+        shell: pwsh
+        run: |
+          python -c '
+          import json, subprocess
+          r = subprocess.run(["windows/DeskLuxWin/bin/Release/net8.0-windows/DeskLuxWin.exe", "--mcp-config", "http"], capture_output=True, text=True, check=True)
+          cfg = json.loads(r.stdout)
+          assert cfg["mcpServers"]["desklux"]["url"].endswith("/mcp")
+          print("DeskLuxWin --mcp-config verified:", cfg["mcpServers"]["desklux"]["url"])
+          '

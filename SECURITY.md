@@ -1,0 +1,33 @@
+# Security Policy
+
+## Local-First Security Architecture
+
+DeskLux is designed to operate with **zero cloud dependencies**. All display luminance control, peer synchronization, and AI agent MCP/REST/SSE interfaces stay strictly on localhost or your private network (such as Tailscale).
+
+### Built-In Guardrails
+
+1. **Loopback-Only by Default (`127.0.0.1:18432`):**
+   - Embedded MCP/REST/SSE servers in `DeskLux.app`, `DeskLuxWin.exe`, and `mcp/desklux_mcp.py --http` bind strictly to `127.0.0.1` by default.
+   - Non-loopback binding requires explicitly enabling `agentAllowRemote: true` (or passing a non-loopback `--host`) **and** configuring a non-empty Bearer token (`agentRemoteToken` or `DESKLUX_MCP_TOKEN`).
+2. **Browser CSRF / DNS-Rebinding Protection:**
+   - Every HTTP route rejects requests carrying a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`).
+   - All JSON responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+3. **Constant-Time Token Authentication & Automatic Secret Redaction:**
+   - Bearer token verification (`Authorization: Bearer <token>` or `X-DeskLux-Token`) uses constant-time comparison (`hmac.compare_digest` in Python, fixed-time byte XOR loops in C# and Swift).
+   - `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")` always redact `agentRemoteToken` to `***REDACTED***`.
+4. **Master Kill Switch & Luminance / Power Guardrails:**
+   - `"agentMcpEnabled": false` immediately disables `/mcp` and `/api/v1/*` with `503 Service Unavailable`.
+   - `"agentMinNits"` (default `15`) and `"agentMaxNits"` (default `450`) clamp autonomous brightness mutations unless `"force": true` is explicitly passed.
+   - `"agentAllowDisplayPower"` (default `true`) gates `displays_off_awake` / `desk_off` / `displays_wake`, while `"agentAllowLock"` defaults strictly to `false` so agents cannot lock workstations unless explicitly opted in.
+5. **Externalized Runtime Secrets & Zero-PII Configs:**
+   - Peer mesh credentials (`~/.config/antigravity-mesh/token`), hostnames, Tailscale FQDNs, and Sonos LAN IPs live strictly outside the repository in `~/.config/desk-brightness/config.json` (or environment variables).
+
+## Reporting a Vulnerability
+
+If you discover a security vulnerability in DeskLux (for example, an authentication bypass, CSRF bypass, command injection in CLI/peer bridges, or secret leak):
+
+1. **Do not** open a public GitHub issue with exploit details.
+2. Report it privately via [GitHub Security Advisories](https://github.com/mischa-thisness/desklux/security/advisories/new) on `mischa-thisness/desklux`.
+3. Include reproduction steps, affected component (`DeskLux.app`, `DeskLuxWin`, `mcp/desklux_mcp.py`, or CLI helpers), and impact assessment.
+
+We aim to acknowledge reports within 72 hours and publish a coordinated fix as quickly as possible.

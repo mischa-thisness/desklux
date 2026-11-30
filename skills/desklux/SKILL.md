@@ -1,0 +1,35 @@
+---
+name: desklux
+description: Control nits-calibrated multi-display brightness, lighting presets, calibration curves, circadian schedules, peer workstation sync, and keep-awake display power across macOS and Windows 11 via embedded MCP (:18432/mcp), REST/SSE, or CLI with zero cloud dependency.
+---
+
+# DeskLux — Portable AI Agent Skill
+
+Use this skill whenever the user wants to inspect or adjust multi-monitor luminance in calibrated nits, switch lighting presets, calibrate matching brightness across macOS and Windows displays, configure circadian schedules, manage peer workstation sync, or turn off/wake displays while keeping computers awake.
+
+## Preferred Control Ladder
+
+1. **MCP First (Fastest & Richest):**
+   - Connect via Streamable HTTP at `http://127.0.0.1:18432/mcp` (embedded in both macOS `DeskLux.app` and Windows `DeskLuxWin.exe`), OR stdio via `python3 mcp/desklux_mcp.py` / `DeskLuxWin.exe --mcp`.
+   - Call `desklux_status` (or read `desklux://status`) first whenever current display luminance or peer reachability is unknown.
+2. **Local REST API / SSE (Non-MCP Agents):**
+   - Inspect live schema at `GET http://127.0.0.1:18432/openapi.json` and `GET http://127.0.0.1:18432/.well-known/agent.json`.
+   - Read live state via `GET http://127.0.0.1:18432/api/v1/status`, subscribe to real-time changes via `GET http://127.0.0.1:18432/api/v1/events`, or invoke any tool via `POST http://127.0.0.1:18432/api/v1/tool/<tool_name>`.
+3. **CLI Fallback:**
+   - macOS: `desk-brightness status --json` (and `set`, `step`, `preset`, `sync`, `displays-off`, `wake`, `desk-off`).
+   - Windows: `DeskLuxWin.exe status --json` (and `set`, `step`, `preset`, `sync`, `displays-off`, `wake`, `--mcp`, `--mcp-config`).
+
+## High-Signal Tool Selection
+
+- **Read everything in 1 call:** `desklux_status`
+- **1-call lighting presets:** `desklux_preset(action="apply", preset="night_oled")` (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`)
+- **Precise luminance or smooth ramps:** `desklux_brightness` (`action`: `"get"` | `"set_nits"` | `"set_percent"` | `"step"` | `"ramp"` | `"match_all"`, `target`: `"all"` | `"local"` | `"peer"` | `"swift"` | `"retina"` | `"legion"`)
+- **Display sleep/wake without sleeping the PC:** `desklux_display_power(action="displays_off_awake", scope="all")` or `desklux_display_power(action="displays_wake", scope="all")`
+- **Calibration & peer sync:** `desklux_calibration` (`get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, `push_to_peer`) and `desklux_sync` (`trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`)
+- **Schedules & diagnostics:** `desklux_schedule` (`get`, `set`, `enable`, `disable`, `apply_now`) and `desklux_diagnostics`
+
+## Safety Guardrails
+
+- **Respect `agent_min_nits` / `agent_max_nits` (defaults `15`–`450` nits):** Never pass `force: true` to bypass luminance safety bounds unless the user explicitly requested it.
+- **Treat Display Power & Locking Carefully:** Only invoke `displays_off_awake` or `desk_off` when explicitly requested by the user (use `dry_run: true` when testing). Never expect workstation lock (`lock: true`) to succeed unless the user has explicitly enabled `agentAllowLock: true`.
+- **No Secrets Leakage:** Never expose `agentRemoteToken` or peer mesh tokens; `desklux://config` and `desklux_config(action="get")` redact secrets automatically.

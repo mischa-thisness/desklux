@@ -1,0 +1,241 @@
+# DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.0)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20MCP-222222?style=flat-square)](#quick-start)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
+[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20Mesh-16A34A?style=flat-square)](#security-model)
+
+Zero-cloud, nits-calibrated multi-display brightness controller, visual **Calibration Patch Studio**, race-free keep-awake **Display-Off** pipeline, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** with full feature parity across **macOS** (`DeskLux.app`) and **Windows 11** (`DeskLuxWin.exe`).
+
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v130) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
+
+Licensed under the [MIT License](LICENSE).
+
+---
+
+## Highlights
+
+- **AI-Native / Full MCP Controllability (Zero Dependencies):**
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18432/mcp`):** Built directly into both `DeskLux.app` (Swift POSIX loopback server) and `DeskLuxWin.exe` (C# .NET 8 TCP server) — connect Antigravity, Claude Code, Cursor, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node runtime required.
+  - **Universal Stdio & Standalone HTTP MCP:** Zero-dependency Python 3.9+ stdlib server (`mcp/desklux_mcp.py`, macOS/Windows/Linux, fast-path live proxy + full standalone fallback + `--http` mode + isolated `--self-test`) plus native zero-Python `DeskLuxWin.exe --mcp` on Windows.
+  - **10 Intent-Shaped Read & Write Tools + 4 Live Resources + 3 Prompts:** Full control over calibrated nits/percent luminance, smooth brightness ramps, 1-call lighting presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, custom), keep-awake display power (`displays_off_awake`, `displays_wake`, `desk_off`), calibration curves & trims, peer workstation routes, cross-peer sync, circadian schedules, configuration, and hardware diagnostics.
+  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desklux/SKILL.md](skills/desklux/SKILL.md).
+  - **Built-In Safety Guardrails:** Loopback-only (`127.0.0.1:18432`) by default, browser `Origin:` CSRF rejection (`403`), `Cache-Control: no-store`, optional constant-time Bearer token (`agentRemoteToken`), master kill switch (`agentMcpEnabled`), automatic secret redaction, configurable luminance ceiling/floor (`agentMinNits` / `agentMaxNits`), and opt-in workstation lock gate (`agentAllowLock`, default `false`).
+
+- **Perceptually Matched Nits Synchronization Across 3 Heterogeneous Panels:**
+  1. **External OLED Monitor (e.g. ASUS ROG Swift PG32UCDP):** Uses Win32 `DisplayConfigSetDeviceInfo(0xFFFFFFEE)` `SDRWhiteLevel` when Windows HDR is ON (working around monitor HDR DDC/CI locks), GDI-matched `dxva2` DDC/CI `VCP 0x10` when HDR is OFF, or direct POSIX loopback HTTP (`127.0.0.1:55777`) to BetterDisplay Pro when KVM-switched to macOS.
+  2. **MacBook Pro Liquid Retina XDR:** Controls true luminance (`brightnessNits`) via BetterDisplay Pro local HTTP API (`127.0.0.1:55777`) using raw POSIX sockets (avoiding macOS `NSURLSession` NECP policy log spam), with live **Follow Keys** polling + echo suppression.
+  3. **Windows Internal OLED Laptop Panel (e.g. Lenovo Legion Pro 7 `SDC420B`):** Controls backlight via WMI `WmiSetBrightness` using a calibrated piecewise nits-to-WMI curve + live `WmiMonitorBrightnessEvent` (**Follow Fn**) watcher with cross-process echo suppression.
+
+- **Visual Calibration Patch Studio & Symmetrical Config Sync:**
+  - Built-in synchronized reference test patterns (`1`–`4`: Mid Gray, White Card, Split Step, Checker) with live trim adjustment and 1-click anchor saving pushed across both workstations.
+  - Symmetrical `peers` configuration allows `DeskLux.app` and `DeskLuxWin.exe` to share the exact same `~/.config/desk-brightness/config.json` verbatim over private peer mesh (`:8443`).
+
+- **Race-Free Display-Off (Keep Awake) & Full Desk-Off:**
+  - Native Objective-C (`display-off-kbd`) and C# (`display-off.exe`) helpers turn monitors off cleanly while keeping background tasks, SSH, and media pipelines running, with instant keyboard wake and optional Sonos mute via `~/.config/sonos-beam/config.json`.
+
+---
+
+## AI Agent & MCP Integration
+
+Whenever `DeskLux.app` or `DeskLuxWin.exe` is running (or via `python3 mcp/desklux_mcp.py --http`), your entire multi-monitor desk is immediately controllable by any AI agent over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE**.
+
+### 1-Step MCP Connection
+
+**Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies):**
+Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
+```json
+{
+  "mcpServers": {
+    "desklux": {
+      "url": "http://127.0.0.1:18432/mcp"
+    }
+  }
+}
+```
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "desklux": { "type": "http", "url": "http://127.0.0.1:18432/mcp" } }`.
+
+**Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
+- **Cross-platform Python 3.9+ stdlib** (proxies live `:18432/mcp`, falls back cleanly to local CLI / BetterDisplay / config when the GUI app is closed):
+  ```json
+  { "mcpServers": { "desklux": { "command": "python3", "args": ["/path/to/desklux/mcp/desklux_mcp.py"] } } }
+  ```
+- **Windows native (zero Python):**
+  ```json
+  { "mcpServers": { "desklux": { "command": "C:\\path\\to\\DeskLuxWin.exe", "args": ["--mcp"] } } }
+  ```
+- **CLI Config Generators:** Run `python3 mcp/desklux_mcp.py --print-config [http|stdio|claude|cursor|antigravity|codex|vscode]`, `DeskLuxWin.exe --mcp-config`, or `DeskLux mcp-config`.
+
+### MCP Tools, Resources & Prompts
+
+| Tool | Read-Only | Controls |
+|---|---|---|
+| `desklux_status` | Yes | Live luminance (nits & %), HDR/DDC/WMI/BetterDisplay health, power state, peer RTT, sync mode, schedule, guardrails |
+| `desklux_brightness` | No | `get`, `set_nits`, `set_percent`, `step`, smooth `ramp`, or `match_all` (`all`/`local`/`peer`/`swift`/`retina`/`legion`) |
+| `desklux_preset` | No | 1-call presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`) + `list`/`save`/`delete` |
+| `desklux_display_power` | No | `status`, `displays_off_awake`, `displays_wake`, `desk_off` (optional Sonos mute, opt-in workstation lock, `dry_run`) |
+| `desklux_calibration` | No | `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, `push_to_peer` for per-display curves & trims |
+| `desklux_peers` | No | `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations & mesh routes |
+| `desklux_sync` | No | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, `push_config` |
+| `desklux_schedule` | No | `get`, `set`, `enable`, `disable`, `apply_now`, `clear` circadian / time-of-day brightness schedules |
+| `desklux_config` | No | `get` (tokens redacted) or `set` whitelisted preferences & AI agent safety bounds |
+| `desklux_diagnostics` | Yes | Non-destructive verification of CCD/HDR, DDC/CI, WMI, BetterDisplay loopback, peer reachability, power helpers, config |
+
+- **4 Live Resources (`resources/read`):** `desklux://status`, `desklux://displays`, `desklux://calibration`, `desklux://config` *(secret tokens automatically redacted)*.
+- **3 Built-In Prompts (`prompts/get`):** `match-desk-lighting`, `oled-night-mode`, `calibrate-displays`.
+
+### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
+
+All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18432`:
+- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/displays`, `GET /api/v1/calibration`, `GET /api/v1/config`, `GET /api/v1/diagnostics`, `GET /api/v1/events` (`text/event-stream` SSE).
+- **Control (`POST`):** `/api/v1/brightness`, `/api/v1/preset`, `/api/v1/power`, `/api/v1/calibration`, `/api/v1/peers`, `/api/v1/sync`, `/api/v1/schedule`, `/api/v1/config`, and `/api/v1/tool/<tool_name>`.
+
+```bash
+# Inspect unified 3-display state
+curl -s http://127.0.0.1:18432/api/v1/status
+
+# Smoothly ramp all displays to OLED night lighting
+curl -s -X POST http://127.0.0.1:18432/api/v1/brightness \
+  -H "Content-Type: application/json" \
+  -d '{"action":"ramp","nits":90,"duration_ms":600,"steps":6}'
+
+# Subscribe to real-time luminance & sync events (SSE)
+curl -N http://127.0.0.1:18432/api/v1/events
+```
+
+See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token auth, and isolated self-test instructions (`python3 mcp/desklux_mcp.py --self-test`).
+
+---
+
+## Windows ↔ macOS Feature Parity Matrix (v1.3.0)
+
+| Feature | macOS (`DeskLux.app`) | Windows (`DeskLuxWin.exe`) |
+|---|---|---|
+| **Embedded AI Agent / MCP Server** | `http://127.0.0.1:18432/mcp` + REST + OpenAPI 3.1 + SSE | `http://127.0.0.1:18432/mcp` + REST + OpenAPI 3.1 + SSE + `--mcp` stdio |
+| **Toggle Control Center** | `Ctrl + Opt + Cmd + D` / Menu Bar / `--toggle` | `Ctrl + Alt + D` / Tray Icon / `--toggle` |
+| **Step Brightness (All 3)** | `Ctrl + Opt + Cmd + - / =` (Hammerspoon → native CLI) | `Ctrl + Alt + - / =` (Win32 global hotkey) |
+| **Match All to Local Display** | `Ctrl + Opt + Cmd + L` / `Match Local` / `sync` | `Ctrl + Alt + L` / `Match Local` / `sync` |
+| **Follow Laptop Keys** | `Follow Keys` toggle (BetterDisplay Retina poll + echo guard) | `Follow Fn` toggle (WMI event watcher + cross-process echo guard) |
+| **KVM / Hot-Plug Auto-Refresh** | `NSApplication.didChangeScreenParametersNotification` | `SystemEvents.DisplaySettingsChanged` (debounced) |
+| **Dynamic Presets & Cap Swift** | 6 presets + `Cap Swift` toggle (`15–500` or `15–265` nits) | 6 presets + `Cap Swift` toggle (`15–500` or `15–265` nits) |
+| **Calibration Patch Studio** | 4 patterns (`1`–`4`), `F` full/windowed, `-`/`=` step, cross-mesh patch sync | 4 patterns (`1`–`4`), `F` full/windowed, `-`/`=` step, cross-mesh patch sync |
+| **Headless CLI & Native OSD** | `status`, `set` (`--raw`), `step`, `preset`, `sync`, `calibrate`, `calibrate-ui`, `patch`, `sync-config`, `displays-off`, `wake`, `mcp-config` + `--osd` | `status`, `set` (`--raw`), `step`, `preset`, `sync`, `calibrate`, `calibrate-ui`, `patch`, `sync-config`, `displays-off`, `wake`, `--mcp`, `--mcp-config` + `--osd` |
+| **Displays Off (Keep Awake) & Desk Off** | `display-off-kbd` + `desk-off` (⌃⌥⌘0 / Panel / Raycast) | `display-off.exe` + `desk-off.py` (Panel / Raycast) |
+| **Raycast Script Commands** | 9 scripts (`macos/raycast/`) | 9 scripts (`windows/raycast/`) |
+
+---
+
+## Repository Layout
+
+```text
+desklux/
+├── macos/
+│   ├── DeskLux/              # Native SwiftUI/AppKit arm64 menu bar app, CLI & embedded MCP (v1.3.0)
+│   ├── cli/                  # desk-brightness (native-delegating) & desk-off CLIs
+│   ├── display-off-kbd/      # Native Objective-C keyboard-wake display-off helper (main.m)
+│   ├── hammerspoon/          # Desk Off (⌃⌥⌘0) & DeskLux (⌃⌥⌘ - / = / L) Lua bindings
+│   ├── launchagents/         # us.thisness.desklux.plist LaunchAgent template
+│   └── raycast/              # 9 macOS Raycast Script Commands
+├── windows/
+│   ├── DeskLuxWin/           # Native .NET 8 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.0)
+│   ├── display-off/          # Native C# Windows display-off helper (DisplayOff.cs -> display-off.exe)
+│   ├── bin/                  # desk-brightness.cmd, desk-off.cmd, desk-off.py
+│   ├── raycast/              # 9 Windows Raycast Script Commands
+│   └── build.ps1             # Single-command publish (-RestartTray, -BuildDisplayOff, -ExportIcon)
+├── mcp/
+│   ├── desklux_mcp.py        # Universal zero-dependency Python 3.9+ stdlib stdio & --http MCP server
+│   └── README.md             # MCP client configs, REST/SSE examples & safety guardrails
+├── skills/
+│   └── desklux/SKILL.md      # Portable cross-agent skill definition
+├── config/
+│   └── config.example.json   # Shared ~/.config/desk-brightness/config.json schema
+├── .github/workflows/ci.yml  # CI: .NET 8 build, Python MCP self-test & zero-PII hygiene gate
+├── llms.txt                  # Machine-readable AI discovery index
+├── AGENTS.md                 # Developer / coding-agent quick context
+├── SECURITY.md               # Security architecture & vulnerability disclosure policy
+├── CONTRIBUTING.md           # Build, parity & PR guidelines
+└── LICENSE                   # MIT License
+```
+
+---
+
+## Quick Start
+
+### 1. Prerequisites
+
+| Platform | Required | Optional (for extra features) |
+|---|---|---|
+| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), [BetterDisplay Pro](https://github.com/waydabber/BetterDisplay) with Local HTTP server enabled on `:55777` | Hammerspoon (global hotkeys), Raycast, Python 3.9+, Tailscale peer mesh (`:8443`) |
+| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build from source) | Raycast, Python 3.9+ (for `desk-off.py` / `mcp/desklux_mcp.py`), Tailscale peer mesh (`:8443`) |
+| **Linux / Headless** | Python 3.9+ | Runs `mcp/desklux_mcp.py` in stdio or `--http` mode |
+
+### 2. Build & Run
+
+#### Windows 11
+```powershell
+git clone https://github.com/mischa-thisness/desklux.git
+cd desklux\windows
+.\build.ps1 -RestartTray -BuildDisplayOff
+```
+*(Or build without publishing/restarting via `dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release`.)*
+
+#### macOS
+```bash
+git clone https://github.com/mischa-thisness/desklux.git
+cd desklux/macos/DeskLux
+./build.sh --with-display-off --restart
+```
+To launch automatically at login, copy `macos/launchagents/us.thisness.desklux.plist` to `~/Library/LaunchAgents/` and bootstrap it with `launchctl`.
+
+#### Universal Python MCP Server (Any OS)
+```bash
+# Run isolated self-test (zero mutation to your real config)
+python3 mcp/desklux_mcp.py --self-test
+
+# Start standalone loopback HTTP + REST + OpenAPI + SSE server
+python3 mcp/desklux_mcp.py --http --port 18432
+```
+
+---
+
+## Configuration (`~/.config/desk-brightness/config.json`)
+
+Copy [config/config.example.json](config/config.example.json) to `~/.config/desk-brightness/config.json` (or override the path with `DESKLUX_CONFIG_PATH`).
+
+1. **Symmetrical Peer Workstations (`peers`):** Both macOS and Windows read the same `peers` array and automatically pick their own OS entry as local and the opposite OS entry as peer:
+   ```json
+   {
+     "peers": [
+       { "name": "studio-mac", "os": "macos",   "url": "https://studio-mac.example.ts.net:8443", "tailscaleIp": "100.64.0.10", "enabled": true },
+       { "name": "desk-pc",    "os": "windows", "url": "https://desk-pc.example.ts.net:8443",    "tailscaleIp": "100.64.0.20", "enabled": true }
+     ]
+   }
+   ```
+   Peer endpoints can also be auto-discovered from `~/.config/antigravity-mesh/peers.json` or overridden via `DESKLUX_PEER_URL`, `DESKLUX_PEER_NAME`, and `DESKLUX_LOCAL_NAME`.
+2. **Optional Sonos Mute on Desk-Off (`sonosIp`):** `desk-off` automatically resolves your Sonos speaker IP from `sonosIp` in `config.json`, `DESKLUX_SONOS_IP`, or `~/.config/sonos-beam/config.json`.
+3. **AI Agent & MCP Guardrails:**
+   - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
+   - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.
+   - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes unless `"force": true` is passed.
+   - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking.
+   - `"agentRemoteToken"` (default `""`, env `DESKLUX_MCP_TOKEN`) & `"agentAllowRemote"` (default `false`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
+
+---
+
+## Security Model
+
+- **Zero Cloud:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer mesh, and MCP/REST/SSE traffic remains strictly local or on your private Tailscale mesh.
+- **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Constant-Time Auth & Secret Redaction:** Bearer tokens are checked in constant time and automatically redacted (`***REDACTED***`) in `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")`.
+- See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy.
+
+---
+
+## Documentation
+
+- [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 3 prompts, REST/SSE API, and guardrails.
+- [skills/desklux/SKILL.md](skills/desklux/SKILL.md) — Drop-in portable AI agent skill.
+- [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
+- [AGENTS.md](AGENTS.md) — Coding-agent workspace map and verification commands.
+- [config/config.example.json](config/config.example.json) — Complete shared configuration schema.
+- [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md) — Security policy and contribution guidelines.

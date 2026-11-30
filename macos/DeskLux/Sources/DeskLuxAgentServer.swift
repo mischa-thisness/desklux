@@ -1,0 +1,1724 @@
+import Darwin
+import Foundation
+
+// MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for macOS DeskLux.app (127.0.0.1:18432)
+// Exact 1:1 parity with Windows DeskLuxWin DeskLuxAgentServer.cs:
+//   - POST/GET/DELETE /mcp (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 3 prompts, structuredContent)
+//   - GET  /api/v1/{status|displays|calibration|config|diagnostics|events} (REST + live SSE stream)
+//   - POST /api/v1/{tool/<name>|brightness|preset|power|calibration|peers|sync|schedule|config}
+//   - GET  /openapi.json (OpenAPI 3.1.0 schema)
+//   - GET  /.well-known/agent.json (machine-readable agent discovery manifest)
+// Uses Darwin POSIX TCP sockets directly to avoid libnetwork/NECP unified log spam.
+
+private final class AsyncResultBox<T>: @unchecked Sendable {
+    var value: T?
+}
+
+final class DeskLuxAgentServer: @unchecked Sendable {
+    static let serverVersion = "1.3.0"
+    static let supportedProtocols: Set<String> = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    ]
+
+    private let coordinator: DeskLuxCoordinator
+    private let onStateChanged: (@Sendable () -> Void)?
+    private let sessionId = "deskluxapp-" + UUID().uuidString.prefix(12).lowercased()
+
+    private let stateLock = NSLock()
+    private var listenFD: Int32 = -1
+    private var running = false
+    private(set) var port: UInt16 = 18432
+    private var sseClients: [Int32] = []
+    private var lastSseFingerprint: String = ""
+
+    init(coordinator: DeskLuxCoordinator, onStateChanged: (@Sendable () -> Void)? = nil) {
+        self.coordinator = coordinator
+        self.onStateChanged = onStateChanged
+        self.port = DeskLuxConfig.load().effectiveMcpPort()
+    }
+
+    func start() {
+        stateLock.lock()
+        if running {
+            stateLock.unlock()
+            return
+        }
+        running = true
+        stateLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.serveLoop()
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        running = false
+        let lfd = listenFD
+        listenFD = -1
+        let clients = sseClients
+        sseClients.removeAll()
+        stateLock.unlock()
+
+        if lfd >= 0 {
+            Darwin.shutdown(lfd, SHUT_RDWR)
+            Darwin.close(lfd)
+        }
+        for cfd in clients {
+            Darwin.shutdown(cfd, SHUT_RDWR)
+            Darwin.close(cfd)
+        }
+    }
+
+    // MARK: - Static Helpers
+
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    private static func authorizeRequest(isLoopback: Bool, token: String?, authHeaderPresent: Bool, cfg: DeskLuxConfig) -> Bool {
+        let expected = cfg.effectiveRemoteToken()
+        if !isLoopback {
+            guard !expected.isEmpty, let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
+                return false
+            }
+            return constantTimeEquals(tok, expected)
+        }
+        if authHeaderPresent && !expected.isEmpty {
+            guard let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
+                return false
+            }
+            return constantTimeEquals(tok, expected)
+        }
+        return true
+    }
+
+    static func formatMcpClientConfig(client: String = "http") -> String {
+        let p = DeskLuxConfig.load().effectiveMcpPort()
+        let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let obj: [String: Any]
+        switch c {
+        case "vscode":
+            obj = [
+                "servers": [
+                    "desklux": [
+                        "type": "http",
+                        "url": "http://127.0.0.1:\(p)/mcp",
+                    ]
+                ]
+            ]
+        case "stdio", "claude", "python":
+            obj = [
+                "mcpServers": [
+                    "desklux": [
+                        "command": "python3",
+                        "args": ["mcp/desklux_mcp.py"],
+                    ]
+                ]
+            ]
+        default:
+            obj = [
+                "mcpServers": [
+                    "desklux": [
+                        "url": "http://127.0.0.1:\(p)/mcp",
+                    ]
+                ]
+            ]
+        }
+        return encodeJSONString(obj, pretty: true)
+    }
+
+    // MARK: - POSIX TCP Loop
+
+    private func serveLoop() {
+        let cfg = DeskLuxConfig.load()
+        let targetPort = cfg.effectiveMcpPort()
+        let allowRemote = cfg.agentAllowRemote && !cfg.effectiveRemoteToken().isEmpty
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = targetPort.bigEndian
+        addr.sin_addr = in_addr(s_addr: allowRemote ? INADDR_ANY : UInt32(0x7F000001).bigEndian)
+
+        let bres = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bres == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        stateLock.withLock {
+            listenFD = fd
+            port = targetPort
+        }
+
+        while stateLock.withLock({ running }) {
+            var cli = sockaddr_in()
+            var cliLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &cli) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(fd, $0, &cliLen)
+                }
+            }
+            if cfd < 0 { continue }
+
+            var noSig: Int32 = 1
+            _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 10, tv_usec: 0)
+            _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var addrCopy = cli.sin_addr
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
+            let isLoopback = (remoteIP == "127.0.0.1")
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(cfd, isLoopback: isLoopback)
+            }
+        }
+    }
+
+    private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func sendHTTP(
+        _ fd: Int32,
+        status: Int,
+        contentType: String,
+        body: Data,
+        extraHeaders: [String: String] = [:],
+        headOnly: Bool = false
+    ) {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 202: reason = "Accepted"
+        case 204: reason = "No Content"
+        case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
+        case 404: reason = "Not Found"
+        case 405: reason = "Method Not Allowed"
+        case 503: reason = "Service Unavailable"
+        default: reason = "OK"
+        }
+        var hdr = "HTTP/1.1 \(status) \(reason)\r\n"
+        if !contentType.isEmpty {
+            hdr += "Content-Type: \(contentType); charset=utf-8\r\n"
+        }
+        hdr += "Cache-Control: no-store\r\n"
+        hdr += "X-Content-Type-Options: nosniff\r\n"
+        for (k, v) in extraHeaders {
+            hdr += "\(k): \(v)\r\n"
+        }
+        hdr += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        _ = sendAll(fd, Data(hdr.utf8))
+        if !headOnly && !body.isEmpty {
+            _ = sendAll(fd, body)
+        }
+    }
+
+    func broadcastSseStatus(force: Bool = false) {
+        let hasClients = stateLock.withLock { !sseClients.isEmpty }
+        guard hasClients else { return }
+        let cfg = DeskLuxConfig.load()
+        let fp = "\(Int(cfg.targetNits.rounded()))|\(cfg.lockToSwiftMax)|\(cfg.syncPeer)|\(cfg.followLaptopKeys)|\(cfg.primarySource)"
+        let shouldSend = stateLock.withLock { () -> Bool in
+            if !force && fp == lastSseFingerprint { return false }
+            lastSseFingerprint = fp
+            return true
+        }
+        guard shouldSend else { return }
+        broadcastSseEvent("status", jsonData: buildSseStatusJSON())
+    }
+
+    private func broadcastSseEvent(_ eventName: String, jsonData: String) {
+        let cleaned = jsonData.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+        let frame = Data("event: \(eventName)\ndata: \(cleaned)\n\n".utf8)
+        let fds = stateLock.withLock { sseClients }
+        var dead: [Int32] = []
+        for fd in fds {
+            if !sendAll(fd, frame) {
+                dead.append(fd)
+            }
+        }
+        if !dead.isEmpty {
+            stateLock.withLock {
+                sseClients.removeAll { dead.contains($0) }
+            }
+            for fd in dead { Darwin.close(fd) }
+        }
+    }
+
+    private func buildSseStatusJSON() -> String {
+        let cfg = DeskLuxConfig.load()
+        let payload: [String: Any] = [
+            "ts_utc": ISO8601DateFormatter().string(from: Date()),
+            "platform": "macos",
+            "version": Self.serverVersion,
+            "local_host": cfg.resolveLocalHostName(),
+            "peer_host": coordinator.legionBridge.currentPeerName,
+            "target_nits": cfg.targetNits,
+            "effective_max_nits": cfg.effectiveMaxNits,
+            "lock_to_swift_max": cfg.lockToSwiftMax,
+            "follow_laptop_keys": cfg.followLaptopKeys,
+            "sync_peer": cfg.syncPeer,
+            "primary_source": cfg.primarySource,
+            "agent_safety": [
+                "mcp_enabled": cfg.agentMcpEnabled,
+                "min_nits": cfg.agentMinNits,
+                "max_nits": cfg.agentMaxNits,
+                "allow_display_power": cfg.agentAllowDisplayPower,
+                "allow_lock": cfg.agentAllowLock,
+            ],
+        ]
+        return Self.encodeJSONString(payload, pretty: false)
+    }
+
+    private func handleClient(_ fd: Int32, isLoopback: Bool) {
+        var keepOpenForSSE = false
+        defer {
+            if !keepOpenForSSE {
+                Darwin.close(fd)
+            }
+        }
+
+        let maxReqBytes = 262144
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        var headerEnd: Int?
+        var contentLength = 0
+
+        while raw.count < maxReqBytes {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            raw.append(buf, count: n)
+            if headerEnd == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
+                headerEnd = range.lowerBound
+                if let hdrStr = String(data: raw[..<range.lowerBound], encoding: .utf8) {
+                    for line in hdrStr.components(separatedBy: "\r\n").dropFirst() {
+                        if line.lowercased().hasPrefix("content-length:") {
+                            let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                            if let cl = Int(val) {
+                                contentLength = min(max(cl, 0), maxReqBytes)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if let he = headerEnd, raw.count >= he + 4 + contentLength {
+                break
+            }
+        }
+
+        guard let he = headerEnd,
+              let headerText = String(data: raw[..<he], encoding: .utf8) else { return }
+        let bodyStart = he + 4
+        let bodyEnd = min(raw.count, bodyStart + contentLength)
+        let reqBody = bodyEnd > bodyStart ? raw[bodyStart..<bodyEnd] : Data()
+
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+
+        let method = String(parts[0]).uppercased()
+        let rawPath = String(parts[1])
+        let pathOnly = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+        let routeKey = pathOnly.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+
+        var hasOrigin = false
+        var authHeaderPresent = false
+        var token: String?
+        for ln in lines.dropFirst() {
+            if ln.isEmpty { break }
+            let low = ln.lowercased()
+            if low.hasPrefix("origin:") {
+                hasOrigin = true
+            } else if low.hasPrefix("authorization:") {
+                authHeaderPresent = true
+                let val = ln.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
+                if val.lowercased().hasPrefix("bearer ") {
+                    token = String(val.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                }
+            } else if low.hasPrefix("x-desklux-token:") {
+                authHeaderPresent = true
+                let val = ln.dropFirst("x-desklux-token:".count).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty { token = String(val) }
+            }
+        }
+
+        if hasOrigin {
+            sendHTTP(fd, status: 403, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8),
+                     headOnly: method == "HEAD")
+            return
+        }
+
+        let cfg = DeskLuxConfig.load()
+        guard Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg) else {
+            sendHTTP(fd, status: 401, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8),
+                     extraHeaders: ["WWW-Authenticate": "Bearer"],
+                     headOnly: method == "HEAD")
+            return
+        }
+
+        if routeKey == "api/v1/events" && method == "GET" {
+            guard cfg.agentMcpEnabled else {
+                sendHTTP(fd, status: 503, contentType: "application/json",
+                         body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8))
+                return
+            }
+            let currentCount = stateLock.withLock { sseClients.count }
+            guard currentCount < 16 else {
+                sendHTTP(fd, status: 503, contentType: "application/json",
+                         body: Data("{\"ok\":false,\"error\":\"too_many_sse_clients\"}".utf8))
+                return
+            }
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+            guard sendAll(fd, Data(hdr.utf8)) else { return }
+            let initFrame = "event: status\ndata: \(buildSseStatusJSON())\n\n"
+            guard sendAll(fd, Data(initFrame.utf8)) else { return }
+
+            keepOpenForSSE = true
+            stateLock.withLock { sseClients.append(fd) }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                self?.keepSseAlive(fd)
+            }
+            return
+        }
+
+        let resp = runAsyncBlocking {
+            await self.handleHTTP(method: method, routeKey: routeKey, body: Data(reqBody), cfg: cfg)
+        }
+        sendHTTP(fd, status: resp.status, contentType: resp.contentType, body: resp.body,
+                 extraHeaders: resp.extraHeaders, headOnly: method == "HEAD")
+    }
+
+    private func keepSseAlive(_ fd: Int32) {
+        let ping = Data(": ping\n\n".utf8)
+        while stateLock.withLock({ running && sseClients.contains(fd) }) {
+            Thread.sleep(forTimeInterval: 20.0)
+            guard stateLock.withLock({ running && sseClients.contains(fd) }) else { break }
+            if !sendAll(fd, ping) {
+                break
+            }
+        }
+        stateLock.withLock { sseClients.removeAll { $0 == fd } }
+        Darwin.close(fd)
+    }
+
+    private func runAsyncBlocking<T: Sendable>(_ work: @escaping @Sendable () async -> T) -> T {
+        let box = AsyncResultBox<T>()
+        let sema = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.value = await work()
+            sema.signal()
+        }
+        sema.wait()
+        return box.value!
+    }
+
+    // MARK: - HTTP Dispatcher
+
+    private func handleHTTP(
+        method: String,
+        routeKey: String,
+        body: Data,
+        cfg: DeskLuxConfig
+    ) async -> (status: Int, contentType: String, body: Data, extraHeaders: [String: String]) {
+        if routeKey == ".well-known/agent.json" {
+            guard method == "GET" || method == "HEAD" else {
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
+            }
+            return jsonResp(200, buildAgentManifest(cfg: cfg))
+        }
+
+        if routeKey == "openapi.json" {
+            guard method == "GET" || method == "HEAD" else {
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
+            }
+            return jsonResp(200, buildOpenApiSchema())
+        }
+
+        guard cfg.agentMcpEnabled else {
+            return jsonResp(503, [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable MCP/REST control.",
+            ])
+        }
+
+        if routeKey == "mcp" {
+            let extra = ["Mcp-Session-Id": sessionId]
+            if method == "DELETE" { return (204, "", Data(), extra) }
+            if method == "GET" {
+                let info: [String: Any] = [
+                    "name": "desklux",
+                    "version": Self.serverVersion,
+                    "platform": "macos",
+                    "transport": "streamable-http",
+                    "endpoint": "http://127.0.0.1:\(port)/mcp",
+                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                    "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                    "agent_manifest": "http://127.0.0.1:\(port)/.well-known/agent.json",
+                    "agent_min_nits": cfg.agentMinNits,
+                    "agent_max_nits": cfg.agentMaxNits,
+                ]
+                return (200, "application/json", Self.encodeJSON(info, pretty: false), extra)
+            }
+            guard method == "POST" else {
+                return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
+            }
+            return await handleMcpRpcHTTP(body: body, extraHeaders: extra)
+        }
+
+        if method == "GET" || method == "HEAD" {
+            switch routeKey {
+            case "api/v1/status":
+                return jsonResp(200, await buildUnifiedStatus(refreshLive: true, includePeer: true))
+            case "api/v1/displays":
+                return jsonResp(200, await buildDisplaysSnapshot(includePeer: true))
+            case "api/v1/calibration":
+                return jsonResp(200, buildCalibrationSnapshot())
+            case "api/v1/config":
+                return jsonResp(200, sanitizedConfigDict())
+            case "api/v1/diagnostics":
+                let (_, diag) = await executeDiagnostics(["check_peer": true])
+                return jsonResp(200, diag)
+            default:
+                break
+            }
+        }
+
+        if method == "POST" {
+            let mappedTool: String?
+            switch routeKey {
+            case "api/v1/brightness": mappedTool = "desklux_brightness"
+            case "api/v1/preset": mappedTool = "desklux_preset"
+            case "api/v1/power": mappedTool = "desklux_display_power"
+            case "api/v1/calibration": mappedTool = "desklux_calibration"
+            case "api/v1/peers": mappedTool = "desklux_peers"
+            case "api/v1/sync": mappedTool = "desklux_sync"
+            case "api/v1/schedule": mappedTool = "desklux_schedule"
+            case "api/v1/config": mappedTool = "desklux_config"
+            case "api/v1/diagnostics": mappedTool = "desklux_diagnostics"
+            default:
+                mappedTool = routeKey.hasPrefix("api/v1/tool/")
+                    ? String(routeKey.dropFirst("api/v1/tool/".count))
+                    : nil
+            }
+            if let toolName = mappedTool {
+                var args: [String: Any] = [:]
+                if !body.isEmpty {
+                    guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                        return jsonResp(400, ["ok": false, "error": "invalid_json"])
+                    }
+                    args = obj
+                }
+                let (ok, payload) = await executeTool(name: toolName, args: args)
+                return jsonResp(ok ? 200 : 400, payload)
+            }
+        }
+
+        return jsonResp(404, ["ok": false, "error": "not_found", "path": "/" + routeKey])
+    }
+
+    // MARK: - MCP JSON-RPC 2.0
+
+    private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) async -> (Int, String, Data, [String: String]) {
+        guard !body.isEmpty,
+              let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
+        }
+
+        let method = req["method"] as? String ?? ""
+        let id = req["id"]
+        let params = req["params"] as? [String: Any] ?? [:]
+
+        if id == nil || method.hasPrefix("notifications/") {
+            return (202, "", Data(), extraHeaders)
+        }
+
+        switch method {
+        case "initialize":
+            let reqVer = params["protocolVersion"] as? String ?? "2025-11-25"
+            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : "2025-11-25"
+            let result: [String: Any] = [
+                "protocolVersion": negotiated,
+                "capabilities": [
+                    "tools": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                    "prompts": ["listChanged": false],
+                ],
+                "serverInfo": [
+                    "name": "desklux",
+                    "title": "DeskLux 3-Display Nits Brightness & Power Suite",
+                    "version": Self.serverVersion,
+                ],
+                "instructions":
+                    "Controls synchronized nits-calibrated brightness, calibration curves, presets, schedules, peer workstation sync, " +
+                    "and keep-awake display power across macOS (BetterDisplay loopback TCP) and Windows (Peer Mesh). " +
+                    "Call desklux_status first when luminance is unknown, and respect agent_min_nits/agent_max_nits safety guardrails.",
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "ping":
+            return (200, "application/json", rpcResultData(id: id, result: [:]), extraHeaders)
+
+        case "tools/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["tools": Self.toolsSpec]), extraHeaders)
+
+        case "tools/call":
+            let toolName = params["name"] as? String ?? ""
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let (ok, payload) = await executeTool(name: toolName, args: args)
+            let prettyText = Self.encodeJSONString(payload, pretty: true)
+            let result: [String: Any] = [
+                "content": [["type": "text", "text": prettyText]],
+                "structuredContent": payload,
+                "isError": !ok,
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "resources/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["resources": Self.resourcesSpec]), extraHeaders)
+
+        case "resources/read":
+            let uri = params["uri"] as? String ?? ""
+            guard let text = await readResource(uri: uri) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown resource URI: \(uri)"), extraHeaders)
+            }
+            let result: [String: Any] = [
+                "contents": [["uri": uri, "mimeType": "application/json", "text": text]]
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "prompts/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["prompts": Self.promptsSpec]), extraHeaders)
+
+        case "prompts/get":
+            let pname = params["name"] as? String ?? ""
+            let pargs = params["arguments"] as? [String: Any] ?? [:]
+            guard let prompt = Self.getPrompt(name: pname, args: pargs) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown prompt: \(pname)"), extraHeaders)
+            }
+            return (200, "application/json", rpcResultData(id: id, result: prompt), extraHeaders)
+
+        default:
+            return (200, "application/json", rpcErrorData(id: id, code: -32601, message: "Method not found: \(method)"), extraHeaders)
+        }
+    }
+
+    // MARK: - 10 Real Read & Write Tools
+
+    private func notifyMutated() {
+        DistributedNotificationCenter.default().postNotificationName(
+            DeskLuxNotifications.refresh,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        onStateChanged?()
+        broadcastSseStatus(force: true)
+    }
+
+    private func checkNitsSafety(_ nits: Double, cfg: DeskLuxConfig, force: Bool) -> [String: Any]? {
+        if force { return nil }
+        if nits < cfg.agentMinNits || nits > cfg.agentMaxNits {
+            return [
+                "ok": false,
+                "error": "nits_out_of_agent_bounds",
+                "requested_nits": nits,
+                "agent_min_nits": cfg.agentMinNits,
+                "agent_max_nits": cfg.agentMaxNits,
+                "hint": "Pass force=true only if the user explicitly asked to exceed configured bounds, or update agent_min_nits/agent_max_nits via desklux_config.",
+            ]
+        }
+        return nil
+    }
+
+    private func normalizeTarget(_ raw: String?) -> String? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty else { return nil }
+        if s == "all" || s == "*" { return nil }
+        if ["swift", "pg32ucdp", "asus", "external"].contains(s) { return "swift" }
+        if ["retina", "mac", "xdr", "macbook"].contains(s) { return "retina" }
+        if ["legion", "windows", "wmi", "peer"].contains(s) { return "legion" }
+        return s
+    }
+
+    private func executeTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
+        switch name {
+        case "desklux_status":
+            let refresh = Self.boolArg(args, "refresh") ?? true
+            let includePeer = Self.boolArg(args, "include_peer") ?? true
+            return (true, await buildUnifiedStatus(refreshLive: refresh, includePeer: includePeer))
+        case "desklux_brightness":
+            return await executeBrightness(args)
+        case "desklux_preset":
+            return await executePreset(args)
+        case "desklux_display_power":
+            return await executeDisplayPower(args)
+        case "desklux_calibration":
+            return await executeCalibration(args)
+        case "desklux_peers":
+            return await executePeers(args)
+        case "desklux_sync":
+            return await executeSync(args)
+        case "desklux_schedule":
+            return await executeSchedule(args)
+        case "desklux_config":
+            return executeConfig(args)
+        case "desklux_diagnostics":
+            return await executeDiagnostics(args)
+        default:
+            return (false, ["ok": false, "error": "unknown_tool", "tool": name])
+        }
+    }
+
+    private func executeBrightness(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "get").lowercased()
+        let rawTarget = (Self.strArg(args, "target") ?? "all").lowercased()
+        var includePeer = Self.boolArg(args, "include_peer") ?? true
+        let force = Self.boolArg(args, "force") ?? false
+        if rawTarget == "local" { includePeer = false }
+        let onlyDisplay: String? = (rawTarget == "all" || rawTarget == "local") ? nil : normalizeTarget(rawTarget)
+
+        if action == "get" {
+            return (true, await buildUnifiedStatus(refreshLive: true, includePeer: includePeer))
+        }
+
+        if action == "match_all" {
+            let mac = await coordinator.betterDisplay.getState(config: cfg)
+            guard let rn = mac.retinaNits else {
+                return (false, ["ok": false, "error": "retina_readout_unavailable"])
+            }
+            let target = cfg.clampTargetNits(cfg.retinaNitsToTargetNits(rn))
+            let res = await coordinator.applyTargetNits(target, config: &cfg, includePeer: includePeer)
+            notifyMutated()
+            return (true, ["ok": true, "action": "match_all", "target_nits": res.targetNits, "swift_owner": res.swiftOwner, "total_ms": res.totalMs])
+        }
+
+        if action == "set_nits" {
+            guard let nits = Self.doubleArg(args, "nits") else {
+                return (false, ["ok": false, "error": "missing_nits"])
+            }
+            if let err = checkNitsSafety(nits, cfg: cfg, force: force) { return (false, err) }
+            let res = await coordinator.applyTargetNits(nits, config: &cfg, includePeer: includePeer, onlyDisplay: onlyDisplay, saveConfig: onlyDisplay == nil)
+            notifyMutated()
+            return (true, ["ok": true, "action": "set_nits", "target_nits": res.targetNits, "retina_nits": res.retinaTargetNits, "swift_owner": res.swiftOwner, "total_ms": res.totalMs])
+        }
+
+        if action == "set_percent" {
+            guard let pct = Self.doubleArg(args, "percent") else {
+                return (false, ["ok": false, "error": "missing_percent"])
+            }
+            let clamped = min(max(pct, 0.0), 100.0)
+            let estNits: Double
+            if onlyDisplay == "legion" {
+                estNits = cfg.legionWmiToNits(Int(clamped.rounded()))
+            } else if onlyDisplay == "swift" {
+                estNits = cfg.swiftSdrPercentToNits(clamped)
+            } else {
+                estNits = (15.0 + (clamped / 100.0) * (cfg.effectiveMaxNits - 15.0)).rounded()
+            }
+            if let err = checkNitsSafety(estNits, cfg: cfg, force: force) { return (false, err) }
+
+            if onlyDisplay == "legion" {
+                let r = await coordinator.legionBridge.setLegionWmiDirect(Int(clamped.rounded()), config: cfg)
+                notifyMutated()
+                return (r.ok, ["ok": r.ok, "action": "set_percent", "target": "legion", "percent": clamped, "detail": r.detail])
+            }
+            let res = await coordinator.applyTargetNits(estNits, config: &cfg, includePeer: includePeer, onlyDisplay: onlyDisplay, saveConfig: onlyDisplay == nil)
+            notifyMutated()
+            return (true, ["ok": true, "action": "set_percent", "percent": clamped, "target_nits": res.targetNits, "total_ms": res.totalMs])
+        }
+
+        if action == "step" {
+            let nextNits: Double
+            if let nd = Self.doubleArg(args, "nits_delta") {
+                nextNits = cfg.clampTargetNits(cfg.targetNits + nd)
+            } else {
+                let delta = Self.intArg(args, "delta") ?? 1
+                nextNits = cfg.stepNits(current: cfg.targetNits, delta: delta)
+            }
+            if let err = checkNitsSafety(nextNits, cfg: cfg, force: force) { return (false, err) }
+            let res = await coordinator.applyTargetNits(nextNits, config: &cfg, includePeer: includePeer, onlyDisplay: onlyDisplay, saveConfig: onlyDisplay == nil)
+            notifyMutated()
+            return (true, ["ok": true, "action": "step", "next_nits": res.targetNits, "total_ms": res.totalMs])
+        }
+
+        if action == "ramp" {
+            let rawNits: Double? = Self.doubleArg(args, "nits") ?? Self.doubleArg(args, "percent").map {
+                (15.0 + (min(max($0, 0), 100) / 100.0) * (cfg.effectiveMaxNits - 15.0)).rounded()
+            }
+            guard let desired = rawNits else {
+                return (false, ["ok": false, "error": "missing_nits_or_percent"])
+            }
+            let clampedTarget = cfg.clampTargetNits(desired)
+            if let err = checkNitsSafety(clampedTarget, cfg: cfg, force: force) { return (false, err) }
+            let durationMs = min(max(Self.intArg(args, "duration_ms") ?? 600, 100), 5000)
+            let steps = min(max(Self.intArg(args, "steps") ?? 6, 2), 20)
+            let startNits = cfg.targetNits
+            let stepDelayNs = UInt64(max(20, durationMs / steps)) * 1_000_000
+
+            for i in 1...steps {
+                let frac = Double(i) / Double(steps)
+                let cur = (startNits + (clampedTarget - startNits) * frac).rounded()
+                let isLast = i == steps
+                _ = await coordinator.applyTargetNits(cur, config: &cfg, includePeer: includePeer && isLast, onlyDisplay: onlyDisplay, saveConfig: isLast && onlyDisplay == nil)
+                if !isLast {
+                    try? await Task.sleep(nanoseconds: stepDelayNs)
+                }
+            }
+            notifyMutated()
+            return (true, ["ok": true, "action": "ramp", "from_nits": startNits, "to_nits": clampedTarget, "steps": steps, "duration_ms": durationMs])
+        }
+
+        return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    private func executePreset(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "apply").lowercased()
+        let preset = (Self.strArg(args, "preset") ?? "").lowercased()
+        let includePeer = Self.boolArg(args, "include_peer") ?? true
+        let force = Self.boolArg(args, "force") ?? false
+
+        if action == "list" {
+            return (true, ["ok": true, "presets": cfg.allPresets(), "configured_presets": cfg.presets, "current_target_nits": cfg.targetNits])
+        }
+        if action == "save" {
+            guard !preset.isEmpty, let nits = Self.doubleArg(args, "nits") else {
+                return (false, ["ok": false, "error": "missing_preset_or_nits"])
+            }
+            let clean = min(max(nits.rounded(), 15.0), 500.0)
+            cfg.presets[preset] = clean
+            cfg.save()
+            notifyMutated()
+            return (true, ["ok": true, "action": "save", "preset": preset, "nits": clean, "presets": cfg.allPresets()])
+        }
+        if action == "delete" {
+            guard !preset.isEmpty else { return (false, ["ok": false, "error": "missing_preset_name"]) }
+            let removed = cfg.presets.removeValue(forKey: preset) != nil
+            if removed { cfg.save(); notifyMutated() }
+            return (removed, ["ok": removed, "action": "delete", "preset": preset])
+        }
+
+        let targetNits: Double
+        if preset == "custom" {
+            guard let n = Self.doubleArg(args, "nits") else {
+                return (false, ["ok": false, "error": "missing_nits_for_custom_preset"])
+            }
+            targetNits = min(max(n.rounded(), 15.0), 500.0)
+        } else if let found = cfg.presetValue(named: preset) {
+            targetNits = found
+        } else {
+            return (false, ["ok": false, "error": "unknown_preset", "preset": preset, "available": Array(cfg.allPresets().keys.sorted())])
+        }
+
+        if let err = checkNitsSafety(targetNits, cfg: cfg, force: force) { return (false, err) }
+        if let lockVal = Self.boolArg(args, "lock_to_swift_max") {
+            cfg.lockToSwiftMax = lockVal
+            cfg.save()
+        }
+        let res = await coordinator.applyTargetNits(targetNits, config: &cfg, includePeer: includePeer)
+        notifyMutated()
+        return (true, ["ok": true, "action": "apply", "preset": preset, "target_nits": res.targetNits, "total_ms": res.totalMs])
+    }
+
+    private func executeDisplayPower(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        let cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "status").lowercased()
+        let scope = (Self.strArg(args, "scope") ?? "all").lowercased()
+        let dryRun = Self.boolArg(args, "dry_run") ?? false
+        let lockWs = Self.boolArg(args, "lock") ?? false
+        let delayMs = min(max(Self.intArg(args, "delay_ms") ?? 220, 0), 10000)
+
+        if action == "status" {
+            let (ok, raw) = await coordinator.getDisplayPowerStatus()
+            let parsed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) ?? raw
+            return (true, [
+                "ok": true,
+                "helper_ok": ok,
+                "local_power": parsed,
+                "agent_allow_display_power": cfg.agentAllowDisplayPower,
+                "agent_allow_lock": cfg.agentAllowLock,
+            ])
+        }
+
+        if !cfg.agentAllowDisplayPower && !dryRun {
+            return (false, ["ok": false, "error": "display_power_disabled_by_config"])
+        }
+        if lockWs && !cfg.agentAllowLock && !dryRun {
+            return (false, ["ok": false, "error": "workstation_lock_disabled_by_config"])
+        }
+
+        if action == "displays_wake" {
+            let (ok, detail, raw) = await coordinator.wakeAllDisplays(config: cfg, includePeer: scope != "local", scope: scope)
+            notifyMutated()
+            return (ok, ["ok": ok, "action": action, "scope": scope, "detail": detail, "raw_json": raw])
+        }
+
+        if action == "displays_off_awake" || action == "desk_off" {
+            let keepAwake = (action == "displays_off_awake") || (Self.boolArg(args, "keep_awake") ?? false)
+            let muteSonos = Self.boolArg(args, "mute_sonos") ?? (action == "desk_off")
+            let res = await coordinator.turnOffDisplays(
+                config: cfg,
+                scope: scope,
+                keepAwake: keepAwake,
+                muteSonos: muteSonos,
+                delayMs: delayMs,
+                dryRun: dryRun
+            )
+            if !dryRun { notifyMutated() }
+            return (res.ok, [
+                "ok": res.ok,
+                "action": action,
+                "scope": res.scope,
+                "keep_awake": res.keepAwake,
+                "mute_sonos": res.muteSonos,
+                "dry_run": res.dryRun,
+                "detail": res.detail,
+                "total_ms": res.totalMs,
+            ])
+        }
+
+        return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    private func executeCalibration(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "get").lowercased()
+        let display = (Self.strArg(args, "display") ?? "all").lowercased()
+        let pushToPeer = Self.boolArg(args, "push_to_peer") ?? false
+
+        if action == "get" { return (true, buildCalibrationSnapshot()) }
+
+        if action == "reset" {
+            let fresh = DeskLuxConfig()
+            if display == "all" || display == "swift" { cfg.displays.swift = fresh.displays.swift }
+            if display == "all" || display == "legion" { cfg.displays.legion = fresh.displays.legion }
+            if display == "all" || display == "retina" { cfg.displays.retina = fresh.displays.retina }
+            cfg.save()
+            notifyMutated()
+            if pushToPeer, let json = cfg.toJSONString() {
+                _ = await coordinator.legionBridge.pushConfigToLegion(json)
+            }
+            return (true, ["ok": true, "action": "reset", "display": display, "calibration": buildCalibrationSnapshot()])
+        }
+
+        if action == "upsert_anchor" {
+            let refNits = Self.doubleArg(args, "reference_nits") ?? cfg.targetNits
+            var legWmi = Self.intArg(args, "legion_wmi")
+            var swSdr = Self.intArg(args, "swift_sdr_percent")
+            var retNits = Self.doubleArg(args, "retina_measured_nits")
+            if let rawVal = Self.doubleArg(args, "raw_value") {
+                if display == "legion" && legWmi == nil { legWmi = Int(rawVal.rounded()) }
+                if display == "swift" && swSdr == nil { swSdr = Int(rawVal.rounded()) }
+                if display == "retina" && retNits == nil { retNits = rawVal }
+            }
+            let (ok, msg, _) = await coordinator.saveCalibrationPoint(
+                config: cfg,
+                referenceNits: refNits,
+                legionWmi: legWmi,
+                retinaMeasuredNits: retNits,
+                swiftSdrPercent: swSdr,
+                pushToLegion: pushToPeer
+            )
+            notifyMutated()
+            return (ok, ["ok": ok, "action": "upsert_anchor", "reference_nits": refNits, "message": msg, "calibration": buildCalibrationSnapshot()])
+        }
+
+        if action == "set_curve" {
+            guard let arr = args["curve"] as? [[Any]], arr.count >= 2 else {
+                return (false, ["ok": false, "error": "invalid_curve"])
+            }
+            var parsed: [[Double]] = []
+            for pair in arr where pair.count >= 2 {
+                if let x = Self.toDouble(pair[0]), let y = Self.toDouble(pair[1]) {
+                    parsed.append([min(max((x * 10).rounded() / 10, 15.0), 500.0), min(max((y * 10).rounded() / 10, 0.0), 100.0)])
+                }
+            }
+            guard parsed.count >= 2 else { return (false, ["ok": false, "error": "invalid_curve_points"]) }
+            parsed.sort { $0[0] < $1[0] }
+            if display == "swift" { cfg.displays.swift.sdrCurve = parsed }
+            else if display == "legion" { cfg.displays.legion.wmiCurve = parsed }
+            else { return (false, ["ok": false, "error": "curve_only_supported_for_swift_or_legion"]) }
+            cfg.save()
+            notifyMutated()
+            return (true, ["ok": true, "action": "set_curve", "display": display, "points": parsed.count, "calibration": buildCalibrationSnapshot()])
+        }
+
+        if action == "set_trim" {
+            if let sc = Self.doubleArg(args, "nits_scale") {
+                let clean = min(max((sc * 1000).rounded() / 1000, 0.60), 1.60)
+                if display == "swift" { cfg.displays.swift.hdrNitsScale = clean }
+                else { cfg.displays.retina.nitsScale = clean }
+            }
+            if let off = Self.doubleArg(args, "nits_offset") {
+                let clean = min(max((off * 10).rounded() / 10, -100.0), 100.0)
+                if display == "swift" { cfg.displays.swift.hdrNitsOffset = clean }
+                else { cfg.displays.retina.nitsOffset = clean }
+            }
+            if let tr = Self.intArg(args, "trim_offset") {
+                cfg.displays.legion.trimOffset = min(max(tr, -15), 15)
+            }
+            cfg.save()
+            notifyMutated()
+            return (true, ["ok": true, "action": "set_trim", "display": display, "calibration": buildCalibrationSnapshot()])
+        }
+
+        if action == "push_to_peer" {
+            guard let json = cfg.toJSONString() else { return (false, ["ok": false, "error": "encode_failed"]) }
+            let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
+            return (ok, ["ok": ok, "action": "push_to_peer", "detail": detail])
+        }
+
+        return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    private func executePeers(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        coordinator.legionBridge.reloadCredentials(config: cfg)
+        let action = (Self.strArg(args, "action") ?? "list").lowercased()
+
+        if action == "list" {
+            let resolved = cfg.resolveWindowsPeerEndpoint()
+            let peersList: [[String: Any]] = cfg.peers.map {
+                ["name": $0.name, "os": $0.os, "url": $0.url, "tailscaleIp": $0.tailscaleIp, "enabled": $0.enabled]
+            }
+            return (true, [
+                "ok": true,
+                "local_host": cfg.resolveLocalHostName(),
+                "active_peer": ["name": resolved.name, "url": resolved.url ?? "", "configured": coordinator.legionBridge.isConfigured],
+                "configured_peers": peersList,
+            ])
+        }
+
+        if action == "ping" {
+            let targetName = Self.strArg(args, "name")
+            let overrideURL = targetName.flatMap { n in cfg.peers.first(where: { $0.name.lowercased() == n.lowercased() })?.url }
+            let res = await coordinator.legionBridge.ping(overrideURL: overrideURL)
+            return (true, ["ok": true, "peer": targetName ?? coordinator.legionBridge.currentPeerName, "online": res.online, "rtt_ms": res.latencyMs, "detail": res.detail])
+        }
+
+        if action == "upsert" {
+            let name = (Self.strArg(args, "name") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = (Self.strArg(args, "url") ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+            let os = (Self.strArg(args, "os") ?? "windows").lowercased()
+            let tsIp = (Self.strArg(args, "tailscale_ip") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let enabled = Self.boolArg(args, "enabled") ?? true
+            guard !name.isEmpty, !url.isEmpty else {
+                return (false, ["ok": false, "error": "missing_name_or_url"])
+            }
+            guard url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://") else {
+                return (false, ["ok": false, "error": "invalid_url_scheme"])
+            }
+            if let idx = cfg.peers.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) {
+                cfg.peers[idx].os = os
+                cfg.peers[idx].url = url
+                if !tsIp.isEmpty { cfg.peers[idx].tailscaleIp = tsIp }
+                cfg.peers[idx].enabled = enabled
+            } else {
+                cfg.peers.append(PeerEntryConfig(name: name, os: os, url: url, tailscaleIp: tsIp, enabled: enabled))
+            }
+            cfg.save()
+            coordinator.legionBridge.reloadCredentials(config: cfg)
+            notifyMutated()
+            return (true, ["ok": true, "action": "upsert", "name": name, "os": os, "url": url, "enabled": enabled])
+        }
+
+        if action == "remove" {
+            let name = (Self.strArg(args, "name") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return (false, ["ok": false, "error": "missing_name"]) }
+            let before = cfg.peers.count
+            cfg.peers.removeAll { $0.name.lowercased() == name.lowercased() }
+            let removed = before - cfg.peers.count
+            if removed > 0 {
+                cfg.save()
+                coordinator.legionBridge.reloadCredentials(config: cfg)
+                notifyMutated()
+            }
+            return (removed > 0, ["ok": removed > 0, "action": "remove", "name": name, "removed": removed])
+        }
+
+        return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    private func executeSync(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "trigger_sync").lowercased()
+
+        switch action {
+        case "enable_auto_sync":
+            cfg.syncPeer = true
+            cfg.followLaptopKeys = true
+            cfg.save()
+            notifyMutated()
+            return (true, ["ok": true, "action": action, "sync_peer": true, "follow_laptop_keys": true])
+        case "disable_auto_sync":
+            cfg.syncPeer = false
+            cfg.save()
+            notifyMutated()
+            return (true, ["ok": true, "action": action, "sync_peer": false, "follow_laptop_keys": cfg.followLaptopKeys])
+        case "set_primary_source":
+            let src = (Self.strArg(args, "source") ?? "auto").lowercased()
+            guard ["auto", "local", "swift", "retina", "legion", "peer"].contains(src) else {
+                return (false, ["ok": false, "error": "invalid_source", "source": src])
+            }
+            cfg.primarySource = src
+            cfg.save()
+            notifyMutated()
+            return (true, ["ok": true, "action": action, "primary_source": src])
+        case "push_config":
+            guard let json = cfg.toJSONString() else { return (false, ["ok": false, "error": "encode_failed"]) }
+            let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
+            return (ok, ["ok": ok, "action": action, "detail": detail])
+        case "trigger_sync":
+            let targetNits: Double
+            if let explicit = Self.doubleArg(args, "nits") {
+                if let err = checkNitsSafety(explicit, cfg: cfg, force: Self.boolArg(args, "force") ?? false) {
+                    return (false, err)
+                }
+                targetNits = explicit
+            } else {
+                let src = (Self.strArg(args, "source") ?? cfg.primarySource).lowercased()
+                if (src == "local" || src == "retina"),
+                   let rn = await coordinator.betterDisplay.getRetinaNitsOnly(config: cfg) {
+                    targetNits = cfg.clampTargetNits(cfg.retinaNitsToTargetNits(rn))
+                } else {
+                    targetNits = cfg.targetNits
+                }
+            }
+            let res = await coordinator.applyTargetNits(targetNits, config: &cfg, includePeer: true)
+            notifyMutated()
+            return (true, ["ok": true, "action": action, "target_nits": res.targetNits, "total_ms": res.totalMs])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+    }
+
+    private func executeSchedule(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "get").lowercased()
+
+        func encodeSchedule(_ s: ScheduleConfig) -> [String: Any] {
+            [
+                "enabled": s.enabled,
+                "mode": s.mode,
+                "entries": s.entries.map { e -> [String: Any] in
+                    var d: [String: Any] = ["time": e.time, "nits": e.nits]
+                    if let p = e.preset { d["preset"] = p }
+                    if let l = e.label { d["label"] = l }
+                    return d
+                },
+            ]
+        }
+
+        func activeEntry(_ s: ScheduleConfig) -> ScheduleEntryConfig? {
+            guard !s.entries.isEmpty else { return nil }
+            let sorted = s.entries.sorted { $0.time < $1.time }
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm"
+            let nowHm = df.string(from: Date())
+            var best: ScheduleEntryConfig?
+            for e in sorted where e.time <= nowHm { best = e }
+            return best ?? sorted.last
+        }
+
+        switch action {
+        case "get":
+            var out: [String: Any] = ["ok": true, "schedule": encodeSchedule(cfg.schedule)]
+            if let act = activeEntry(cfg.schedule) {
+                out["active_entry_now"] = ["time": act.time, "nits": act.nits, "preset": act.preset ?? "", "label": act.label ?? ""]
+            }
+            return (true, out)
+        case "enable":
+            cfg.schedule.enabled = true; cfg.save(); notifyMutated()
+            return (true, ["ok": true, "action": action, "schedule": encodeSchedule(cfg.schedule)])
+        case "disable":
+            cfg.schedule.enabled = false; cfg.save(); notifyMutated()
+            return (true, ["ok": true, "action": action, "schedule": encodeSchedule(cfg.schedule)])
+        case "clear":
+            cfg.schedule.enabled = false; cfg.schedule.entries = []; cfg.save(); notifyMutated()
+            return (true, ["ok": true, "action": action, "schedule": encodeSchedule(cfg.schedule)])
+        case "set":
+            if let en = Self.boolArg(args, "enabled") { cfg.schedule.enabled = en }
+            if let mode = Self.strArg(args, "mode")?.lowercased(), !mode.isEmpty {
+                guard mode == "time_of_day" || mode == "circadian" else {
+                    return (false, ["ok": false, "error": "invalid_schedule_mode", "mode": mode])
+                }
+                cfg.schedule.mode = mode
+            }
+            if let rawEntries = args["entries"] as? [[String: Any]] {
+                var next: [ScheduleEntryConfig] = []
+                for obj in rawEntries {
+                    let t = (Self.strArg(obj, "time") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let comps = t.split(separator: ":")
+                    guard comps.count == 2, let hh = Int(comps[0]), let mm = Int(comps[1]),
+                          (0...23).contains(hh), (0...59).contains(mm) else {
+                        return (false, ["ok": false, "error": "invalid_time_format", "time": t])
+                    }
+                    let n = min(max((Self.doubleArg(obj, "nits") ?? 200).rounded(), 15.0), 500.0)
+                    next.append(ScheduleEntryConfig(
+                        time: String(format: "%02d:%02d", hh, mm),
+                        nits: n,
+                        preset: Self.strArg(obj, "preset"),
+                        label: Self.strArg(obj, "label")
+                    ))
+                }
+                next.sort { $0.time < $1.time }
+                cfg.schedule.entries = next
+            }
+            cfg.save(); notifyMutated()
+            return (true, ["ok": true, "action": action, "schedule": encodeSchedule(cfg.schedule)])
+        case "apply_now":
+            guard let act = activeEntry(cfg.schedule) else {
+                return (false, ["ok": false, "error": "no_schedule_entries"])
+            }
+            if let err = checkNitsSafety(act.nits, cfg: cfg, force: Self.boolArg(args, "force") ?? false) {
+                return (false, err)
+            }
+            let res = await coordinator.applyTargetNits(act.nits, config: &cfg, includePeer: true)
+            notifyMutated()
+            return (true, ["ok": true, "action": action, "applied_time": act.time, "target_nits": res.targetNits])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+    }
+
+    private func executeConfig(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        var cfg = DeskLuxConfig.load()
+        let action = (Self.strArg(args, "action") ?? "get").lowercased()
+        if action == "get" {
+            return (true, ["ok": true, "config_path": DeskLuxConfig.configURL.path, "config": sanitizedConfigDict()])
+        }
+        guard action == "set" else {
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+        let updates = (args["updates"] as? [String: Any]) ?? args
+        var changed: [String] = []
+        if let v = Self.boolArg(updates, "lock_to_swift_max") { cfg.lockToSwiftMax = v; changed.append("lock_to_swift_max") }
+        if let v = Self.boolArg(updates, "follow_laptop_keys") { cfg.followLaptopKeys = v; changed.append("follow_laptop_keys") }
+        if let v = Self.boolArg(updates, "sync_peer") { cfg.syncPeer = v; changed.append("sync_peer") }
+        if let v = Self.boolArg(updates, "agent_allow_display_power") { cfg.agentAllowDisplayPower = v; changed.append("agent_allow_display_power") }
+        if let v = Self.boolArg(updates, "agent_allow_lock") { cfg.agentAllowLock = v; changed.append("agent_allow_lock") }
+        if let v = Self.strArg(updates, "primary_source"), !v.isEmpty { cfg.primarySource = v.lowercased(); changed.append("primary_source") }
+        if let v = Self.strArg(updates, "local_name") { cfg.localName = v.trimmingCharacters(in: .whitespacesAndNewlines); changed.append("local_name") }
+        if let v = Self.strArg(updates, "sonos_ip") { cfg.sonosIp = v.trimmingCharacters(in: .whitespacesAndNewlines); changed.append("sonos_ip") }
+        if let v = Self.strArg(updates, "sonos_interface") { cfg.sonosInterface = v.trimmingCharacters(in: .whitespacesAndNewlines); changed.append("sonos_interface") }
+        if let v = Self.doubleArg(updates, "agent_min_nits") { cfg.agentMinNits = min(max(v.rounded(), 15.0), 500.0); changed.append("agent_min_nits") }
+        if let v = Self.doubleArg(updates, "agent_max_nits") { cfg.agentMaxNits = min(max(v.rounded(), cfg.agentMinNits), 500.0); changed.append("agent_max_nits") }
+        if let v = Self.intArg(updates, "agent_mcp_port"), (1024...65535).contains(v) { cfg.agentMcpPort = v; changed.append("agent_mcp_port") }
+
+        cfg.save()
+        coordinator.legionBridge.reloadCredentials(config: cfg)
+        notifyMutated()
+        return (true, ["ok": true, "action": "set", "changed": changed, "config": sanitizedConfigDict()])
+    }
+
+    private func executeDiagnostics(_ args: [String: Any]) async -> (Bool, [String: Any]) {
+        let cfg = DeskLuxConfig.load()
+        coordinator.legionBridge.reloadCredentials(config: cfg)
+        let checkPeer = Self.boolArg(args, "check_peer") ?? true
+        let mac = await coordinator.betterDisplay.getState(config: cfg)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let displayOffKbd = FileManager.default.isExecutableFile(atPath: home.appendingPathComponent(".local/bin/display-off-kbd").path)
+        let deskOff = FileManager.default.isExecutableFile(atPath: DeskLuxCoordinator.resolveDeskOffScriptPath())
+        let peersJson = FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/antigravity-mesh/peers.json").path)
+        let tokenPresent = FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/antigravity-mesh/token").path)
+
+        var peerCheck: [String: Any] = ["skipped": true]
+        if checkPeer {
+            let p = await coordinator.legionBridge.ping()
+            peerCheck = ["peer": coordinator.legionBridge.currentPeerName, "configured": coordinator.legionBridge.isConfigured, "online": p.online, "rtt_ms": p.latencyMs, "detail": p.detail]
+        }
+
+        var issues: [String] = []
+        if !mac.betterDisplayReachable { issues.append("BetterDisplay local HTTP server (:55777) is unreachable.") }
+        if !coordinator.legionBridge.isConfigured { issues.append("Windows peer mesh endpoint or token not configured (local-only mode).") }
+        if !displayOffKbd { issues.append("display-off-kbd helper not installed at ~/.local/bin/display-off-kbd.") }
+
+        return (true, [
+            "ok": true,
+            "platform": "macos",
+            "version": Self.serverVersion,
+            "local_host": cfg.resolveLocalHostName(),
+            "config": ["path": DeskLuxConfig.configURL.path, "exists": FileManager.default.fileExists(atPath: DeskLuxConfig.configURL.path), "valid": true],
+            "agent_server": ["running": stateLock.withLock { running }, "port": Int(port), "mcp_enabled": cfg.agentMcpEnabled, "loopback_only": !cfg.agentAllowRemote],
+            "betterdisplay": ["reachable": mac.betterDisplayReachable, "latency_ms": mac.latencyMs, "retina_present": mac.retinaPresent, "swift_present": mac.swiftPresentOnMac],
+            "power_helpers": ["display_off_kbd": displayOffKbd, "desk_off": deskOff],
+            "peer_mesh": ["peers_json_present": peersJson, "token_present": tokenPresent, "live_check": peerCheck],
+            "issues": issues,
+        ])
+    }
+
+    // MARK: - Snapshots, Resources, Manifest & OpenAPI 3.1
+
+    private func buildUnifiedStatus(refreshLive: Bool, includePeer: Bool) async -> [String: Any] {
+        let cfg = DeskLuxConfig.load()
+        let report = await coordinator.getStatus(config: cfg, queryPeer: refreshLive && includePeer)
+        let (_, powerRaw) = await coordinator.getDisplayPowerStatus()
+        let powerObj = (try? JSONSerialization.jsonObject(with: Data(powerRaw.utf8))) ?? powerRaw
+
+        var swiftDict: [String: Any] = ["label": cfg.displays.swift.label, "owner": report.swiftOwner]
+        if report.mac.swiftPresentOnMac {
+            swiftDict["present"] = true
+            swiftDict["control_mode"] = "BetterDisplay"
+            swiftDict["hdr_enabled"] = report.mac.swiftHdrOnMac
+            if let sb = report.mac.swiftBrightness01 {
+                swiftDict["percent"] = ((sb * 100.0) * 10).rounded() / 10
+                swiftDict["estimated_nits"] = cfg.swiftSdrPercentToNits(sb * 100.0)
+            }
+        } else if let sw = report.legion.payload?.local?.swift {
+            swiftDict["present"] = true
+            swiftDict["control_mode"] = sw.controlMode ?? "unknown"
+            swiftDict["hdr_enabled"] = sw.hdrEnabled ?? false
+            swiftDict["estimated_nits"] = sw.estimatedNits ?? cfg.targetNits
+            swiftDict["sdr_white_level"] = sw.sdrWhiteLevel ?? 0
+        } else {
+            swiftDict["present"] = false
+        }
+
+        return [
+            "ok": true,
+            "platform": "macos",
+            "version": Self.serverVersion,
+            "local_host": report.localHost,
+            "peer_host": report.peerHost,
+            "target_nits": report.targetNits,
+            "effective_max_nits": cfg.effectiveMaxNits,
+            "lock_to_swift_max": report.lockToSwiftMax,
+            "follow_laptop_keys": report.followLaptopKeys,
+            "sync_peer": report.syncPeer,
+            "primary_source": report.primarySource,
+            "swift_owner": report.swiftOwner,
+            "displays": [
+                "swift": swiftDict,
+                "retina": [
+                    "present": report.mac.retinaPresent,
+                    "owner": report.localHost,
+                    "label": cfg.displays.retina.label,
+                    "nits": report.mac.retinaNits as Any,
+                    "slider_percent": report.mac.retinaBrightness01.map { (($0 * 100.0) * 10).rounded() / 10 } as Any,
+                    "latency_ms": report.mac.latencyMs,
+                ],
+                "legion": [
+                    "present": report.legion.payload?.local?.legion != nil,
+                    "owner": report.peerHost,
+                    "label": cfg.displays.legion.label,
+                    "online": report.legion.online,
+                    "wmi_percent": report.legion.payload?.local?.legion?.wmiBrightness as Any,
+                    "estimated_nits": report.legion.payload?.local?.legion?.estimatedNits as Any,
+                    "latency_ms": report.legion.latencyMs,
+                ],
+            ],
+            "peer": [
+                "name": report.peerHost,
+                "configured": coordinator.legionBridge.isConfigured,
+                "online": report.legion.online,
+                "rtt_ms": report.legion.latencyMs,
+                "error": report.legion.error as Any,
+            ],
+            "power": powerObj,
+            "agent_safety": [
+                "mcp_enabled": cfg.agentMcpEnabled,
+                "port": Int(port),
+                "min_nits": cfg.agentMinNits,
+                "max_nits": cfg.agentMaxNits,
+                "allow_display_power": cfg.agentAllowDisplayPower,
+                "allow_lock": cfg.agentAllowLock,
+            ],
+        ]
+    }
+
+    private func buildDisplaysSnapshot(includePeer: Bool) async -> [String: Any] {
+        await buildUnifiedStatus(refreshLive: true, includePeer: includePeer)
+    }
+
+    private func buildCalibrationSnapshot() -> [String: Any] {
+        let cfg = DeskLuxConfig.load()
+        return [
+            "ok": true,
+            "target_nits": cfg.targetNits,
+            "effective_max_nits": cfg.effectiveMaxNits,
+            "nits_steps": cfg.nitsSteps,
+            "swift": [
+                "label": cfg.displays.swift.label,
+                "max_sdr_nits": cfg.displays.swift.maxSdrNits,
+                "hdr_nits_scale": cfg.displays.swift.hdrNitsScale,
+                "hdr_nits_offset": cfg.displays.swift.hdrNitsOffset,
+                "sdr_curve": cfg.displays.swift.sdrCurve,
+            ],
+            "legion": [
+                "label": cfg.displays.legion.label,
+                "min_nits": cfg.displays.legion.minNits,
+                "max_nits": cfg.displays.legion.maxNits,
+                "trim_offset": cfg.displays.legion.trimOffset,
+                "wmi_curve": cfg.displays.legion.wmiCurve,
+            ],
+            "retina": [
+                "label": cfg.displays.retina.label,
+                "min_nits": cfg.displays.retina.minNits,
+                "max_nits": cfg.displays.retina.maxNits,
+                "nits_scale": cfg.displays.retina.nitsScale,
+                "nits_offset": cfg.displays.retina.nitsOffset,
+            ],
+        ]
+    }
+
+    private func sanitizedConfigDict() -> [String: Any] {
+        let jsonStr = DeskLuxConfig.load().toSanitizedJSONString()
+        if let data = jsonStr.data(using: .utf8),
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            return dict
+        }
+        return [:]
+    }
+
+    private func readResource(uri: String) async -> String? {
+        switch uri {
+        case "desklux://status":
+            return Self.encodeJSONString(await buildUnifiedStatus(refreshLive: true, includePeer: true), pretty: true)
+        case "desklux://displays":
+            return Self.encodeJSONString(await buildDisplaysSnapshot(includePeer: true), pretty: true)
+        case "desklux://calibration":
+            return Self.encodeJSONString(buildCalibrationSnapshot(), pretty: true)
+        case "desklux://config":
+            return DeskLuxConfig.load().toSanitizedJSONString()
+        default:
+            return nil
+        }
+    }
+
+    private func buildAgentManifest(cfg: DeskLuxConfig) -> [String: Any] {
+        [
+            "name": "desklux",
+            "title": "DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite",
+            "version": Self.serverVersion,
+            "platform": "macos",
+            "protocol": "mcp-streamable-http",
+            "endpoints": [
+                "mcp": "http://127.0.0.1:\(port)/mcp",
+                "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                "status": "http://127.0.0.1:\(port)/api/v1/status",
+                "displays": "http://127.0.0.1:\(port)/api/v1/displays",
+                "calibration": "http://127.0.0.1:\(port)/api/v1/calibration",
+                "config": "http://127.0.0.1:\(port)/api/v1/config",
+                "diagnostics": "http://127.0.0.1:\(port)/api/v1/diagnostics",
+                "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                "tool_invoke": "http://127.0.0.1:\(port)/api/v1/tool/{name}",
+            ],
+            "capabilities": ["tools": 10, "resources": 4, "prompts": 3, "sse": true],
+            "security": [
+                "loopback_only_default": true,
+                "browser_origin_rejected": true,
+                "bearer_token_configured": !cfg.effectiveRemoteToken().isEmpty,
+                "mcp_enabled": cfg.agentMcpEnabled,
+                "agent_min_nits": cfg.agentMinNits,
+                "agent_max_nits": cfg.agentMaxNits,
+                "agent_allow_display_power": cfg.agentAllowDisplayPower,
+                "agent_allow_lock": cfg.agentAllowLock,
+            ],
+        ]
+    }
+
+    private func buildOpenApiSchema() -> [String: Any] {
+        [
+            "openapi": "3.1.0",
+            "info": [
+                "title": "DeskLux Local AI Agent & Control API",
+                "version": Self.serverVersion,
+                "description": "Zero-cloud local HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power.",
+            ],
+            "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "paths": [
+                "/mcp": ["post": ["summary": "Streamable HTTP MCP JSON-RPC 2.0 endpoint"], "get": ["summary": "MCP metadata"], "delete": ["summary": "Close session"]],
+                "/.well-known/agent.json": ["get": ["summary": "Machine-readable agent manifest"]],
+                "/openapi.json": ["get": ["summary": "OpenAPI 3.1.0 schema"]],
+                "/api/v1/status": ["get": ["summary": "Unified live display status"]],
+                "/api/v1/displays": ["get": ["summary": "Connected displays snapshot"]],
+                "/api/v1/calibration": ["get": ["summary": "Calibration curves"], "post": ["summary": "Update calibration"]],
+                "/api/v1/config": ["get": ["summary": "Sanitized configuration"], "post": ["summary": "Update preferences"]],
+                "/api/v1/diagnostics": ["get": ["summary": "Hardware and mesh diagnostics"]],
+                "/api/v1/events": ["get": ["summary": "Live SSE event stream"]],
+                "/api/v1/brightness": ["post": ["summary": "Control display brightness"]],
+                "/api/v1/preset": ["post": ["summary": "Apply or manage lighting presets"]],
+                "/api/v1/power": ["post": ["summary": "Control display power and wake"]],
+                "/api/v1/peers": ["post": ["summary": "Manage peer workstations"]],
+                "/api/v1/sync": ["post": ["summary": "Control multi-display sync"]],
+                "/api/v1/schedule": ["post": ["summary": "Configure brightness schedules"]],
+                "/api/v1/tool/{name}": ["post": ["summary": "Invoke any MCP tool via REST"]],
+            ],
+        ]
+    }
+
+    // MARK: - MCP Specs
+
+    private static func toolDef(
+        _ name: String, _ title: String, _ desc: String,
+        _ props: [String: Any], required: [String] = [],
+        readOnly: Bool = false, destructive: Bool = false, idempotent: Bool = true, openWorld: Bool = false
+    ) -> [String: Any] {
+        var schema: [String: Any] = ["type": "object", "properties": props]
+        if !required.isEmpty { schema["required"] = required }
+        return [
+            "name": name,
+            "title": title,
+            "description": desc,
+            "inputSchema": schema,
+            "annotations": [
+                "title": title,
+                "readOnlyHint": readOnly,
+                "destructiveHint": destructive,
+                "idempotentHint": idempotent,
+                "openWorldHint": openWorld,
+            ],
+        ]
+    }
+
+    private static let toolsSpec: [[String: Any]] = [
+        toolDef("desklux_status", "Get Unified Desk Display Status",
+                "Read live brightness (nits & %), BetterDisplay/DDC/WMI link health, power state, peer RTT, sync mode, schedule, and safety guardrails.",
+                ["refresh": ["type": "boolean"], "include_peer": ["type": "boolean"]], readOnly: true),
+        toolDef("desklux_brightness", "Control Display Brightness (Nits / % / Ramp / Match)",
+                "Get, set_nits, set_percent, step, ramp, or match_all luminance across all displays or a specific display, enforcing safety bounds unless force=true.",
+                [
+                    "action": ["type": "string", "enum": ["get", "set_nits", "set_percent", "step", "ramp", "match_all"]],
+                    "target": ["type": "string"],
+                    "nits": ["type": "number"],
+                    "percent": ["type": "number"],
+                    "delta": ["type": "integer"],
+                    "nits_delta": ["type": "number"],
+                    "duration_ms": ["type": "integer"],
+                    "steps": ["type": "integer"],
+                    "include_peer": ["type": "boolean"],
+                    "show_osd": ["type": "boolean"],
+                    "force": ["type": "boolean"],
+                ], required: ["action"], idempotent: false),
+        toolDef("desklux_preset", "Apply or Manage Lighting Presets",
+                "Apply lighting presets (daylight, studio, evening, night_oled, darkroom, match, bright, max, custom) or list/save/delete custom presets.",
+                [
+                    "action": ["type": "string", "enum": ["apply", "list", "save", "delete"]],
+                    "preset": ["type": "string"],
+                    "nits": ["type": "number"],
+                    "lock_to_swift_max": ["type": "boolean"],
+                    "include_peer": ["type": "boolean"],
+                    "show_osd": ["type": "boolean"],
+                    "force": ["type": "boolean"],
+                ]),
+        toolDef("desklux_display_power", "Control Display Power & Keep-Awake Sleep",
+                "Inspect guard status, turn off displays while keeping machines awake, run desk_off (optional Sonos mute), or wake displays across local, peer, or all hosts.",
+                [
+                    "action": ["type": "string", "enum": ["status", "displays_off_awake", "displays_wake", "desk_off"]],
+                    "scope": ["type": "string", "enum": ["all", "local", "peer"]],
+                    "mute_sonos": ["type": "boolean"],
+                    "lock": ["type": "boolean"],
+                    "delay_ms": ["type": "integer"],
+                    "dry_run": ["type": "boolean"],
+                ], required: ["action"], destructive: true, idempotent: false),
+        toolDef("desklux_calibration", "Inspect & Update Nits Calibration Curves",
+                "Read, upsert anchor points, replace curves, adjust scale/trim, reset defaults, or push calibration config to peer.",
+                [
+                    "action": ["type": "string", "enum": ["get", "upsert_anchor", "set_curve", "set_trim", "reset", "push_to_peer"]],
+                    "display": ["type": "string", "enum": ["swift", "legion", "retina", "all"]],
+                    "reference_nits": ["type": "number"],
+                    "raw_value": ["type": "number"],
+                    "legion_wmi": ["type": "integer"],
+                    "swift_sdr_percent": ["type": "integer"],
+                    "retina_measured_nits": ["type": "number"],
+                    "curve": ["type": "array"],
+                    "nits_scale": ["type": "number"],
+                    "nits_offset": ["type": "number"],
+                    "trim_offset": ["type": "integer"],
+                    "push_to_peer": ["type": "boolean"],
+                ], required: ["action"]),
+        toolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
+                "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+                [
+                    "action": ["type": "string", "enum": ["list", "ping", "upsert", "remove"]],
+                    "name": ["type": "string"],
+                    "os": ["type": "string", "enum": ["macos", "windows", "linux"]],
+                    "url": ["type": "string"],
+                    "tailscale_ip": ["type": "string"],
+                    "enabled": ["type": "boolean"],
+                ], required: ["action"], openWorld: true),
+        toolDef("desklux_sync", "Control Multi-Display & Cross-Peer Sync",
+                "Trigger immediate synchronization, toggle auto-sync, set primary source, or push config to peer.",
+                [
+                    "action": ["type": "string", "enum": ["trigger_sync", "enable_auto_sync", "disable_auto_sync", "set_primary_source", "push_config"]],
+                    "source": ["type": "string", "enum": ["auto", "local", "swift", "retina", "legion", "peer"]],
+                    "nits": ["type": "number"],
+                    "show_osd": ["type": "boolean"],
+                    "force": ["type": "boolean"],
+                ], required: ["action"]),
+        toolDef("desklux_schedule", "Inspect & Configure Brightness Schedules",
+                "Read, update, enable, disable, clear, or immediately apply circadian/time-of-day brightness schedules.",
+                [
+                    "action": ["type": "string", "enum": ["get", "set", "enable", "disable", "apply_now", "clear"]],
+                    "enabled": ["type": "boolean"],
+                    "mode": ["type": "string", "enum": ["time_of_day", "circadian"]],
+                    "entries": ["type": "array"],
+                    "force": ["type": "boolean"],
+                ], required: ["action"]),
+        toolDef("desklux_config", "Read or Update Sanitized Configuration & Guardrails",
+                "Inspect current configuration (with tokens redacted) or update whitelisted preferences and AI agent safety bounds.",
+                [
+                    "action": ["type": "string", "enum": ["get", "set"]],
+                    "updates": ["type": "object"],
+                ], required: ["action"]),
+        toolDef("desklux_diagnostics", "Run Non-Destructive Display & Mesh Diagnostics",
+                "Verify BetterDisplay loopback TCP, peer reachability, power helpers, and config validity.",
+                ["check_peer": ["type": "boolean"]], readOnly: true),
+    ]
+
+    private static let resourcesSpec: [[String: Any]] = [
+        ["uri": "desklux://status", "name": "Live Unified Desk Display Status", "mimeType": "application/json"],
+        ["uri": "desklux://displays", "name": "Connected Displays & Capabilities", "mimeType": "application/json"],
+        ["uri": "desklux://calibration", "name": "Per-Display Nits Calibration Curves", "mimeType": "application/json"],
+        ["uri": "desklux://config", "name": "Sanitized Configuration (Tokens Redacted)", "mimeType": "application/json"],
+    ]
+
+    private static let promptsSpec: [[String: Any]] = [
+        ["name": "match-desk-lighting", "description": "Inspect all displays and synchronize them to matching calibrated nits.", "arguments": [["name": "target_nits", "required": false]]],
+        ["name": "oled-night-mode", "description": "Engage low-glare OLED night mode across all displays.", "arguments": [["name": "nits", "required": false]]],
+        ["name": "calibrate-displays", "description": "Guided multi-display anchor calibration and cross-peer curve sync.", "arguments": [["name": "anchor_nits", "required": false]]],
+    ]
+
+    private static func getPrompt(name: String, args: [String: Any]) -> [String: Any]? {
+        switch name {
+        case "match-desk-lighting":
+            let nits = strArg(args, "target_nits") ?? "current reference display luminance"
+            return [
+                "description": "Synchronize all desk displays to matching calibrated nits.",
+                "messages": [["role": "user", "content": ["type": "text", "text": "Call desklux_status to inspect all displays, then match every active monitor to \(nits) using desklux_brightness (match_all or set_nits) and confirm peer sync succeeded."]]],
+            ]
+        case "oled-night-mode":
+            let nits = strArg(args, "nits") ?? "90"
+            return [
+                "description": "Switch all displays to low-glare OLED night mode.",
+                "messages": [["role": "user", "content": ["type": "text", "text": "Call desklux_preset(action='apply', preset='night_oled') or smoothly ramp to \(nits) nits via desklux_brightness(action='ramp', nits=\(nits)), then verify all displays via desklux_status."]]],
+            ]
+        case "calibrate-displays":
+            let anchor = strArg(args, "anchor_nits") ?? "240"
+            return [
+                "description": "Calibrate multi-display nits curves at an anchor point and sync to peer.",
+                "messages": [["role": "user", "content": ["type": "text", "text": "Read current curves with desklux_calibration(action='get'), jump all displays to \(anchor) nits with desklux_brightness(action='set_nits', nits=\(anchor)), guide visual matching across Swift, Retina, and Legion, then save and sync via desklux_calibration(action='upsert_anchor', push_to_peer=true)."]]],
+            ]
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - JSON Serialization Helpers
+
+    private func jsonResp(_ status: Int, _ obj: [String: Any]) -> (Int, String, Data, [String: String]) {
+        (status, "application/json", Self.encodeJSON(obj, pretty: false), [:])
+    }
+
+    private func rpcResultData(id: Any?, result: [String: Any]) -> Data {
+        var env: [String: Any] = ["jsonrpc": "2.0", "result": result]
+        if let id { env["id"] = id } else { env["id"] = NSNull() }
+        return Self.encodeJSON(env, pretty: false)
+    }
+
+    private func rpcErrorData(id: Any?, code: Int, message: String) -> Data {
+        var env: [String: Any] = ["jsonrpc": "2.0", "error": ["code": code, "message": message]]
+        if let id { env["id"] = id } else { env["id"] = NSNull() }
+        return Self.encodeJSON(env, pretty: false)
+    }
+
+    private static func sanitizeForJSON(_ value: Any) -> Any {
+        if let d = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in d { out[k] = sanitizeForJSON(v) }
+            return out
+        }
+        if let a = value as? [Any] {
+            return a.map { sanitizeForJSON($0) }
+        }
+        if value is NSNull || value is String || value is Int || value is Double || value is Bool || value is NSNumber {
+            return value
+        }
+        if case Optional<Any>.none = value {
+            return NSNull()
+        }
+        return String(describing: value)
+    }
+
+    private static func encodeJSON(_ obj: [String: Any], pretty: Bool) -> Data {
+        let clean = sanitizeForJSON(obj)
+        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+        return (try? JSONSerialization.data(withJSONObject: clean, options: opts)) ?? Data("{}".utf8)
+    }
+
+    private static func encodeJSONString(_ obj: [String: Any], pretty: Bool) -> String {
+        String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
+    }
+
+    private static func strArg(_ dict: [String: Any], _ key: String) -> String? {
+        if let s = dict[key] as? String { return s }
+        if let n = dict[key] as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private static func intArg(_ dict: [String: Any], _ key: String) -> Int? {
+        if let i = dict[key] as? Int { return i }
+        if let d = dict[key] as? Double { return Int(d.rounded()) }
+        if let s = dict[key] as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    private static func toDouble(_ val: Any?) -> Double? {
+        if let d = val as? Double { return d }
+        if let i = val as? Int { return Double(i) }
+        if let n = val as? NSNumber { return n.doubleValue }
+        if let s = val as? String { return Double(s.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    private static func doubleArg(_ dict: [String: Any], _ key: String) -> Double? {
+        toDouble(dict[key])
+    }
+
+    private static func boolArg(_ dict: [String: Any], _ key: String) -> Bool? {
+        if let b = dict[key] as? Bool { return b }
+        if let s = dict[key] as? String {
+            let low = s.lowercased()
+            if low == "true" || low == "1" { return true }
+            if low == "false" || low == "0" { return false }
+        }
+        return nil
+    }
+}

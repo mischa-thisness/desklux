@@ -1,0 +1,15 @@
+# DeskLux — Workspace Context for Coding Agents
+
+Read `README.md` and `mcp/README.md` for architecture, protocol, and setup details.
+
+## Quick Orientation
+- **Public Repo (MIT):** `https://github.com/mischa-thisness/desklux`
+- **Components:**
+  - **Windows (`windows/DeskLuxWin/`, `windows/display-off/`, `windows/bin/`):** `.NET 8` WPF tray app + headless CLI + embedded Streamable HTTP MCP/REST/OpenAPI/SSE server (`DeskLuxAgentServer.cs`, port `18432`) + native `--mcp` stdio mode (`windows/build.ps1`, Raycast scripts in `windows/raycast/`). Controls HDR monitors via Win32 `DisplayConfigSetDeviceInfo(0xFFFFFFEE)` `SDRWhiteLevel`, SDR monitors via `dxva2` DDC/CI `VCP 0x10`, and internal OLED panels via WMI `WmiSetBrightness` + `WmiMonitorBrightnessEvent`.
+  - **macOS (`macos/DeskLux/`, `macos/cli/`, `macos/display-off-kbd/`):** SwiftUI/AppKit arm64 menu bar app + headless CLI + embedded POSIX TCP MCP/REST/OpenAPI/SSE server (`DeskLuxAgentServer.swift`, port `18432`, `macos/DeskLux/build.sh`). Communicates with BetterDisplay Pro (`127.0.0.1:55777`) via raw POSIX loopback sockets to prevent macOS NECP policy spam, plus Hammerspoon bindings (`macos/hammerspoon/desklux.lua`), LaunchAgent template (`macos/launchagents/us.thisness.desklux.plist`), and Raycast scripts (`macos/raycast/`).
+  - **AI / MCP (`mcp/`, `skills/`, `llms.txt`):** Universal zero-dependency Python 3.9+ stdlib stdio & `--http` MCP server (`mcp/desklux_mcp.py`, with `--self-test` and `--print-config`), portable skill (`skills/desklux/SKILL.md`), and embedded endpoints (`http://127.0.0.1:18432/mcp`, `/openapi.json`, `/.well-known/agent.json`, `/api/v1/*`, `/api/v1/events`).
+- **Shared Configuration:** Both macOS and Windows share `~/.config/desk-brightness/config.json` (schema in `config/config.example.json`, override via `DESKLUX_CONFIG_PATH`). Peer workstations use a symmetrical `peers` array (`name`, `os`, `url`, `tailscaleIp`, `enabled`) so configs can be pushed verbatim between machines without inverting local/peer identities. Never commit personal hostnames, Tailscale FQDNs, LAN IPs, or tokens.
+- **Verification Commands:**
+  - Windows build: `dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release`
+  - Python compile & isolated self-test: `python3 mcp/desklux_mcp.py --self-test`
+  - macOS build (on Apple Silicon macOS 14+): `cd macos/DeskLux && ./build.sh`
