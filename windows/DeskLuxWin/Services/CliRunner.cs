@@ -32,7 +32,7 @@ public static class CliRunner
         "status", "set", "step", "preset", "sync", "calibrate", "calibrate-ui", "patch", "sync-config", "push-config",
         "displays-off", "off", "sleep-displays", "displays-wake", "wake", "mcp", "mcp-config", "help", "-h", "--help",
         "--status", "--nits", "--step", "--preset", "--local", "--local-only", "--json", "--toggle", "--show", "--calibrate", "--displays-off",
-        "--mcp", "--mcp-config"
+        "--mcp", "--mcp-config", "--print-default-config"
     };
 
     public static bool IsCliInvocation(string[] args)
@@ -117,6 +117,13 @@ public static class CliRunner
         if (args.Any(a => a.Equals("--mcp", StringComparison.OrdinalIgnoreCase) || a.Equals("mcp", StringComparison.OrdinalIgnoreCase)))
         {
             return DeskLuxAgentServer.RunStdioMcp(args);
+        }
+
+        if (args.Any(a => a.Equals("--print-default-config", StringComparison.OrdinalIgnoreCase)))
+        {
+            // Pure output: does not read or create config.json.
+            Console.WriteLine(DeskLuxConfig.DefaultConfigJson());
+            return 0;
         }
 
         string? mcpCfgFlag = GetFlagValue(args, "--mcp-config");
@@ -456,6 +463,7 @@ Usage:
   desk-brightness --toggle | --show | --calibrate | --displays-off
   desk-brightness --mcp                                                    Run native stdio MCP server
   desk-brightness --mcp-config [http|stdio|claude|vscode|python]           Print MCP client JSON snippet
+  desk-brightness --print-default-config                                   Print the built-in default config.json
   desk-brightness status [--local] [--json]
   desk-brightness set <nits|preset|+delta|-delta> [--local] [--display swift|legion|retina] [--raw] [--osd] [--json]
   desk-brightness step <+1|-1|+2|-2> [--local] [--display swift|legion|retina] [--osd] [--json]

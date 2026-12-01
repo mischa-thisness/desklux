@@ -38,5 +38,6 @@
 - [README.md](README.md): Overview, parity matrix, quickstart, build instructions, and configuration
 - [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, security guardrails, and self-test
 - [skills/desklux/SKILL.md](skills/desklux/SKILL.md): Portable cross-agent skill instructions
-- [config/config.example.json](config/config.example.json): Shared `~/.config/desk-brightness/config.json` schema
+- [config/config.schema.json](config/config.schema.json): JSON Schema (keys, types, defaults) for the shared `~/.config/desk-brightness/config.json`
+- [config/config.example.json](config/config.example.json): Example shared `~/.config/desk-brightness/config.json`
 - [SECURITY.md](SECURITY.md): Security model and vulnerability reporting

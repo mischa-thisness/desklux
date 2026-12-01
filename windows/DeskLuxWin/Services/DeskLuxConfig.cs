@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace DeskLuxWin.Services;
@@ -25,6 +26,10 @@ public sealed class SwiftDisplayConfig
         new[] { 220.0, 82.0 },
         new[] { 265.0, 100.0 }
     };
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class LegionDisplayConfig
@@ -50,6 +55,10 @@ public sealed class LegionDisplayConfig
         new[] { 400.0, 92.0 },
         new[] { 500.0, 100.0 }
     };
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class RetinaDisplayConfig
@@ -60,6 +69,10 @@ public sealed class RetinaDisplayConfig
     public double MinNits { get; set; } = 15;
     public double NitsScale { get; set; } = 1.205;
     public double NitsOffset { get; set; } = 0.0;
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class DisplaysConfig
@@ -67,6 +80,10 @@ public sealed class DisplaysConfig
     public SwiftDisplayConfig Swift { get; set; } = new();
     public LegionDisplayConfig Legion { get; set; } = new();
     public RetinaDisplayConfig Retina { get; set; } = new();
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class PeerEntryConfig
@@ -76,6 +93,10 @@ public sealed class PeerEntryConfig
     public string Url { get; set; } = "";
     public string TailscaleIp { get; set; } = "";
     public bool Enabled { get; set; } = true;
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class ScheduleEntryConfig
@@ -84,6 +105,10 @@ public sealed class ScheduleEntryConfig
     public double Nits { get; set; } = 240;
     public string? Preset { get; set; }
     public string? Label { get; set; }
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class ScheduleConfig
@@ -96,6 +121,10 @@ public sealed class ScheduleConfig
         new() { Time = "18:30", Nits = 140, Preset = "evening", Label = "Evening" },
         new() { Time = "21:30", Nits = 90,  Preset = "night_oled", Label = "Night OLED" }
     };
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 /// <summary>Result of the most recent attempt to read config.json in this process.</summary>
@@ -103,7 +132,10 @@ public sealed record ConfigLoadStatus(bool Valid, string? Error, string? Corrupt
 
 public sealed class DeskLuxConfig
 {
-    public int Version { get; set; } = 1;
+    /// <summary>Schema version this build reads and writes (see "version" in config/config.schema.json).</summary>
+    public const int CurrentSchemaVersion = 1;
+
+    public int Version { get; set; } = CurrentSchemaVersion;
     public double TargetNits { get; set; } = 240;
     public bool LockToSwiftMax { get; set; } = false;
     public bool FollowLaptopKeys { get; set; } = true;
@@ -138,6 +170,25 @@ public sealed class DeskLuxConfig
         ["max"] = 450
     };
     public DisplaysConfig Displays { get; set; } = new();
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
+
+    /// <summary>True when the file was written by a newer DeskLux; its extra keys are kept but not understood.</summary>
+    [JsonIgnore]
+    public bool IsNewerSchema => Version > CurrentSchemaVersion;
+
+    /// <summary>
+    /// Migration hook: upgrades a freshly deserialized config to <see cref="CurrentSchemaVersion"/>.
+    /// Add one step per schema change (and the matching step in the Swift and Python loaders).
+    /// A newer version is left untouched so its number and unknown keys survive the next save.
+    /// </summary>
+    private void Migrate()
+    {
+        if (Version < 1) Version = 1;
+        // if (Version == 1) { ...convert renamed or re-typed keys via ExtraFields...; Version = 2; }
+    }
 
     public static readonly Dictionary<string, double> BuiltInLightingPresets = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -263,6 +314,7 @@ public sealed class DeskLuxConfig
                 if (utf8.Length >= 3 && utf8[0] == 0xEF && utf8[1] == 0xBB && utf8[2] == 0xBF) utf8 = utf8[3..];
                 var cfg = JsonSerializer.Deserialize<DeskLuxConfig>(utf8, JsonOpts)
                           ?? throw new JsonException("top-level JSON value must be an object");
+                cfg.Migrate();
                 cfg.EnsureValid();
                 return new ReadResult(ReadState.Ok, cfg, raw, "");
             }
@@ -401,6 +453,8 @@ public sealed class DeskLuxConfig
         Peers ??= new List<PeerEntryConfig>();
         Schedule ??= new ScheduleConfig();
         Schedule.Entries ??= new List<ScheduleEntryConfig>();
+        // Derived value that older builds wrote into the file; never persisted.
+        ExtraFields?.Remove("effectiveMaxNits");
         PrimarySource = string.IsNullOrWhiteSpace(PrimarySource) ? "auto" : PrimarySource.Trim().ToLowerInvariant();
         if (AgentMcpPort < 1024 || AgentMcpPort > 65535) AgentMcpPort = 18432;
         AgentMinNits = Math.Clamp(AgentMinNits, 15.0, 500.0);
@@ -584,12 +638,45 @@ public sealed class DeskLuxConfig
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOpts);
 
+    /// <summary>Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.</summary>
     public string ToSanitizedJson()
     {
-        var clone = JsonSerializer.Deserialize<DeskLuxConfig>(ToJson(), JsonOpts) ?? new DeskLuxConfig();
-        if (!string.IsNullOrWhiteSpace(clone.AgentRemoteToken))
-            clone.AgentRemoteToken = "***REDACTED***";
-        return JsonSerializer.Serialize(clone, JsonOpts);
+        var node = JsonNode.Parse(ToJson()) as JsonObject ?? new JsonObject();
+        RedactSecrets(node);
+        if (node["peers"] is JsonArray peers)
+        {
+            foreach (var peer in peers)
+                if (peer is JsonObject peerObj) RedactSecrets(peerObj);
+        }
+        node["effectiveMaxNits"] = EffectiveMaxNits;
+        return node.ToJsonString(JsonOpts);
+    }
+
+    private static void RedactSecrets(JsonObject obj)
+    {
+        foreach (string key in obj.Select(kv => kv.Key).ToList())
+        {
+            bool secretLike = key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+                              key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                              key.Contains("password", StringComparison.OrdinalIgnoreCase);
+            if (!secretLike) continue;
+            JsonNode? value = obj[key];
+            bool hasValue = value switch
+            {
+                null => false,
+                JsonValue v when v.TryGetValue<string>(out string? s) => !string.IsNullOrWhiteSpace(s),
+                _ => true
+            };
+            if (hasValue) obj[key] = "***REDACTED***";
+        }
+    }
+
+    /// <summary>The built-in defaults as config.json text (CLI: --print-default-config; checked in CI against the schema).</summary>
+    public static string DefaultConfigJson()
+    {
+        var def = new DeskLuxConfig();
+        def.EnsureValid();
+        return def.ToJson();
     }
 
     /// <summary>
@@ -652,6 +739,8 @@ public sealed class DeskLuxConfig
         }
     }
 
+    // Derived, so it is not part of the file (older builds serialized it by accident).
+    [JsonIgnore]
     public double EffectiveMaxNits => LockToSwiftMax ? Displays.Swift.MaxSdrNits : 500.0;
 
     public double ClampTargetNits(double nits) => Math.Clamp(Math.Round(nits), 15.0, EffectiveMaxNits);

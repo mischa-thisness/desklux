@@ -184,7 +184,9 @@ desklux/
 ├── skills/
 │   └── desklux/SKILL.md      # Portable cross-agent skill definition
 ├── config/
-│   └── config.example.json   # Shared ~/.config/desk-brightness/config.json schema
+│   ├── config.schema.json    # JSON Schema: single definition of config.json (keys, types, defaults)
+│   ├── validate_config.py    # Stdlib validator used by CI (example + every program's defaults)
+│   └── config.example.json   # Example ~/.config/desk-brightness/config.json
 ├── .github/workflows/ci.yml  # CI: .NET 8 build, Python MCP self-test & zero-PII hygiene gate
 ├── llms.txt                  # Machine-readable AI discovery index
 ├── AGENTS.md                 # Developer / coding-agent quick context
@@ -236,7 +238,7 @@ python3 mcp/desklux_mcp.py --http --port 18432
 
 ## Configuration (`~/.config/desk-brightness/config.json`)
 
-Copy [config/config.example.json](config/config.example.json) to `~/.config/desk-brightness/config.json` (or override the path with `DESKLUX_CONFIG_PATH`).
+Copy [config/config.example.json](config/config.example.json) to `~/.config/desk-brightness/config.json` (or override the path with `DESKLUX_CONFIG_PATH`). Every key, its type and its default are defined once in [config/config.schema.json](config/config.schema.json); check a hand-edited file with `python3 config/validate_config.py ~/.config/desk-brightness/config.json`. Keys a program does not know are kept when it saves, so a newer build's settings survive an older build. `version` is the schema version: loaders upgrade older files when they read them and keep (but warn about) a newer one.
 
 1. **Symmetrical Peer Workstations (`peers`):** Both macOS and Windows read the same `peers` array and automatically pick their own OS entry as local and the opposite OS entry as peer:
    ```json
@@ -280,7 +282,8 @@ This project — including its native platform implementations, embedded & stdio
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Coding-agent workspace map and verification commands.
 - [skills/desklux/SKILL.md](skills/desklux/SKILL.md) — Drop-in portable AI agent skill.
-- [config/config.example.json](config/config.example.json) — Complete shared configuration schema.
+- [config/config.schema.json](config/config.schema.json) — JSON Schema for the shared configuration (keys, types, defaults).
+- [config/config.example.json](config/config.example.json) — Complete example configuration.
 - [SECURITY.md](SECURITY.md) — Local-first threat model, luminance/power guardrails, and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build, parity, and PR checklist.
 - [LICENSE](LICENSE) — MIT License.

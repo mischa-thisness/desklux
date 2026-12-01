@@ -1310,6 +1310,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         if !mac.betterDisplayReachable { issues.append("BetterDisplay local HTTP server (:55777) is unreachable.") }
         if !coordinator.legionBridge.isConfigured { issues.append("Windows peer mesh endpoint or token not configured (local-only mode).") }
         if !displayOffKbd { issues.append("display-off-kbd helper not installed at ~/.local/bin/display-off-kbd.") }
+        if cfg.isNewerSchema {
+            issues.append("config.json has schema version \(cfg.version), newer than this program understands (\(DeskLuxConfig.currentSchemaVersion)); unknown settings are kept but ignored. Update DeskLux.")
+        }
         let cfgStatus = DeskLuxConfig.lastLoadStatus
         var cfgInfo: [String: Any] = [
             "path": DeskLuxConfig.configURL.path,

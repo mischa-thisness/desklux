@@ -22,11 +22,19 @@ jobs:
             mcp/desklux_mcp.py \
             windows/bin/desk-off.py \
             macos/cli/desk-brightness \
-            macos/cli/desk-off
+            macos/cli/desk-off \
+            config/validate_config.py
 
       - name: Validate example config JSON
         run: |
           python3 -c 'import json; d = json.load(open("config/config.example.json", encoding="utf-8")); assert d["agentMcpPort"] == 18432 and len(d["peers"]) >= 2'
+
+      - name: Validate example and built-in default configs against config/config.schema.json
+        shell: bash
+        run: |
+          python3 config/validate_config.py --strict config/config.example.json
+          python3 mcp/desklux_mcp.py --print-default-config | python3 config/validate_config.py --defaults -
+          python3 macos/cli/desk-brightness --print-default-config | python3 config/validate_config.py --defaults -
 
       - name: Run isolated MCP/REST/OpenAPI/SSE self-test
         run: |
@@ -95,4 +103,13 @@ jobs:
           cfg = json.loads(r.stdout)
           assert cfg["mcpServers"]["desklux"]["url"].endswith("/mcp")
           print("DeskLuxWin --mcp-config verified:", cfg["mcpServers"]["desklux"]["url"])
+          '
+
+      - name: Validate DeskLuxWin default config against config/config.schema.json
+        shell: pwsh
+        run: |
+          python -c '
+          import subprocess, sys
+          r = subprocess.run(["windows/DeskLuxWin/bin/Release/net8.0-windows/DeskLuxWin.exe", "--print-default-config"], capture_output=True, check=True)
+          sys.exit(subprocess.run([sys.executable, "config/validate_config.py", "--defaults", "-"], input=r.stdout).returncode)
           '

@@ -61,8 +61,18 @@ BUILT_IN_PRESETS: Dict[str, float] = {
     "max": 450.0,
 }
 
+# Schema version this program reads and writes (see "version" in config/config.schema.json).
+CONFIG_SCHEMA_VERSION = 1
+
+# Migration hook: CONFIG_MIGRATIONS[n] upgrades a raw config dict from schema version n to n + 1.
+# Add an entry here (and the matching step in the C# and Swift loaders) with the first schema change.
+CONFIG_MIGRATIONS: Dict[int, Any] = {}
+
+# Derived values that older builds wrote into the file; never persisted.
+DERIVED_CONFIG_KEYS = ("effectiveMaxNits",)
+
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "version": 1,
+    "version": CONFIG_SCHEMA_VERSION,
     "targetNits": 240,
     "lockToSwiftMax": False,
     "followLaptopKeys": True,
@@ -186,8 +196,31 @@ def _read_json_safe(path: Path) -> Dict[str, Any]:
     return {}
 
 
+def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Upgrade a raw config dict to CONFIG_SCHEMA_VERSION. A newer version is passed through unchanged."""
+    ver = raw.get("version", 1)
+    if isinstance(ver, float) and ver.is_integer():
+        ver = int(ver)
+    if isinstance(ver, bool) or not isinstance(ver, int):
+        raise ValueError("'version' must be an integer")
+    ver = max(1, ver)
+    out = raw
+    while ver < CONFIG_SCHEMA_VERSION:
+        step = CONFIG_MIGRATIONS.get(ver)
+        if step is None:
+            raise ValueError(f"no migration from config version {ver}")
+        out = step(copy.deepcopy(out))
+        ver += 1
+    if out.get("version") != ver:
+        out = dict(out)
+        out["version"] = ver
+    return out
+
+
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    merged = _deep_merge(DEFAULT_CONFIG, cfg)
+    merged = _deep_merge(DEFAULT_CONFIG, migrate_config(cfg))
+    for derived in DERIVED_CONFIG_KEYS:
+        merged.pop(derived, None)
     port = int(merged.get("agentMcpPort") or DEFAULT_PORT)
     if port < 1024 or port > 65535:
         port = DEFAULT_PORT
@@ -1922,6 +1955,11 @@ class DeskLuxAgentCore:
             issues.append("Peer mesh endpoint not configured (local-only mode active).")
         if cli_path is None and host_os_key() in ("windows", "macos") and not _no_hardware():
             issues.append("Native desktop CLI not found; operating in Python fallback mode.")
+        if int(cfg.get("version", 1)) > CONFIG_SCHEMA_VERSION:
+            issues.append(
+                f"config.json has schema version {cfg['version']}, newer than this program understands "
+                f"({CONFIG_SCHEMA_VERSION}); unknown settings are kept but ignored. Update DeskLux."
+            )
         cfg_err = config_load_error()
         cfg_info: Dict[str, Any] = {"path": str(get_config_path()), "exists": get_config_path().exists(), "valid": cfg_err is None}
         if cfg_err:
@@ -2556,6 +2594,40 @@ def run_self_test() -> int:
             ok, st_ok = call_tool("desklux_status", {"include_peer": False, "refresh": False})
             assert ok and st_ok["config_valid"] is True and st_ok["config_error"] is None
 
+            # 4c. Unknown keys survive a load/save cycle, derived keys do not, a newer version number is kept
+            raw_cfg = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            raw_cfg["futureTopLevel"] = {"keep": [1, 2, 3]}
+            raw_cfg["displays"]["legion"]["futureNested"] = "keep-me"
+            raw_cfg["effectiveMaxNits"] = 123
+            raw_cfg["version"] = CONFIG_SCHEMA_VERSION + 1
+            tmp_cfg.write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+            ok, pr_save = call_tool("desklux_preset", {"action": "save", "preset": "roundtrip", "nits": 111})
+            assert ok
+            after = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            assert after["futureTopLevel"] == {"keep": [1, 2, 3]} and after["displays"]["legion"]["futureNested"] == "keep-me"
+            assert "effectiveMaxNits" not in after, "Derived effectiveMaxNits was written to config.json"
+            assert after["version"] == CONFIG_SCHEMA_VERSION + 1, "Newer schema version was downgraded"
+            ok, diag_ver = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and any("schema version" in i for i in diag_ver["issues"])
+            after["version"] = CONFIG_SCHEMA_VERSION
+            del after["presets"]["roundtrip"], after["futureTopLevel"], after["displays"]["legion"]["futureNested"]
+            tmp_cfg.write_text(json.dumps(after, indent=2), encoding="utf-8")
+
+            # 4d. Built-in defaults match config/config.schema.json (when run from a repo checkout)
+            schema_checked = False
+            validator_path = REPO_ROOT / "config" / "validate_config.py"
+            if validator_path.exists() and (REPO_ROOT / "config" / "config.schema.json").exists():
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("desklux_validate_config", validator_path)
+                assert spec and spec.loader
+                validator = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(validator)
+                problems = validator.validate(ensure_valid_config({}), defaults=True)
+                assert not problems, f"Default config disagrees with config.schema.json: {problems}"
+                problems = validator.validate(load_config())
+                assert not problems, f"Saved config violates config.schema.json: {problems}"
+                schema_checked = True
+
             # 5. Live Embedded HTTP + OpenAPI + Manifest + SSE + Security Guardrail checks
             srv = make_http_server("127.0.0.1", 0, core)
             port = srv.server_address[1]
@@ -2661,7 +2733,9 @@ def run_self_test() -> int:
                 "resources": 4,
                 "prompts": 3,
                 "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401", "kill_switch_503"],
-                "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup"],
+                "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup",
+                                  "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
+                                 + (["defaults_match_schema"] if schema_checked else []),
                 "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
@@ -2679,7 +2753,13 @@ def main() -> int:
     parser.add_argument("--print-config", nargs="?", const="http", metavar="CLIENT",
                         help="Print MCP client config JSON (http|stdio|claude|cursor|antigravity|codex|vscode)")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite (zero user config mutation)")
+    parser.add_argument("--print-default-config", action="store_true",
+                        help="Print the built-in default config JSON (checked in CI against config/config.schema.json)")
     args = parser.parse_args()
+
+    if args.print_default_config:
+        print(json.dumps(ensure_valid_config({}), indent=2))
+        return 0
 
     if args.self_test:
         return run_self_test()

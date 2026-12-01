@@ -216,6 +216,7 @@ def save_config(cfg: dict[str, Any]) -> bool:
         except OSError:
             pass
     tmp = CFG_PATH.parent / f"{CFG_PATH.name}.{os.getpid()}.tmp"
+    cfg.pop("effectiveMaxNits", None)  # derived value older builds wrote into the file
     try:
         tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         tmp.replace(CFG_PATH)
@@ -507,6 +508,10 @@ def strip_nits_suffix(raw: str) -> str:
 
 def main() -> int:
     argv = sys.argv[1:]
+    if "--print-default-config" in argv:
+        # This script's own defaults (checked in CI against config/config.schema.json); never delegated.
+        print(json.dumps(DEFAULT_CONFIG, indent=2))
+        return 0
     force_python = "--python" in argv
     if force_python:
         argv = [a for a in argv if a != "--python"]

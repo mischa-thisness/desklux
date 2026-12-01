@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mischa-thisness/desklux/blob/main/config/config.schema.json",
+  "title": "DeskLux shared config.json",
+  "description": "Single definition of ~/.config/desk-brightness/config.json, shared verbatim by DeskLuxWin (C#), DeskLux.app (Swift), mcp/desklux_mcp.py and macos/cli/desk-brightness. Every key is optional in a user file: loaders fill missing keys with the 'default' given here. Keys that are not listed are preserved by every loader. CI checks config.example.json and each implementation's --print-default-config output against this file (config/validate_config.py).",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "version": {
+      "description": "Schema version of this file. Loaders upgrade an older version in memory when they read it (migration hook) and write the current version on their next save. A file with a higher version than the program knows is loaded best-effort: its version number and unknown keys are kept, and diagnostics report a warning. Bump this number, and add a migration step to every loader, with the first change that renames, removes or changes the meaning of a key.",
+      "type": "integer",
+      "minimum": 1,
+      "default": 1
+    },
+    "targetNits": {
+      "description": "Desk luminance target in nits, applied to all three displays through their calibration curves.",
+      "type": "number",
+      "minimum": 15,
+      "maximum": 500,
+      "default": 240
+    },
+    "lockToSwiftMax": {
+      "description": "Cap the master target at displays.swift.maxSdrNits so the external monitor is never the limiting display.",
+      "type": "boolean",
+      "default": false
+    },
+    "followLaptopKeys": {
+      "description": "Follow the laptop's own brightness keys and re-apply the resulting level to the other displays.",
+      "type": "boolean",
+      "default": true
+    },
+    "syncPeer": {
+      "description": "Send brightness changes to the peer workstation.",
+      "type": "boolean",
+      "default": true
+    },
+    "primarySource": {
+      "description": "Which display is the reference when matching.",
+      "type": "string",
+      "enum": ["auto", "local", "swift", "retina", "legion", "peer"],
+      "default": "auto"
+    },
+    "localName": {
+      "description": "Name of this machine when it cannot be taken from 'peers'.",
+      "type": "string",
+      "default": ""
+    },
+    "peerName": {
+      "description": "Legacy single-peer name; prefer 'peers'.",
+      "type": "string",
+      "default": ""
+    },
+    "peerUrl": {
+      "description": "Legacy single-peer mesh URL; prefer 'peers'.",
+      "type": "string",
+      "default": ""
+    },
+    "peers": {
+      "description": "Symmetrical list of workstations. Each machine picks the entry with its own OS as local and the other as peer.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "name": { "type": "string", "default": "" },
+          "os": { "type": "string", "enum": ["", "macos", "darwin", "windows", "linux"], "default": "" },
+          "url": { "type": "string", "default": "" },
+          "tailscaleIp": { "type": "string", "default": "" },
+          "enabled": { "type": "boolean", "default": true }
+        }
+      }
+    },
+    "sonosIp": {
+      "description": "Sonos speaker muted by desk-off; empty disables it.",
+      "type": "string",
+      "default": ""
+    },
+    "sonosInterface": {
+      "type": "string",
+      "default": ""
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "mode": { "type": "string", "enum": ["time_of_day", "circadian"], "default": "time_of_day" },
+        "entries": {
+          "type": "array",
+          "default": [
+            { "time": "07:30", "nits": 240, "preset": "match", "label": "Morning" },
+            { "time": "18:30", "nits": 140, "preset": "evening", "label": "Evening" },
+            { "time": "21:30", "nits": 90, "preset": "night_oled", "label": "Night OLED" }
+          ],
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "time": { "description": "HH:MM, 24-hour local time.", "type": "string", "pattern": "^([01]?[0-9]|2[0-3]):[0-5][0-9]$", "default": "08:00" },
+              "nits": { "type": "number", "minimum": 15, "maximum": 500, "default": 240 },
+              "preset": { "type": ["string", "null"] },
+              "label": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "agentMcpEnabled": {
+      "description": "Master kill switch for the agent API (HTTP and stdio).",
+      "type": "boolean",
+      "default": true
+    },
+    "agentMcpPort": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 65535,
+      "default": 18432
+    },
+    "agentRemoteToken": {
+      "description": "Bearer token for non-loopback callers. Never commit a real value.",
+      "type": "string",
+      "default": ""
+    },
+    "agentAllowRemote": {
+      "type": "boolean",
+      "default": false
+    },
+    "agentMinNits": {
+      "type": "number",
+      "minimum": 15,
+      "maximum": 500,
+      "default": 15
+    },
+    "agentMaxNits": {
+      "type": "number",
+      "minimum": 15,
+      "maximum": 500,
+      "default": 450
+    },
+    "agentAllowDisplayPower": {
+      "type": "boolean",
+      "default": true
+    },
+    "agentAllowLock": {
+      "type": "boolean",
+      "default": false
+    },
+    "nitsSteps": {
+      "description": "Ladder used by step up/down.",
+      "type": "array",
+      "minItems": 2,
+      "items": { "type": "number", "minimum": 0 },
+      "default": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500]
+    },
+    "presets": {
+      "description": "Named luminance presets (name to nits).",
+      "type": "object",
+      "additionalProperties": { "type": "number", "minimum": 0 },
+      "default": { "night": 90, "dim": 140, "desk": 200, "match": 240, "bright": 265, "max": 450 }
+    },
+    "displays": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "swift": {
+          "description": "External monitor shared by both machines.",
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "label": { "type": "string", "default": "ASUS PG32UCDP (Swift)" },
+            "edidPrefix": { "type": "string", "default": "AUS32F4" },
+            "friendlyMatch": { "type": "string", "default": "PG32UCDP" },
+            "macName": { "type": "string", "default": "Swift" },
+            "maxSdrNits": { "type": "number", "minimum": 0, "default": 265 },
+            "minHdrSdrWhiteNits": { "type": "number", "minimum": 0, "default": 80 },
+            "maxHdrSdrWhiteNits": { "type": "number", "minimum": 0, "default": 480 },
+            "hdrNitsScale": { "type": "number", "default": 1.0 },
+            "hdrNitsOffset": { "type": "number", "default": 0.0 },
+            "sdrCurve": {
+              "description": "Calibration anchors [nits, SDR brightness percent].",
+              "$ref": "#/$defs/curve",
+              "default": [[25, 0], [60, 14], [100, 30], [140, 46], [180, 64], [220, 82], [265, 100]]
+            }
+          }
+        },
+        "legion": {
+          "description": "Windows laptop internal panel.",
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "label": { "type": "string", "default": "Legion Pro 7 OLED" },
+            "edidPrefix": { "type": "string", "default": "SDC420B" },
+            "maxNits": { "type": "number", "minimum": 0, "default": 500 },
+            "minNits": { "type": "number", "minimum": 0, "default": 15 },
+            "trimOffset": { "description": "Whole WMI percent points added after the curve.", "type": "integer", "minimum": -100, "maximum": 100, "default": 0 },
+            "keepSdrWhiteAtBaseline": { "type": "boolean", "default": true },
+            "wmiCurve": {
+              "description": "Calibration anchors [nits, WMI brightness percent].",
+              "$ref": "#/$defs/curve",
+              "default": [[15, 5], [40, 18], [80, 32], [100, 41], [120, 44], [160, 54], [200, 62], [240, 70], [264, 75], [320, 83], [400, 92], [500, 100]]
+            }
+          }
+        },
+        "retina": {
+          "description": "macOS laptop internal panel.",
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "label": { "type": "string", "default": "MacBook Pro XDR (Retina)" },
+            "macName": { "type": "string", "default": "Retina" },
+            "maxNits": { "type": "number", "minimum": 0, "default": 500 },
+            "minNits": { "type": "number", "minimum": 0, "default": 15 },
+            "nitsScale": { "type": "number", "default": 1.205 },
+            "nitsOffset": { "type": "number", "default": 0.0 }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "curve": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "items": { "type": "number" }
+      }
+    }
+  }
+}

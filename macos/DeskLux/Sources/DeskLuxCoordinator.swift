@@ -409,7 +409,7 @@ enum DeskLuxCLI {
         "status", "set", "step", "preset", "sync", "calibrate", "calibrate-ui", "patch",
         "sync-config", "push-config", "displays-off", "off", "sleep-displays",
         "displays-wake", "wake", "mcp-config", "help", "-h", "--help",
-        "--toggle", "--show", "--calibrate", "--status", "--displays-off", "--mcp-config",
+        "--toggle", "--show", "--calibrate", "--status", "--displays-off", "--mcp-config", "--print-default-config",
         "--nits", "--step", "--preset"
     ]
 
@@ -426,6 +426,12 @@ enum DeskLuxCLI {
         if low == "mcp-config" || low == "--mcp-config" {
             let client = userArgs.count > 1 ? userArgs[1] : "http"
             print(DeskLuxAgentServer.formatMcpClientConfig(client: client))
+            return 0
+        }
+
+        if low == "--print-default-config" {
+            // Pure output: does not read or create config.json.
+            print(DeskLuxConfig().toJSONString() ?? "{}")
             return 0
         }
 
@@ -798,6 +804,7 @@ enum DeskLuxCLI {
         Usage:
           DeskLux --toggle | --show | --calibrate | --displays-off
           DeskLux mcp-config [http|stdio|claude|vscode]
+          DeskLux --print-default-config
           DeskLux status [--local] [--json]
           DeskLux set <nits|preset|+delta|-delta> [--local] [--display swift|retina|legion] [--osd] [--json]
           DeskLux step <+1|-1> [--local] [--display swift|retina|legion] [--osd] [--json]

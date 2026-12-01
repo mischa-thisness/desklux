@@ -1657,6 +1657,8 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (!wmi.HasValue) issues.Add("WMI internal laptop brightness interface unavailable (normal on desktop PCs without internal eDP panel).");
         if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
         if (!displayOffExists) issues.Add("display-off.exe not installed at ~/.local/bin/display-off.exe (run windows/build.ps1 -BuildDisplayOff).");
+        if (cfg.IsNewerSchema)
+            issues.Add($"config.json has schema version {cfg.Version}, newer than this program understands ({DeskLuxConfig.CurrentSchemaVersion}); unknown settings are kept but ignored. Update DeskLux.");
         var cfgStatus = DeskLuxConfig.LastLoadStatus;
         if (!cfgStatus.Valid)
             issues.Add($"Config file is unreadable ({cfgStatus.Error}); running on the last good settings and refusing to save until it is fixed.");
