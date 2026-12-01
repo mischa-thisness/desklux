@@ -368,7 +368,15 @@ public sealed class DeskLuxConfig
             }
             catch { }
         }
-        fallback ??= new DeskLuxConfig();
+        // No good config was ever loaded in this process: the user's guardrails are unknown, so none of
+        // the permissive defaults apply. Agent control stays off until the file is fixed (fail closed).
+        fallback ??= new DeskLuxConfig
+        {
+            AgentMcpEnabled = false,
+            AgentAllowDisplayPower = false,
+            AgentAllowLock = false,
+            AgentAllowRemote = false
+        };
         fallback.EnsureValid();
         fallback.LoadError = status.Error;
         return fallback;

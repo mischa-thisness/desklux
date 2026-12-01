@@ -16,7 +16,7 @@ DeskLux is designed to operate with **zero cloud dependencies**. All display lum
    - Bearer token verification (`Authorization: Bearer <token>` or `X-DeskLux-Token`) uses constant-time comparison (`hmac.compare_digest` in Python, fixed-time byte XOR loops in C# and Swift).
    - `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")` always redact `agentRemoteToken` to `***REDACTED***`.
 4. **Master Kill Switch & Luminance / Power Guardrails:**
-   - `"agentMcpEnabled": false` immediately disables `/mcp` and `/api/v1/*` with `503 Service Unavailable`.
+   - `"agentMcpEnabled": false` immediately disables `/mcp` and `/api/v1/*` with `503 Service Unavailable`, and the stdio MCP servers refuse tool calls and resource reads in standalone mode. An unreadable `config.json` is never replaced with defaults; without an earlier good copy in memory, agent control, display power, lock and remote access are all treated as disabled.
    - `"agentMinNits"` (default `15`) and `"agentMaxNits"` (default `450`) clamp autonomous brightness mutations unless `"force": true` is explicitly passed.
    - `"agentAllowDisplayPower"` (default `true`) gates `displays_off_awake` / `desk_off` / `displays_wake`, while `"agentAllowLock"` defaults strictly to `false` so agents cannot lock workstations unless explicitly opted in.
 5. **Externalized Runtime Secrets & Zero-PII Configs:**

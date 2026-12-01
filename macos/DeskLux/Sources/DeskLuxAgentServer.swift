@@ -470,12 +470,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return jsonResp(200, buildOpenApiSchema())
         }
 
-        guard cfg.agentMcpEnabled else {
-            return jsonResp(503, [
-                "ok": false,
-                "error": "agent_mcp_disabled",
-                "hint": "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable MCP/REST control.",
-            ])
+        if let disabled = Self.agentDisabledPayload(cfg) {
+            return jsonResp(503, disabled)
         }
 
         if routeKey == "mcp" {
@@ -615,6 +611,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
         case "resources/read":
             let uri = params["uri"] as? String ?? ""
+            if Self.agentDisabledPayload(DeskLuxConfig.load()) != nil {
+                return (200, "application/json", rpcErrorData(id: id, code: -32000, message: "agent_mcp_disabled"), extraHeaders)
+            }
             guard let text = await readResource(uri: uri) else {
                 return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown resource URI: \(uri)"), extraHeaders)
             }
@@ -676,7 +675,30 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return s
     }
 
+    /// Error payload when the agentMcpEnabled kill switch is off, otherwise nil.
+    private static func agentDisabledPayload(_ cfg: DeskLuxConfig) -> [String: Any]? {
+        if cfg.agentMcpEnabled { return nil }
+        if let loadError = cfg.loadError {
+            return [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "config.json could not be read, so agent control stays disabled until the file is fixed.",
+                "config_error": loadError,
+            ]
+        }
+        return [
+            "ok": false,
+            "error": "agent_mcp_disabled",
+            "hint": "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable MCP/REST control.",
+        ]
+    }
+
     private func executeTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
+        // Kill switch lives in the shared dispatcher so every transport honours it.
+        if let disabled = Self.agentDisabledPayload(DeskLuxConfig.load()) {
+            return (false, disabled)
+        }
+
         let refusedBefore = DeskLuxConfig.refusedSaveCount
         let result = await dispatchTool(name: name, args: args)
         if result.0 && DeskLuxConfig.refusedSaveCount != refusedBefore {

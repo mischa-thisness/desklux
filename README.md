@@ -250,7 +250,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
    Peer endpoints can also be auto-discovered from `~/.config/antigravity-mesh/peers.json` or overridden via `DESKLUX_PEER_URL`, `DESKLUX_PEER_NAME`, and `DESKLUX_LOCAL_NAME`.
 2. **Optional Sonos Mute on Desk-Off (`sonosIp`):** `desk-off` automatically resolves your Sonos speaker IP from `sonosIp` in `config.json`, `DESKLUX_SONOS_IP`, or `~/.config/sonos-beam/config.json`.
 3. **AI Agent & MCP Guardrails:**
-   - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
+   - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp`, `/api/v1/*` and the stdio MCP servers' standalone mode. If `config.json` cannot be read and the process has no earlier good copy, agent control is treated as disabled until the file is fixed.
    - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.
    - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes unless `"force": true` is passed.
    - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking.

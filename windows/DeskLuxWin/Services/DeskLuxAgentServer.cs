@@ -527,15 +527,8 @@ public sealed class DeskLuxAgentServer : IDisposable
             return JsonResp(200, BuildOpenApiSchema());
         }
 
-        if (!cfg.AgentMcpEnabled)
-        {
-            return JsonResp(503, new
-            {
-                ok = false,
-                error = "agent_mcp_disabled",
-                hint = "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable AI agent MCP/REST control."
-            });
-        }
+        if (AgentDisabledPayload(cfg) is { } disabledPayload)
+            return JsonResp(503, disabledPayload);
 
         if (routeKey == "mcp")
         {
@@ -732,6 +725,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                 case "resources/read":
                 {
                     string uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    if (AgentDisabledPayload(DeskLuxConfig.Load()) != null)
+                        return JsonRpcError(idNode, -32000, "agent_mcp_disabled");
                     string? content = await ReadResourceAsync(uri).ConfigureAwait(false);
                     if (content == null)
                         return JsonRpcError(idNode, -32602, $"Unknown resource URI: {uri}");
@@ -776,8 +771,34 @@ public sealed class DeskLuxAgentServer : IDisposable
     // 10 Real Read & Write MCP Tool Implementations
     // -----------------------------------------------------------------------
 
+    /// <summary>Error payload when the agentMcpEnabled kill switch is off, otherwise null.</summary>
+    private static object? AgentDisabledPayload(DeskLuxConfig cfg)
+    {
+        if (cfg.AgentMcpEnabled) return null;
+        if (cfg.LoadError != null)
+        {
+            return new
+            {
+                ok = false,
+                error = "agent_mcp_disabled",
+                hint = "config.json could not be read, so agent control stays disabled until the file is fixed.",
+                config_error = cfg.LoadError
+            };
+        }
+        return new
+        {
+            ok = false,
+            error = "agent_mcp_disabled",
+            hint = "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable AI agent MCP/REST control."
+        };
+    }
+
     public async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args)
     {
+        // Kill switch lives in the shared dispatcher so stdio (--mcp), /mcp and REST all honour it.
+        if (AgentDisabledPayload(DeskLuxConfig.Load()) is { } disabledPayload)
+            return (false, disabledPayload);
+
         int refusedBefore = DeskLuxConfig.RefusedSaveCount;
         var result = await DispatchToolAsync(name, args).ConfigureAwait(false);
         if (result.Ok && DeskLuxConfig.RefusedSaveCount != refusedBefore)

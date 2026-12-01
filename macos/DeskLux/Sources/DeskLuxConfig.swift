@@ -648,7 +648,14 @@ struct DeskLuxConfig: Codable, Sendable {
         }
 
         let status = recordFailure(url, result)
-        var fallback = DeskLuxConfig()
+        // With no good config ever loaded in this process the user's guardrails are unknown, so none of
+        // the permissive defaults apply: agent control stays off until the file is fixed (fail closed).
+        var fallback = DeskLuxConfig(
+            agentMcpEnabled: false,
+            agentAllowRemote: false,
+            agentAllowDisplayPower: false,
+            agentAllowLock: false
+        )
         if let lastGood = ConfigFileState.shared.lastGood,
            let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: stripByteOrderMark(lastGood)) {
             fallback = cfg

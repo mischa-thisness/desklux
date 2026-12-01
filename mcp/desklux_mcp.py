@@ -349,7 +349,37 @@ def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
     with _CONFIG_STATE_LOCK:
         if _LAST_GOOD_CONFIG is not None:
             return copy.deepcopy(_LAST_GOOD_CONFIG)
-    return ensure_valid_config({})
+    return _fail_closed_config()
+
+
+def _fail_closed_config() -> Dict[str, Any]:
+    """Stand-in for an unreadable config when no good one was ever loaded.
+
+    The user's guardrails (kill switch, power/lock gates, remote access) are unknown, so
+    none of the permissive defaults apply: agent control stays off until the file is fixed.
+    """
+    cfg = ensure_valid_config({})
+    cfg["agentMcpEnabled"] = False
+    cfg["agentAllowDisplayPower"] = False
+    cfg["agentAllowLock"] = False
+    cfg["agentAllowRemote"] = False
+    return cfg
+
+
+def agent_disabled_payload(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Error payload when the agentMcpEnabled kill switch is off (checked by every transport), else None."""
+    if cfg.get("agentMcpEnabled", True):
+        return None
+    err = config_load_error()
+    payload: Dict[str, Any] = {
+        "ok": False,
+        "error": "agent_mcp_disabled",
+        "hint": "Set agentMcpEnabled=true in config.json.",
+    }
+    if err:
+        payload["hint"] = "config.json could not be read, so agent control stays disabled until the file is fixed."
+        payload["config_error"] = err["error"]
+    return payload
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
@@ -1239,6 +1269,10 @@ class DeskLuxAgentCore:
     # --- 10 Tools ---
 
     def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        # Kill switch lives in the shared dispatcher so stdio, /mcp and REST all honour it.
+        disabled = agent_disabled_payload(load_config())
+        if disabled is not None:
+            return False, disabled
         try:
             return self._dispatch_tool(name, args)
         except ConfigUnreadableError as exc:
@@ -2026,6 +2060,9 @@ class DeskLuxAgentCore:
 
             if method == "resources/read":
                 uri = str(params.get("uri") or "")
+                disabled = agent_disabled_payload(load_config())
+                if disabled is not None:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "agent_mcp_disabled", "data": disabled}}
                 content = self.read_resource(uri)
                 if content is None:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
@@ -2141,8 +2178,9 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             if route == "openapi.json":
                 self._send_json(200, core.build_openapi(), head_only=head_only)
                 return
-            if not cfg.get("agentMcpEnabled", True):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agentMcpEnabled=true in config.json."}, head_only=head_only)
+            disabled = agent_disabled_payload(cfg)
+            if disabled is not None:
+                self._send_json(503, disabled, head_only=head_only)
                 return
 
             if route == "mcp":
@@ -2226,8 +2264,9 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             cfg = self._preflight()
             if cfg is None:
                 return
-            if not cfg.get("agentMcpEnabled", True):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agentMcpEnabled=true in config.json."})
+            disabled = agent_disabled_payload(cfg)
+            if disabled is not None:
+                self._send_json(503, disabled)
                 return
             route = self._route()
             body = self._read_body()
@@ -2587,6 +2626,34 @@ def run_self_test() -> int:
                 srv.shutdown()
                 srv.server_close()
 
+            # 6. Kill switch is enforced by the shared dispatcher (stdio standalone path, no HTTP involved)
+            ok, ks = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert (not ok) and ks["error"] == "agent_mcp_disabled", "Kill switch not enforced for stdio tools/call"
+            ok, ks = call_tool("desklux_brightness", {"action": "set_nits", "nits": 120})
+            assert (not ok) and ks["error"] == "agent_mcp_disabled"
+            assert load_config()["targetNits"] != 120, "Disabled agent still changed the target"
+            rr = core.process_jsonrpc({"jsonrpc": "2.0", "id": 50, "method": "resources/read", "params": {"uri": "desklux://config"}})
+            assert rr and rr["error"]["message"] == "agent_mcp_disabled", "Kill switch not enforced for resources/read"
+            assert core.process_jsonrpc({"jsonrpc": "2.0", "id": 51, "method": "tools/list"})["result"]["tools"]
+
+            # 7. Fail closed: an unreadable config with no good copy in memory never yields permissive defaults
+            global _LAST_GOOD_CONFIG
+            cfg = load_config()
+            cfg["agentMcpEnabled"] = True
+            save_config(cfg)
+            ok, _ = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert ok, "Kill switch did not re-enable"
+            tmp_cfg.write_bytes(tmp_cfg.read_bytes().replace(b'"agentMcpEnabled": true', b'"agentMcpEnabled": false,,', 1))
+            unreadable = tmp_cfg.read_bytes()
+            with _CONFIG_STATE_LOCK:
+                _LAST_GOOD_CONFIG = None  # simulate a freshly started process
+            closed = load_config()
+            assert closed["agentMcpEnabled"] is False and closed["agentAllowDisplayPower"] is False
+            assert closed["agentAllowLock"] is False and closed["agentAllowRemote"] is False
+            ok, fc = call_tool("desklux_brightness", {"action": "set_nits", "nits": 120})
+            assert (not ok) and fc["error"] == "agent_mcp_disabled" and fc.get("config_error"), "Unreadable config did not fail closed"
+            assert tmp_cfg.read_bytes() == unreadable, "Unreadable config.json was overwritten"
+
             print(json.dumps({
                 "ok": True,
                 "version": SERVER_VERSION,
@@ -2595,6 +2662,7 @@ def run_self_test() -> int:
                 "prompts": 3,
                 "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401", "kill_switch_503"],
                 "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup"],
+                "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
             return 0
