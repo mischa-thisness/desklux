@@ -16,6 +16,11 @@ public sealed class CliOsdPayload
 public static class CliRunner
 {
     public const string RefreshEventName = @"Local\DeskLuxWin_Refresh_v1";
+    /// <summary>
+    /// Refresh after a change that only touched this machine (a <c>--local</c> verb, which is what
+    /// the peer sends). The tray re-reads local displays and does not query the peer back.
+    /// </summary>
+    public const string RefreshLocalEventName = @"Local\DeskLuxWin_RefreshLocal_v1";
     public const string CalibrateEventName = @"Local\DeskLuxWin_OpenCalibrate_v1";
     public const string WakeEventName = @"Local\DeskLuxWin_ShowFlyout_v1";
     public const string ToggleEventName = @"Local\DeskLuxWin_ToggleFlyout_v1";
@@ -246,7 +251,7 @@ public static class CliRunner
                     return 2;
                 }
 
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, osdTitle);
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, osdTitle, localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -261,7 +266,7 @@ public static class CliRunner
                 }
                 SuppressRunningTrayWmiEcho();
                 var res = await coord.StepAsync(delta, includePeer: !localOnly, showMacOsd: showOsd, onlyDisplay: onlyDisplay);
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, "Desk Brightness");
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, "Desk Brightness", localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -277,7 +282,7 @@ public static class CliRunner
                 SuppressRunningTrayWmiEcho();
                 var res = await coord.ApplyTargetNitsAsync(nits, includePeer: !localOnly, showMacOsd: showOsd, onlyDisplay: onlyDisplay);
                 string title = $"Preset: {char.ToUpperInvariant(name[0])}{name[1..].ToLowerInvariant()}";
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, title);
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, title, localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -291,7 +296,7 @@ public static class CliRunner
                     Console.Error.WriteLine(err ?? "Unable to read local brightness.");
                     return 1;
                 }
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, $"Matched to {src}");
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, $"Matched to {src}", localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -314,7 +319,7 @@ public static class CliRunner
                 int? swVal = int.TryParse(swStr, out int sv) ? sv : null;
 
                 var (ok, msg) = await coord.SaveCalibrationPointAsync(refNits, legVal, retVal, swVal, pushToMac: !localOnly);
-                SignalTrayRefresh();
+                SignalTrayRefresh(localOnly);
                 if (json)
                     Console.WriteLine(JsonSerializer.Serialize(new { ok, referenceNits = refNits, message = msg }, new JsonSerializerOptions { WriteIndented = true }));
                 else
@@ -387,9 +392,9 @@ public static class CliRunner
         SignalNamedEvent(SuppressWmiEventName);
     }
 
-    private static void NotifyRunningTray(ApplyResult res, double maxNits, bool showOsd, string title)
+    private static void NotifyRunningTray(ApplyResult res, double maxNits, bool showOsd, string title, bool localOnly = false)
     {
-        SignalTrayRefresh();
+        SignalTrayRefresh(localOnly);
         if (!showOsd) return;
         try
         {
@@ -421,7 +426,18 @@ public static class CliRunner
         }
     }
 
-    public static void SignalTrayRefresh() => SignalNamedEvent(RefreshEventName);
+    /// <summary>
+    /// Asks the running tray to refresh. With <paramref name="localOnly"/> the tray re-reads only
+    /// this machine's displays: a <c>--local</c> change usually comes from the peer, and querying
+    /// the peer back for every brightness step doubled the cross-machine traffic.
+    /// </summary>
+    public static void SignalTrayRefresh(bool localOnly = false)
+    {
+        // A tray from before the local-only event existed does not listen for it; fall back to
+        // the full refresh so its UI still updates.
+        if (localOnly && SignalNamedEvent(RefreshLocalEventName)) return;
+        SignalNamedEvent(RefreshEventName);
+    }
 
     private static bool SignalNamedEvent(string eventName)
     {

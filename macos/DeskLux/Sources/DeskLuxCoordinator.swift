@@ -393,6 +393,10 @@ final class DeskLuxCoordinator: Sendable {
 enum DeskLuxNotifications {
     static let command = Notification.Name("us.thisness.desklux.command")
     static let refresh = Notification.Name("us.thisness.desklux.refresh")
+    /// `object` of a `refresh` notification after a change that only touched this machine (a
+    /// `--local` verb, which is what the peer sends): the app re-reads local displays and does
+    /// not query the peer back. Any other object (or none) means a full refresh.
+    static let refreshLocalOnlyObject = "local"
     static let osd = Notification.Name("us.thisness.desklux.osd")
     static let willApply = Notification.Name("us.thisness.desklux.willApply")
     static let patch = Notification.Name("us.thisness.desklux.patch")
@@ -629,7 +633,7 @@ enum DeskLuxCLI {
 
             notifyWillApply()
             let res = await coord.applyTargetNits(target, config: &cfg, includePeer: !localOnly, onlyDisplay: onlyDisplay)
-            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: osdTitle)
+            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: osdTitle, localOnly: localOnly)
             outputApply(res, asJSON: asJSON)
             return 0
 
@@ -642,7 +646,7 @@ enum DeskLuxCLI {
             let target = cfg.stepNits(current: cfg.targetNits, delta: delta)
             notifyWillApply()
             let res = await coord.applyTargetNits(target, config: &cfg, includePeer: !localOnly, onlyDisplay: onlyDisplay)
-            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: "Desk Brightness")
+            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: "Desk Brightness", localOnly: localOnly)
             outputApply(res, asJSON: asJSON)
             return 0
 
@@ -654,7 +658,7 @@ enum DeskLuxCLI {
             }
             notifyWillApply()
             let res = await coord.applyTargetNits(nits, config: &cfg, includePeer: !localOnly, onlyDisplay: onlyDisplay)
-            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: "Preset: \(name.capitalized)")
+            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: "Preset: \(name.capitalized)", localOnly: localOnly)
             outputApply(res, asJSON: asJSON)
             return 0
 
@@ -667,7 +671,7 @@ enum DeskLuxCLI {
             let target = cfg.clampTargetNits(cfg.retinaNitsToTargetNits(rn))
             notifyWillApply()
             let res = await coord.applyTargetNits(target, config: &cfg, includePeer: !localOnly)
-            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: "Matched to Mac XDR")
+            notifyRunningApp(res: res, maxNits: cfg.effectiveMaxNits, showOsd: showOsd, title: "Matched to Mac XDR", localOnly: localOnly)
             outputApply(res, asJSON: asJSON)
             return 0
 
@@ -698,7 +702,7 @@ enum DeskLuxCLI {
             )
             DistributedNotificationCenter.default().postNotificationName(
                 DeskLuxNotifications.refresh,
-                object: nil,
+                object: localOnly ? DeskLuxNotifications.refreshLocalOnlyObject : nil,
                 userInfo: nil,
                 deliverImmediately: true
             )
@@ -754,10 +758,10 @@ enum DeskLuxCLI {
         )
     }
 
-    private static func notifyRunningApp(res: ApplyResult, maxNits: Double, showOsd: Bool, title: String = "Desk Brightness") {
+    private static func notifyRunningApp(res: ApplyResult, maxNits: Double, showOsd: Bool, title: String = "Desk Brightness", localOnly: Bool = false) {
         DistributedNotificationCenter.default().postNotificationName(
             DeskLuxNotifications.refresh,
-            object: nil,
+            object: localOnly ? DeskLuxNotifications.refreshLocalOnlyObject : nil,
             userInfo: nil,
             deliverImmediately: true
         )

@@ -24,6 +24,9 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
 
     private bool _suppressCallbacks;
     private bool _isRefreshing;
+    private bool _refreshQueriesPeer;
+    private bool _fullRefreshPending;
+    private bool _fullRefreshPendingShowStatus;
     private double _targetNits = 240;
     private double _masterMaxNits = 500;
     private double _swiftValue = 240;
@@ -483,10 +486,25 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
         TrayNeedsUpdate?.Invoke();
     }
 
-    public async Task RefreshAsync(bool showStatus = false)
+    /// <summary>
+    /// Re-reads display state into the UI. With <paramref name="queryPeer"/> false only this
+    /// machine's displays are read and the last known peer readouts are kept; that is the path
+    /// for a change the peer itself just pushed here, so it is not asked for its status again.
+    /// </summary>
+    public async Task RefreshAsync(bool showStatus = false, bool queryPeer = true)
     {
-        if (IsRefreshing) return;
+        if (IsRefreshing)
+        {
+            // A full refresh must not be lost behind a local-only one that is already running.
+            if (queryPeer && !_refreshQueriesPeer)
+            {
+                _fullRefreshPending = true;
+                _fullRefreshPendingShowStatus |= showStatus;
+            }
+            return;
+        }
         IsRefreshing = true;
+        _refreshQueriesPeer = queryPeer;
         try
         {
             if (showStatus)
@@ -495,7 +513,7 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
                 _coord.MacBridge.ClearOfflineCooldown();
             }
             _coord.ReloadConfig();
-            var st = await _coord.GetStatusAsync(queryPeer: true);
+            var st = await _coord.GetStatusAsync(queryPeer: queryPeer);
 
             _dispatcher.Invoke(() =>
             {
@@ -520,7 +538,9 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
                     NotifyConfigLabelsChanged();
                     NotifyPresetAndAnchorHighlightsChanged();
 
-                    SwiftOwner = st.SwiftOwner;
+                    // Without a peer query the owner is only known when Swift is attached here.
+                    if (queryPeer || st.Local.Swift != null)
+                        SwiftOwner = st.SwiftOwner;
                     if (st.Local.Swift != null)
                     {
                         _swiftIsHdr = st.Local.Swift.HdrEnabled;
@@ -541,6 +561,10 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
                             SwiftBadge = $"{st.LocalHost} · SDR DDC/CI";
                         }
                         OnPropertyChanged(nameof(SwiftValue));
+                    }
+                    else if (!queryPeer)
+                    {
+                        // Peer not queried: keep the last known Swift owner, badge and readout.
                     }
                     else if (st.Mac.SwiftPresentOnMac)
                     {
@@ -571,24 +595,27 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
                         LegionBadge = "Not detected";
                     }
 
-                    _macLatencyMs = st.Mac.LatencyMs;
-                    MacOnline = st.Mac.Online && st.Mac.RetinaPresent;
-                    OnPropertyChanged(nameof(PeerHeaderPillText));
-                    OnPropertyChanged(nameof(PeerPillState));
-                    OnPropertyChanged(nameof(SyncPeerButtonLabel));
-                    OnPropertyChanged(nameof(PushConfigButtonLabel));
-                    OnPropertyChanged(nameof(SaveAndSyncButtonLabel));
-                    if (st.Mac.Online && st.Mac.RetinaNits.HasValue)
+                    if (queryPeer)
                     {
-                        _retinaNits = Math.Round(st.Mac.RetinaNits.Value);
-                        RetinaReadout = $"{_retinaNits:F0} nits";
-                        RetinaBadge = $"{st.PeerHost} · BetterDisplay ({_macLatencyMs} ms)";
-                        OnPropertyChanged(nameof(RetinaNits));
-                    }
-                    else
-                    {
-                        RetinaBadge = $"{st.PeerHost} · {(st.Mac.Error ?? "Offline")}";
-                        RetinaReadout = "Offline";
+                        _macLatencyMs = st.Mac.LatencyMs;
+                        MacOnline = st.Mac.Online && st.Mac.RetinaPresent;
+                        OnPropertyChanged(nameof(PeerHeaderPillText));
+                        OnPropertyChanged(nameof(PeerPillState));
+                        OnPropertyChanged(nameof(SyncPeerButtonLabel));
+                        OnPropertyChanged(nameof(PushConfigButtonLabel));
+                        OnPropertyChanged(nameof(SaveAndSyncButtonLabel));
+                        if (st.Mac.Online && st.Mac.RetinaNits.HasValue)
+                        {
+                            _retinaNits = Math.Round(st.Mac.RetinaNits.Value);
+                            RetinaReadout = $"{_retinaNits:F0} nits";
+                            RetinaBadge = $"{st.PeerHost} · BetterDisplay ({_macLatencyMs} ms)";
+                            OnPropertyChanged(nameof(RetinaNits));
+                        }
+                        else
+                        {
+                            RetinaBadge = $"{st.PeerHost} · {(st.Mac.Error ?? "Offline")}";
+                            RetinaReadout = "Offline";
+                        }
                     }
 
                     RefreshCurveSummary();
@@ -607,6 +634,14 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
         finally
         {
             IsRefreshing = false;
+        }
+
+        if (_fullRefreshPending)
+        {
+            bool pendingShowStatus = _fullRefreshPendingShowStatus;
+            _fullRefreshPending = false;
+            _fullRefreshPendingShowStatus = false;
+            await RefreshAsync(pendingShowStatus, queryPeer: true);
         }
     }
 
