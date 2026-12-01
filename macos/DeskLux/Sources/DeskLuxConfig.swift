@@ -94,7 +94,14 @@ struct LegionDisplayConfig: Codable, Sendable {
         self.edidPrefix = try c.decodeIfPresent(String.self, forKey: .edidPrefix) ?? "SDC420B"
         self.maxNits = try c.decodeIfPresent(Double.self, forKey: .maxNits) ?? 500
         self.minNits = try c.decodeIfPresent(Double.self, forKey: .minNits) ?? 15
-        self.trimOffset = try c.decodeIfPresent(Int.self, forKey: .trimOffset) ?? 0
+        // Accept a fractional trim (written by hand or by another tool) instead of failing the whole file.
+        if let whole = try? c.decodeIfPresent(Int.self, forKey: .trimOffset) {
+            self.trimOffset = whole
+        } else if let fractional = try c.decodeIfPresent(Double.self, forKey: .trimOffset), fractional.isFinite {
+            self.trimOffset = Int(min(max(fractional.rounded(), -100.0), 100.0))
+        } else {
+            self.trimOffset = 0
+        }
         self.keepSdrWhiteAtBaseline = try c.decodeIfPresent(Bool.self, forKey: .keepSdrWhiteAtBaseline) ?? true
         let decodedCurve = try c.decodeIfPresent([[Double]].self, forKey: .wmiCurve) ?? Self.defaultWmiCurve
         self.wmiCurve = decodedCurve.count >= 2 ? decodedCurve : Self.defaultWmiCurve
@@ -196,6 +203,15 @@ struct ScheduleEntryConfig: Codable, Sendable {
         self.preset = preset
         self.label = label
     }
+
+    /// Tolerant decode: an entry without `time` or `nits` gets the defaults instead of failing the whole config.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.time = try c.decodeIfPresent(String.self, forKey: .time) ?? "08:00"
+        self.nits = try c.decodeIfPresent(Double.self, forKey: .nits) ?? 240
+        self.preset = try c.decodeIfPresent(String.self, forKey: .preset)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label)
+    }
 }
 
 struct ScheduleConfig: Codable, Sendable {
@@ -223,7 +239,68 @@ struct ScheduleConfig: Codable, Sendable {
     }
 }
 
+/// Result of the most recent attempt to read config.json in this process.
+struct ConfigLoadStatus: Sendable {
+    let valid: Bool
+    let error: String?
+    let corruptCopyPath: String?
+}
+
+/// Process-wide bookkeeping for config.json integrity (last good contents, last error, refused saves).
+private final class ConfigFileState: @unchecked Sendable {
+    static let shared = ConfigFileState()
+
+    let saveLock = NSLock()
+    private let lock = NSLock()
+    private var lastGoodData: Data?
+    private var status = ConfigLoadStatus(valid: true, error: nil, corruptCopyPath: nil)
+    private var failedSignature: String?
+    private var refusedSaves = 0
+
+    var currentStatus: ConfigLoadStatus {
+        lock.lock(); defer { lock.unlock() }
+        return status
+    }
+
+    var lastGood: Data? {
+        lock.lock(); defer { lock.unlock() }
+        return lastGoodData
+    }
+
+    var knownBadSignature: String? {
+        lock.lock(); defer { lock.unlock() }
+        return failedSignature
+    }
+
+    var refusedSaveCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return refusedSaves
+    }
+
+    func recordSuccess(_ data: Data?) {
+        lock.lock(); defer { lock.unlock() }
+        if let data { lastGoodData = data }
+        status = ConfigLoadStatus(valid: true, error: nil, corruptCopyPath: nil)
+        failedSignature = nil
+    }
+
+    func recordFailure(_ newStatus: ConfigLoadStatus, signature: String?) {
+        lock.lock(); defer { lock.unlock() }
+        status = newStatus
+        failedSignature = signature
+    }
+
+    func noteRefusedSave() {
+        lock.lock(); defer { lock.unlock() }
+        refusedSaves += 1
+    }
+}
+
 struct DeskLuxConfig: Codable, Sendable {
+    /// Set when this value stands in for a config.json that could not be read.
+    /// It is never encoded, and a value carrying it is never saved.
+    var loadError: String? = nil
+
     var version: Int
     var targetNits: Double
     var lockToSwiftMax: Bool
@@ -414,15 +491,170 @@ struct DeskLuxConfig: Codable, Sendable {
         return configDir.appendingPathComponent("config.json", isDirectory: false)
     }
 
+    // MARK: - Config file integrity
+    //
+    // A config.json that exists but cannot be read or parsed is never overwritten.
+    // It is copied once to "config.json.corrupt-<timestamp>", the process keeps
+    // running on the last config it loaded successfully (or on in-memory defaults
+    // when it has none), save() is refused until the file is fixed, and the error
+    // is exposed through loadError / lastLoadStatus for the UI and diagnostics.
+
+    private enum ReadState { case missing, ok, ioError, invalid }
+
+    private struct ReadResult {
+        let state: ReadState
+        let config: DeskLuxConfig?
+        let data: Data?
+        let message: String
+    }
+
+    private static let readAttempts = 3
+    private static let readRetrySeconds = 0.06
+    private static let maxCorruptCopies = 10
+
+    static var lastLoadStatus: ConfigLoadStatus { ConfigFileState.shared.currentStatus }
+
+    /// Number of save() calls refused in this process because config.json was unreadable.
+    static var refusedSaveCount: Int { ConfigFileState.shared.refusedSaveCount }
+
+    private static func fileSignature(_ url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+        return "\(modified):\(size)"
+    }
+
+    private static func stripByteOrderMark(_ data: Data) -> Data {
+        data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+    }
+
+    private static func readFile(_ url: URL) -> ReadResult {
+        var state = ReadState.ioError
+        var data: Data?
+        var message = ""
+
+        // A file already judged unreadable and unchanged since then is not re-polled with retries.
+        let knownBad = ConfigFileState.shared.knownBadSignature
+        let attempts = (knownBad != nil && knownBad == fileSignature(url)) ? 1 : readAttempts
+
+        for attempt in 0..<attempts {
+            if attempt > 0 { Thread.sleep(forTimeInterval: readRetrySeconds) }
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return ReadResult(state: .missing, config: nil, data: nil, message: "")
+            }
+            let raw: Data
+            do {
+                raw = try Data(contentsOf: url)
+            } catch {
+                state = .ioError
+                data = nil
+                message = "cannot read \(url.lastPathComponent): \(error.localizedDescription)"
+                continue
+            }
+            data = raw
+            do {
+                let cfg = try JSONDecoder().decode(DeskLuxConfig.self, from: stripByteOrderMark(raw))
+                return ReadResult(state: .ok, config: cfg, data: raw, message: "")
+            } catch {
+                state = .invalid
+                message = "\(url.lastPathComponent) is not a valid DeskLux config: \(describeDecodeError(error))"
+            }
+        }
+        return ReadResult(state: state, config: nil, data: data, message: message)
+    }
+
+    private static func describeDecodeError(_ error: Error) -> String {
+        func path(_ ctx: DecodingError.Context) -> String {
+            let p = ctx.codingPath.map { key in key.intValue.map { "[\($0)]" } ?? key.stringValue }.joined(separator: ".")
+            return p.isEmpty ? ctx.debugDescription : "\(p): \(ctx.debugDescription)"
+        }
+        guard let decodeError = error as? DecodingError else { return error.localizedDescription }
+        switch decodeError {
+        case .typeMismatch(_, let ctx): return path(ctx)
+        case .valueNotFound(_, let ctx): return path(ctx)
+        case .keyNotFound(let key, let ctx): return "missing key '\(key.stringValue)' \(path(ctx))"
+        case .dataCorrupted(let ctx): return path(ctx)
+        @unknown default: return error.localizedDescription
+        }
+    }
+
+    /// Keeps a copy of an unparsable config as "name.corrupt-timestamp" (once per distinct content).
+    private static func quarantineCorruptCopy(_ url: URL, data: Data) -> String? {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".corrupt-"
+        let existing = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0.hasPrefix(prefix) }
+            .sorted()
+        for name in existing {
+            let prev = dir.appendingPathComponent(name, isDirectory: false)
+            if let prevData = try? Data(contentsOf: prev), prevData == data {
+                return prev.path
+            }
+        }
+
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = fmt.string(from: Date())
+        var dest = dir.appendingPathComponent(prefix + stamp, isDirectory: false)
+        var n = 2
+        while fm.fileExists(atPath: dest.path) {
+            dest = dir.appendingPathComponent("\(prefix)\(stamp)-\(n)", isDirectory: false)
+            n += 1
+        }
+        do {
+            try data.write(to: dest, options: .atomic)
+        } catch {
+            return nil
+        }
+        let excess = existing.count + 1 - maxCorruptCopies
+        if excess > 0 {
+            for name in existing.prefix(excess) {
+                try? fm.removeItem(at: dir.appendingPathComponent(name, isDirectory: false))
+            }
+        }
+        return dest.path
+    }
+
+    @discardableResult
+    private static func recordFailure(_ url: URL, _ result: ReadResult) -> ConfigLoadStatus {
+        var copyPath: String?
+        if result.state == .invalid, let data = result.data {
+            copyPath = quarantineCorruptCopy(url, data: data)
+        }
+        let status = ConfigLoadStatus(
+            valid: false,
+            error: result.message.isEmpty ? "cannot read \(url.lastPathComponent)" : result.message,
+            corruptCopyPath: copyPath
+        )
+        ConfigFileState.shared.recordFailure(status, signature: result.state == .invalid ? fileSignature(url) : nil)
+        return status
+    }
+
     static func load() -> DeskLuxConfig {
         let url = configURL
-        if let data = try? Data(contentsOf: url),
-           let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: data) {
+        let result = readFile(url)
+        if result.state == .ok, let cfg = result.config {
+            ConfigFileState.shared.recordSuccess(result.data)
             return cfg
         }
-        let def = DeskLuxConfig()
-        def.save()
-        return def
+        if result.state == .missing {
+            // Defaults are only ever written when no config file exists at all.
+            ConfigFileState.shared.recordSuccess(nil)
+            let def = DeskLuxConfig()
+            def.save()
+            return def
+        }
+
+        let status = recordFailure(url, result)
+        var fallback = DeskLuxConfig()
+        if let lastGood = ConfigFileState.shared.lastGood,
+           let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: stripByteOrderMark(lastGood)) {
+            fallback = cfg
+        }
+        fallback.loadError = status.error
+        return fallback
     }
 
     func effectiveMcpPort() -> UInt16 {
@@ -541,15 +773,39 @@ struct DeskLuxConfig: Codable, Sendable {
         return copy.toJSONString() ?? "{}"
     }
 
+    /// Atomically writes this config. Returns false, leaving the file untouched, when the write fails,
+    /// when this value stands in for an unreadable file (`loadError`), or when the file currently on
+    /// disk cannot be read or parsed. The previous readable file is kept as config.json.bak.
     @discardableResult
     func save() -> Bool {
+        let state = ConfigFileState.shared
+        if loadError != nil {
+            state.noteRefusedSave()
+            return false
+        }
+        state.saveLock.lock()
+        defer { state.saveLock.unlock() }
         do {
-            let dir = Self.configDir
+            let url = Self.configURL
+            let dir = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            let existing = Self.readFile(url)
+            if existing.state == .invalid || existing.state == .ioError {
+                Self.recordFailure(url, existing)
+                state.noteRefusedSave()
+                return false
+            }
+            if existing.state == .ok, let previous = existing.data {
+                // One-deep backup of the last readable file before it is replaced.
+                try? previous.write(to: url.appendingPathExtension("bak"), options: .atomic)
+            }
+
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(self)
-            try data.write(to: Self.configURL, options: .atomic)
+            try data.write(to: url, options: .atomic)
+            state.recordSuccess(data)
             return true
         } catch {
             return false

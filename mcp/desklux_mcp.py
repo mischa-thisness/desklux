@@ -214,28 +214,187 @@ def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
-    path = get_config_path()
-    if path.exists():
-        raw = _read_json_safe(path)
-        if raw:
-            return ensure_valid_config(raw)
-    cfg = ensure_valid_config({})
-    if create_if_missing:
+# --- Config file integrity -------------------------------------------------
+# A config file that exists but cannot be read or parsed is never overwritten:
+# it is copied once to "<name>.corrupt-<timestamp>", the process keeps running
+# on the last good config it loaded (or on in-memory defaults when it has none),
+# every save is refused until the file is fixed, and the error is reported by
+# desklux_diagnostics / desklux_status.
+
+CONFIG_READ_ATTEMPTS = 3
+CONFIG_READ_RETRY_SECONDS = 0.06
+MAX_CORRUPT_COPIES = 10
+
+_CONFIG_STATE_LOCK = threading.RLock()
+_LAST_GOOD_CONFIG: Optional[Dict[str, Any]] = None
+_CONFIG_LOAD_ERROR: Optional[Dict[str, Any]] = None
+_CONFIG_FAILED_SIGNATURE: Optional[Tuple[int, int]] = None
+
+
+class ConfigUnreadableError(RuntimeError):
+    """The config file exists but cannot be read or parsed, so it must not be overwritten."""
+
+
+def _config_file_signature(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_config_file(path: Path) -> Tuple[str, Optional[Dict[str, Any]], Optional[bytes], str]:
+    """Read and validate the config file.
+
+    Returns (state, config, raw_bytes, error) where state is one of
+    "missing", "ok", "io_error" (could not read) or "invalid" (read but unusable).
+    Reads are retried briefly so a file caught mid-save by another writer is not misjudged.
+    """
+    state, blob, error = "io_error", None, ""
+    # A file already judged unreadable and unchanged since then is not re-polled with retries.
+    with _CONFIG_STATE_LOCK:
+        known_bad = _CONFIG_FAILED_SIGNATURE
+    attempts = 1 if (known_bad is not None and known_bad == _config_file_signature(path)) else CONFIG_READ_ATTEMPTS
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(CONFIG_READ_RETRY_SECONDS)
         try:
-            save_config(cfg)
-        except Exception:
-            pass
-    return cfg
+            blob = path.read_bytes()
+        except FileNotFoundError:
+            return "missing", None, None, ""
+        except OSError as exc:
+            state, blob, error = "io_error", None, f"cannot read {path.name}: {exc}"
+            continue
+        try:
+            data = json.loads(blob.decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON value must be an object")
+            return "ok", ensure_valid_config(data), blob, ""
+        except Exception as exc:
+            state, error = "invalid", f"{path.name} is not a valid DeskLux config: {exc}"
+    return state, None, blob, error
+
+
+def _quarantine_corrupt_config(path: Path, blob: bytes) -> Optional[Path]:
+    """Keep a copy of an unparsable config as <name>.corrupt-<timestamp> (once per distinct content)."""
+    try:
+        existing = sorted(path.parent.glob(path.name + ".corrupt-*"), key=lambda p: p.name)
+        for prev in existing:
+            try:
+                if prev.read_bytes() == blob:
+                    return prev
+            except OSError:
+                continue
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = path.parent / f"{path.name}.corrupt-{stamp}"
+        n = 1
+        while dest.exists():
+            n += 1
+            dest = path.parent / f"{path.name}.corrupt-{stamp}-{n}"
+        dest.write_bytes(blob)
+        for stale in existing[: max(0, len(existing) + 1 - MAX_CORRUPT_COPIES)]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return dest
+    except OSError:
+        return None
+
+
+def _record_config_failure(path: Path, state: str, blob: Optional[bytes], error: str) -> Dict[str, Any]:
+    global _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
+    copy_path = _quarantine_corrupt_config(path, blob) if (state == "invalid" and blob is not None) else None
+    info = {
+        "error": error or f"cannot read {path.name}",
+        "kind": state,
+        "corrupt_copy": str(copy_path) if copy_path else None,
+    }
+    with _CONFIG_STATE_LOCK:
+        _CONFIG_LOAD_ERROR = info
+        _CONFIG_FAILED_SIGNATURE = _config_file_signature(path) if state == "invalid" else None
+    return info
+
+
+def config_load_error() -> Optional[Dict[str, Any]]:
+    """Details of the last failed config read, or None when the file on disk is usable."""
+    with _CONFIG_STATE_LOCK:
+        return dict(_CONFIG_LOAD_ERROR) if _CONFIG_LOAD_ERROR else None
+
+
+def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
+    global _LAST_GOOD_CONFIG, _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
+    path = get_config_path()
+    state, cfg, blob, error = _read_config_file(path)
+    if state == "ok" and cfg is not None:
+        with _CONFIG_STATE_LOCK:
+            _LAST_GOOD_CONFIG = copy.deepcopy(cfg)
+            _CONFIG_LOAD_ERROR = None
+            _CONFIG_FAILED_SIGNATURE = None
+        return cfg
+    if state == "missing":
+        # Defaults are only ever written when no config file exists at all.
+        cfg = ensure_valid_config({})
+        with _CONFIG_STATE_LOCK:
+            _CONFIG_LOAD_ERROR = None
+            _CONFIG_FAILED_SIGNATURE = None
+        if create_if_missing:
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+        return cfg
+
+    _record_config_failure(path, state, blob, error)
+    with _CONFIG_STATE_LOCK:
+        if _LAST_GOOD_CONFIG is not None:
+            return copy.deepcopy(_LAST_GOOD_CONFIG)
+    return ensure_valid_config({})
 
 
 def save_config(cfg: Dict[str, Any]) -> None:
+    global _LAST_GOOD_CONFIG, _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
     path = get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     clean = ensure_valid_config(cfg)
-    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with _CONFIG_STATE_LOCK:
+        state, _, blob, error = _read_config_file(path)
+        if state in ("invalid", "io_error"):
+            info = _record_config_failure(path, state, blob, error)
+            raise ConfigUnreadableError(info["error"])
+        if state == "ok" and blob is not None:
+            # One-deep backup of the last readable file before it is replaced.
+            try:
+                bak_tmp = path.parent / f"{path.name}.bak.{os.getpid()}.{threading.get_ident()}.tmp"
+                bak_tmp.write_bytes(blob)
+                bak_tmp.replace(path.parent / f"{path.name}.bak")
+            except OSError:
+                pass
+        tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        _LAST_GOOD_CONFIG = copy.deepcopy(clean)
+        _CONFIG_LOAD_ERROR = None
+        _CONFIG_FAILED_SIGNATURE = None
+
+
+def _config_unreadable_payload(detail: str = "") -> Dict[str, Any]:
+    info = config_load_error() or {}
+    return {
+        "ok": False,
+        "error": "config_unreadable",
+        "detail": detail or info.get("error") or "config file cannot be read",
+        "config_path": str(get_config_path()),
+        "corrupt_copy": info.get("corrupt_copy"),
+        "hint": "Fix the JSON in the config file (or restore the .bak / .corrupt-* copy). Nothing was written.",
+    }
 
 
 def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -879,6 +1038,7 @@ class DeskLuxAgentCore:
             "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True)),
             "sync_peer": bool(cfg.get("syncPeer", True)),
             "primary_source": cfg.get("primarySource", "auto"),
+            "config_valid": config_load_error() is None,
             "agent_safety": {
                 "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
                 "min_nits": cfg["agentMinNits"],
@@ -910,6 +1070,8 @@ class DeskLuxAgentCore:
             "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True)),
             "sync_peer": bool(cfg.get("syncPeer", True)),
             "primary_source": cfg.get("primarySource", "auto"),
+            "config_valid": config_load_error() is None,
+            "config_error": (config_load_error() or {}).get("error"),
             "hardware": hw,
             "displays": {
                 "swift": {
@@ -1077,6 +1239,12 @@ class DeskLuxAgentCore:
     # --- 10 Tools ---
 
     def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        try:
+            return self._dispatch_tool(name, args)
+        except ConfigUnreadableError as exc:
+            return False, _config_unreadable_payload(str(exc))
+
+    def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         if name == "desklux_status":
             return True, self.build_unified_status(
                 refresh=bool(args.get("refresh", True)),
@@ -1720,13 +1888,22 @@ class DeskLuxAgentCore:
             issues.append("Peer mesh endpoint not configured (local-only mode active).")
         if cli_path is None and host_os_key() in ("windows", "macos") and not _no_hardware():
             issues.append("Native desktop CLI not found; operating in Python fallback mode.")
+        cfg_err = config_load_error()
+        cfg_info: Dict[str, Any] = {"path": str(get_config_path()), "exists": get_config_path().exists(), "valid": cfg_err is None}
+        if cfg_err:
+            cfg_info["error"] = cfg_err["error"]
+            cfg_info["corrupt_copy"] = cfg_err.get("corrupt_copy")
+            issues.append(
+                f"Config file is unreadable ({cfg_err['error']}); running on the last good settings and "
+                "refusing to save until it is fixed."
+            )
         return True, {
             "ok": True,
             "platform": host_os_key(),
             "runtime": "python-stdlib",
             "version": SERVER_VERSION,
             "local_host": local_host,
-            "config": {"path": str(get_config_path()), "exists": get_config_path().exists(), "valid": True},
+            "config": cfg_info,
             "native_cli": str(cli_path) if cli_path else None,
             "hardware": hw,
             "peer_mesh": peer_check,
@@ -2311,6 +2488,35 @@ def run_self_test() -> int:
             ok, diag = call_tool("desklux_diagnostics", {"check_peer": False})
             assert ok and diag["config"]["valid"] is True
 
+            # 4b. Config integrity: an unreadable config.json is never replaced with defaults
+            good_bytes = tmp_cfg.read_bytes()
+            assert (Path(tmpdir) / "config.json.bak").exists(), "No config.json.bak after saves"
+            bad_bytes = good_bytes.replace(b'"targetNits"', b'// hand edit\n  "targetNits"', 1)
+            assert bad_bytes != good_bytes
+            tmp_cfg.write_bytes(bad_bytes)
+            kept = load_config()
+            assert kept["lockToSwiftMax"] is True and kept["agentMaxNits"] == 300, "Last good config was not kept in memory"
+            assert tmp_cfg.read_bytes() == bad_bytes, "Unreadable config.json was overwritten on load"
+            copies = sorted(Path(tmpdir).glob("config.json.corrupt-*"))
+            assert len(copies) == 1 and copies[0].read_bytes() == bad_bytes, "Corrupt copy missing"
+            ok, diag_bad = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and diag_bad["config"]["valid"] is False and diag_bad["config"]["corrupt_copy"] == str(copies[0])
+            ok, st_bad = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert ok and st_bad["config_valid"] is False and st_bad["config_error"]
+            ok, wr_bad = call_tool("desklux_brightness", {"action": "set_nits", "nits": 150})
+            assert (not ok) and wr_bad["error"] == "config_unreadable", "Write over unreadable config was not refused"
+            assert tmp_cfg.read_bytes() == bad_bytes, "Unreadable config.json was overwritten by a tool call"
+            assert len(list(Path(tmpdir).glob("config.json.corrupt-*"))) == 1, "Corrupt copy duplicated"
+            tmp_cfg.write_bytes(b'{"agentMcpPort": "not-a-port"}')
+            load_config()
+            assert tmp_cfg.read_bytes() == b'{"agentMcpPort": "not-a-port"}', "Config with a wrong value type was overwritten"
+            assert len(list(Path(tmpdir).glob("config.json.corrupt-*"))) == 2
+            tmp_cfg.write_bytes(good_bytes)
+            ok, diag = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and diag["config"]["valid"] is True and "error" not in diag["config"]
+            ok, st_ok = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert ok and st_ok["config_valid"] is True and st_ok["config_error"] is None
+
             # 5. Live Embedded HTTP + OpenAPI + Manifest + SSE + Security Guardrail checks
             srv = make_http_server("127.0.0.1", 0, core)
             port = srv.server_address[1]
@@ -2388,6 +2594,7 @@ def run_self_test() -> int:
                 "resources": 4,
                 "prompts": 3,
                 "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401", "kill_switch_503"],
+                "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
             return 0

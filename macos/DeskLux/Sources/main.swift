@@ -409,6 +409,13 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
 // Headless CLI fast-path (runs without spawning AppKit GUI or menu bar icon)
 if let cliExitCode = DeskLuxCLI.tryRunIfCLI(args: CommandLine.arguments) {
+    let cfgStatus = DeskLuxConfig.lastLoadStatus
+    if !cfgStatus.valid {
+        let copyNote = cfgStatus.corruptCopyPath.map { " Copy kept at \($0)." } ?? ""
+        var reason = cfgStatus.error ?? "config file cannot be read"
+        while reason.hasSuffix(".") { reason.removeLast() }
+        fputs("DeskLux warning: \(reason). The file was left untouched and nothing was saved.\(copyNote)\n", stderr)
+    }
     exit(cliExitCode)
 }
 

@@ -16,6 +16,10 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
     private readonly DispatcherTimer _swiftDebounce;
     private readonly DispatcherTimer _retinaDebounce;
     private FileSystemWatcher? _configWatcher;
+    private System.Threading.Timer? _configWatchDebounce;
+    private bool _configErrorShown;
+    private const int ConfigWatchDebounceMs = 150;
+    private const string ConfigUnreadableStatus = "config.json unreadable · using last good settings · changes are not saved until it is fixed";
     private DateTime _ignoreConfigWatchUntilUtc = DateTime.MinValue;
 
     private bool _suppressCallbacks;
@@ -69,6 +73,11 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
         _legionBadge = $"{_coord.LocalHostName} · HDR + WMI";
         _retinaBadge = $"{_coord.PeerHostName} · Connecting…";
         RefreshCurveSummary();
+        if (_coord.Config.LoadError != null)
+        {
+            _configErrorShown = true;
+            _statusMessage = ConfigUnreadableStatus;
+        }
 
         _masterDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(24) };
         _masterDebounce.Tick += (_, _) => { _masterDebounce.Stop(); _ = ApplyMasterLocalThenPeerAsync(showOsd: false, immediatePeer: false); };
@@ -380,7 +389,14 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
     private void SaveConfigSelf()
     {
         _ignoreConfigWatchUntilUtc = DateTime.UtcNow.AddMilliseconds(900);
-        _coord.Config.Save();
+        if (_coord.Config.Save()) return;
+
+        // Nothing was written, so do not swallow the next watcher event (it may be the user's fix).
+        _ignoreConfigWatchUntilUtc = DateTime.MinValue;
+        string message = DeskLuxConfig.LastLoadStatus.Valid ? "Settings could not be saved to config.json" : ConfigUnreadableStatus;
+        _configErrorShown = !DeskLuxConfig.LastLoadStatus.Valid;
+        if (_dispatcher.CheckAccess()) StatusMessage = message;
+        else _ = _dispatcher.BeginInvoke(() => StatusMessage = message);
     }
 
     private void StartConfigWatcher()
@@ -393,7 +409,9 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
                 EnableRaisingEvents = true
             };
-            FileSystemEventHandler handler = (_, _) =>
+            // Editors and other writers raise several events per save and may be caught mid-write:
+            // wait until the file has been quiet for a moment before reloading it.
+            _configWatchDebounce = new System.Threading.Timer(_ =>
             {
                 if (DateTime.UtcNow < _ignoreConfigWatchUntilUtc) return;
                 _dispatcher.BeginInvoke(() =>
@@ -401,6 +419,11 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
                     if (DateTime.UtcNow < _ignoreConfigWatchUntilUtc) return;
                     HandleExternalConfigChange();
                 });
+            }, null, Timeout.Infinite, Timeout.Infinite);
+            FileSystemEventHandler handler = (_, _) =>
+            {
+                if (DateTime.UtcNow < _ignoreConfigWatchUntilUtc) return;
+                try { _configWatchDebounce?.Change(ConfigWatchDebounceMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
             };
             _configWatcher.Changed += handler;
             _configWatcher.Created += handler;
@@ -445,7 +468,17 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
             else _coord.LocalEngine.StopLaptopBrightnessWatcher();
         }
         RefreshCurveSummary();
-        if (Math.Abs(_targetNits - oldTarget) >= 0.5)
+        if (_coord.Config.LoadError != null)
+        {
+            _configErrorShown = true;
+            StatusMessage = ConfigUnreadableStatus;
+        }
+        else if (_configErrorShown)
+        {
+            _configErrorShown = false;
+            StatusMessage = "config.json is readable again · settings reloaded";
+        }
+        else if (Math.Abs(_targetNits - oldTarget) >= 0.5)
             StatusMessage = $"Synced externally → {Math.Round(_targetNits):F0} nits";
         TrayNeedsUpdate?.Invoke();
     }
@@ -953,6 +986,7 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
     public void Dispose()
     {
         _configWatcher?.Dispose();
+        _configWatchDebounce?.Dispose();
         _masterDebounce.Stop();
         _peerDebounce.Stop();
         _swiftDebounce.Stop();

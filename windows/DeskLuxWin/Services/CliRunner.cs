@@ -52,7 +52,14 @@ public static class CliRunner
         try
         {
             // Run on ThreadPool so awaits never deadlock against WPF's DispatcherSynchronizationContext
-            return Task.Run(() => RunAsync(args)).GetAwaiter().GetResult();
+            int code = Task.Run(() => RunAsync(args)).GetAwaiter().GetResult();
+            var cfgStatus = DeskLuxConfig.LastLoadStatus;
+            if (!cfgStatus.Valid)
+            {
+                Console.Error.WriteLine($"DeskLux warning: {cfgStatus.Error?.TrimEnd('.')}. The file was left untouched and nothing was saved." +
+                    (cfgStatus.CorruptCopyPath != null ? $" Copy kept at {cfgStatus.CorruptCopyPath}." : ""));
+            }
+            return code;
         }
         catch (Exception ex)
         {

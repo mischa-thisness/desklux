@@ -487,6 +487,11 @@ final class PeerLegionBridge: Sendable {
     }
 
     func pushConfigToLegion(_ jsonString: String) async -> (ok: Bool, detail: String) {
+        // Never replace the peer's config with settings that did not come from a readable local file.
+        let loadStatus = DeskLuxConfig.lastLoadStatus
+        guard loadStatus.valid else {
+            return (false, "local config unreadable, not pushed (\(loadStatus.error ?? "unknown error"))")
+        }
         let peerLabel = currentPeerName
         guard let data = jsonString.data(using: .utf8) else {
             return (false, "UTF-8 encode failed")

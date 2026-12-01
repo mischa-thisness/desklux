@@ -677,6 +677,25 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     }
 
     private func executeTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
+        let refusedBefore = DeskLuxConfig.refusedSaveCount
+        let result = await dispatchTool(name: name, args: args)
+        if result.0 && DeskLuxConfig.refusedSaveCount != refusedBefore {
+            // The tool ran, but config.json is unreadable so its changes could not be persisted.
+            let status = DeskLuxConfig.lastLoadStatus
+            var payload: [String: Any] = [
+                "ok": false,
+                "error": "config_unreadable",
+                "detail": status.error ?? "config file cannot be read",
+                "config_path": DeskLuxConfig.configURL.path,
+                "hint": "Fix the JSON in the config file (or restore the .bak / .corrupt-* copy). Settings were not saved.",
+            ]
+            if let copy = status.corruptCopyPath { payload["corrupt_copy"] = copy }
+            return (false, payload)
+        }
+        return result
+    }
+
+    private func dispatchTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
         switch name {
         case "desklux_status":
             let refresh = Self.boolArg(args, "refresh") ?? true
@@ -1269,13 +1288,24 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         if !mac.betterDisplayReachable { issues.append("BetterDisplay local HTTP server (:55777) is unreachable.") }
         if !coordinator.legionBridge.isConfigured { issues.append("Windows peer mesh endpoint or token not configured (local-only mode).") }
         if !displayOffKbd { issues.append("display-off-kbd helper not installed at ~/.local/bin/display-off-kbd.") }
+        let cfgStatus = DeskLuxConfig.lastLoadStatus
+        var cfgInfo: [String: Any] = [
+            "path": DeskLuxConfig.configURL.path,
+            "exists": FileManager.default.fileExists(atPath: DeskLuxConfig.configURL.path),
+            "valid": cfgStatus.valid,
+        ]
+        if !cfgStatus.valid {
+            cfgInfo["error"] = cfgStatus.error ?? "config file cannot be read"
+            if let copy = cfgStatus.corruptCopyPath { cfgInfo["corrupt_copy"] = copy }
+            issues.append("Config file is unreadable (\(cfgStatus.error ?? "unknown error")); running on the last good settings and refusing to save until it is fixed.")
+        }
 
         return (true, [
             "ok": true,
             "platform": "macos",
             "version": Self.serverVersion,
             "local_host": cfg.resolveLocalHostName(),
-            "config": ["path": DeskLuxConfig.configURL.path, "exists": FileManager.default.fileExists(atPath: DeskLuxConfig.configURL.path), "valid": true],
+            "config": cfgInfo,
             "agent_server": ["running": stateLock.withLock { running }, "port": Int(port), "mcp_enabled": cfg.agentMcpEnabled, "loopback_only": !cfg.agentAllowRemote],
             "betterdisplay": ["reachable": mac.betterDisplayReachable, "latency_ms": mac.latencyMs, "retina_present": mac.retinaPresent, "swift_present": mac.swiftPresentOnMac],
             "power_helpers": ["display_off_kbd": displayOffKbd, "desk_off": deskOff],
@@ -1323,6 +1353,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "follow_laptop_keys": report.followLaptopKeys,
             "sync_peer": report.syncPeer,
             "primary_source": report.primarySource,
+            "config_valid": DeskLuxConfig.lastLoadStatus.valid,
+            "config_error": DeskLuxConfig.lastLoadStatus.error.map { $0 as Any } ?? NSNull(),
             "swift_owner": report.swiftOwner,
             "displays": [
                 "swift": swiftDict,

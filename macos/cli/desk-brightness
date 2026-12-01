@@ -83,21 +83,124 @@ def load_json_safe(path: Path) -> dict[str, Any]:
         return {}
 
 
+# --- Config file integrity -------------------------------------------------
+# A config file that exists but cannot be read or parsed is never overwritten:
+# it is copied once to "<name>.corrupt-<timestamp>", this run continues on
+# built-in defaults, nothing is saved, and a warning is printed to stderr.
+
+CONFIG_READ_ATTEMPTS = 3
+CONFIG_READ_RETRY_SECONDS = 0.06
+MAX_CORRUPT_COPIES = 10
+_CONFIG_ERROR: str | None = None
+
+
+def _read_config_file(path: Path) -> tuple[str, dict[str, Any] | None, bytes | None, str]:
+    """Returns (state, data, raw_bytes, error); state is missing | ok | io_error | invalid."""
+    state, blob, error = "io_error", None, ""
+    for attempt in range(CONFIG_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(CONFIG_READ_RETRY_SECONDS)
+        try:
+            blob = path.read_bytes()
+        except FileNotFoundError:
+            return "missing", None, None, ""
+        except OSError as exc:
+            state, blob, error = "io_error", None, f"cannot read {path.name}: {exc}"
+            continue
+        try:
+            data = json.loads(blob.decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON value must be an object")
+            return "ok", data, blob, ""
+        except Exception as exc:
+            state, error = "invalid", f"{path.name} is not a valid DeskLux config: {exc}"
+    return state, None, blob, error
+
+
+def _quarantine_corrupt_config(path: Path, blob: bytes) -> Path | None:
+    try:
+        existing = sorted(path.parent.glob(path.name + ".corrupt-*"), key=lambda p: p.name)
+        for prev in existing:
+            try:
+                if prev.read_bytes() == blob:
+                    return prev
+            except OSError:
+                continue
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = path.parent / f"{path.name}.corrupt-{stamp}"
+        n = 1
+        while dest.exists():
+            n += 1
+            dest = path.parent / f"{path.name}.corrupt-{stamp}-{n}"
+        dest.write_bytes(blob)
+        for stale in existing[: max(0, len(existing) + 1 - MAX_CORRUPT_COPIES)]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return dest
+    except OSError:
+        return None
+
+
+def _note_config_failure(state: str, blob: bytes | None, error: str) -> None:
+    global _CONFIG_ERROR
+    copy_path = _quarantine_corrupt_config(CFG_PATH, blob) if (state == "invalid" and blob is not None) else None
+    first = _CONFIG_ERROR is None
+    _CONFIG_ERROR = error or f"cannot read {CFG_PATH.name}"
+    if first:
+        note = f" Copy kept at {copy_path}." if copy_path else ""
+        print(
+            f"desk-brightness warning: {_CONFIG_ERROR.rstrip('.')}. The file was left untouched; "
+            f"using built-in defaults and not saving.{note}",
+            file=sys.stderr,
+        )
+
+
 def load_config() -> dict[str, Any]:
-    if CFG_PATH.exists():
-        data = load_json_safe(CFG_PATH)
-        if data:
-            return data
-    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CFG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
-    return dict(DEFAULT_CONFIG)
+    state, data, blob, error = _read_config_file(CFG_PATH)
+    if state == "ok" and data is not None:
+        return data if data else json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if state == "missing":
+        # Defaults are only ever written when no config file exists at all.
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+        return cfg
+    _note_config_failure(state, blob, error)
+    return cfg
 
 
-def save_config(cfg: dict[str, Any]) -> None:
+def save_config(cfg: dict[str, Any]) -> bool:
+    """Atomically write the config. Refuses (returns False) while the file on disk is unreadable."""
+    if _CONFIG_ERROR is not None:
+        return False
     CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CFG_PATH.parent / f"config.json.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    tmp.replace(CFG_PATH)
+    state, _, blob, error = _read_config_file(CFG_PATH)
+    if state in ("invalid", "io_error"):
+        _note_config_failure(state, blob, error)
+        return False
+    if state == "ok" and blob is not None:
+        # One-deep backup of the last readable file before it is replaced.
+        try:
+            bak_tmp = CFG_PATH.parent / f"{CFG_PATH.name}.bak.{os.getpid()}.tmp"
+            bak_tmp.write_bytes(blob)
+            bak_tmp.replace(CFG_PATH.parent / f"{CFG_PATH.name}.bak")
+        except OSError:
+            pass
+    tmp = CFG_PATH.parent / f"{CFG_PATH.name}.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(CFG_PATH)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def resolve_local_name(cfg: dict[str, Any]) -> str:

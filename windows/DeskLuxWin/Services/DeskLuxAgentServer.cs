@@ -222,6 +222,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             follow_laptop_keys = cfg.FollowLaptopKeys,
             sync_peer = cfg.SyncPeer,
             primary_source = cfg.PrimarySource,
+            config_valid = DeskLuxConfig.LastLoadStatus.Valid,
             swift = new
             {
                 owner = _vm?.SwiftOwner ?? "unknown",
@@ -776,6 +777,27 @@ public sealed class DeskLuxAgentServer : IDisposable
     // -----------------------------------------------------------------------
 
     public async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args)
+    {
+        int refusedBefore = DeskLuxConfig.RefusedSaveCount;
+        var result = await DispatchToolAsync(name, args).ConfigureAwait(false);
+        if (result.Ok && DeskLuxConfig.RefusedSaveCount != refusedBefore)
+        {
+            // The tool ran, but config.json is unreadable so its changes could not be persisted.
+            var status = DeskLuxConfig.LastLoadStatus;
+            return (false, new
+            {
+                ok = false,
+                error = "config_unreadable",
+                detail = status.Error ?? "config file cannot be read",
+                config_path = DeskLuxConfig.ConfigPath,
+                corrupt_copy = status.CorruptCopyPath,
+                hint = "Fix the JSON in the config file (or restore the .bak / .corrupt-* copy). Settings were not saved."
+            });
+        }
+        return result;
+    }
+
+    private async Task<(bool Ok, object Payload)> DispatchToolAsync(string name, JsonObject args)
     {
         switch (name)
         {
@@ -1614,6 +1636,9 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (!wmi.HasValue) issues.Add("WMI internal laptop brightness interface unavailable (normal on desktop PCs without internal eDP panel).");
         if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
         if (!displayOffExists) issues.Add("display-off.exe not installed at ~/.local/bin/display-off.exe (run windows/build.ps1 -BuildDisplayOff).");
+        var cfgStatus = DeskLuxConfig.LastLoadStatus;
+        if (!cfgStatus.Valid)
+            issues.Add($"Config file is unreadable ({cfgStatus.Error}); running on the last good settings and refusing to save until it is fixed.");
 
         return (true, new
         {
@@ -1621,7 +1646,14 @@ public sealed class DeskLuxAgentServer : IDisposable
             platform = "windows",
             version = ServerVersion,
             local_host = _coord.LocalHostName,
-            config = new { path = DeskLuxConfig.ConfigPath, exists = File.Exists(DeskLuxConfig.ConfigPath), valid = true },
+            config = new
+            {
+                path = DeskLuxConfig.ConfigPath,
+                exists = File.Exists(DeskLuxConfig.ConfigPath),
+                valid = cfgStatus.Valid,
+                error = cfgStatus.Error,
+                corrupt_copy = cfgStatus.CorruptCopyPath
+            },
             agent_server = new { running = IsRunning, port = Port, mcp_enabled = cfg.AgentMcpEnabled, loopback_only = !cfg.AgentAllowRemote },
             displays = new
             {
@@ -1674,6 +1706,8 @@ public sealed class DeskLuxAgentServer : IDisposable
             follow_laptop_keys = st.FollowLaptopKeys,
             sync_peer = st.SyncPeer,
             primary_source = st.PrimarySource,
+            config_valid = DeskLuxConfig.LastLoadStatus.Valid,
+            config_error = DeskLuxConfig.LastLoadStatus.Error,
             swift_owner = st.SwiftOwner,
             displays = new
             {

@@ -92,6 +92,10 @@ final class DeskLuxViewModel: ObservableObject {
         self.retinaBadge = "\(self.config.resolveLocalHostName()) · BetterDisplay"
         applyConfigToLocalFields(config)
         refreshCurveSummary()
+        if config.loadError != nil {
+            configErrorShown = true
+            statusMessage = Self.configUnreadableStatus
+        }
 
         self.configWatcher = ConfigDirectoryWatcher { [weak self] in
             Task { @MainActor in
@@ -355,7 +359,13 @@ final class DeskLuxViewModel: ObservableObject {
         }
 
         refreshCurveSummary()
-        if abs(fresh.targetNits - oldTarget) >= 0.5 {
+        if fresh.loadError != nil {
+            configErrorShown = true
+            statusMessage = Self.configUnreadableStatus
+        } else if configErrorShown {
+            configErrorShown = false
+            statusMessage = "config.json is readable again · settings reloaded"
+        } else if abs(fresh.targetNits - oldTarget) >= 0.5 {
             statusMessage = "Synced externally → \(Int(fresh.targetNits.rounded())) nits"
         }
         onMenuBarNeedsUpdate?()
@@ -372,9 +382,15 @@ final class DeskLuxViewModel: ObservableObject {
         legionTrimOffset = cfg.displays.legion.trimOffset
     }
 
+    private var configErrorShown = false
+    private static let configUnreadableStatus = "config.json unreadable · using last good settings · changes are not saved until it is fixed"
+
     private func saveConfigLocally() {
         configWatcher?.markSelfWrite()
-        config.save()
+        if config.save() { return }
+        let unreadable = !DeskLuxConfig.lastLoadStatus.valid
+        configErrorShown = unreadable
+        statusMessage = unreadable ? Self.configUnreadableStatus : "Settings could not be saved to config.json"
     }
 
     // MARK: - User Interactions (Sliders, Presets, Steps, Toggles)

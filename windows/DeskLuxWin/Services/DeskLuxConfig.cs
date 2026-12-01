@@ -98,6 +98,9 @@ public sealed class ScheduleConfig
     };
 }
 
+/// <summary>Result of the most recent attempt to read config.json in this process.</summary>
+public sealed record ConfigLoadStatus(bool Valid, string? Error, string? CorruptCopyPath);
+
 public sealed class DeskLuxConfig
 {
     public int Version { get; set; } = 1;
@@ -181,27 +184,194 @@ public sealed class DeskLuxConfig
         }
     }
 
-    public static DeskLuxConfig Load()
+    // --- Config file integrity ---------------------------------------------
+    // A config.json that exists but cannot be read or parsed is never overwritten.
+    // It is copied once to "config.json.corrupt-<timestamp>", the process keeps
+    // running on the last config it loaded successfully (or on in-memory defaults
+    // when it has none), Save() is refused until the file is fixed, and the error
+    // is exposed through LoadError / LastLoadStatus for the UI and diagnostics.
+
+    private enum ReadState { Missing, Ok, IoError, Invalid }
+
+    private readonly record struct ReadResult(ReadState State, DeskLuxConfig? Config, byte[]? Raw, string Error);
+
+    private const int ReadAttempts = 3;
+    private const int ReadRetryMs = 60;
+    private const int MaxCorruptCopies = 10;
+
+    private static readonly object StateLock = new();
+    private static readonly object SaveLock = new();
+    private static byte[]? _lastGoodRaw;
+    private static ConfigLoadStatus _lastStatus = new(true, null, null);
+    private static (DateTime WriteUtc, long Length)? _failedSignature;
+    private static int _refusedSaves;
+
+    /// <summary>Set when this instance is a stand-in for a config.json that could not be read. Such an instance is never saved.</summary>
+    [JsonIgnore]
+    public string? LoadError { get; private set; }
+
+    public static ConfigLoadStatus LastLoadStatus
+    {
+        get { lock (StateLock) return _lastStatus; }
+    }
+
+    /// <summary>Number of Save() calls refused in this process because config.json was unreadable.</summary>
+    public static int RefusedSaveCount => Volatile.Read(ref _refusedSaves);
+
+    private static (DateTime, long)? FileSignature(string path)
     {
         try
         {
-            if (File.Exists(ConfigPath))
+            var fi = new FileInfo(path);
+            return fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : null;
+        }
+        catch { return null; }
+    }
+
+    private static ReadResult TryReadFile(string path)
+    {
+        ReadState state = ReadState.IoError;
+        byte[]? raw = null;
+        string error = "";
+
+        // A file already judged unreadable and unchanged since then is not re-polled with retries.
+        (DateTime, long)? knownBad;
+        lock (StateLock) knownBad = _failedSignature;
+        int attempts = knownBad != null && knownBad == FileSignature(path) ? 1 : ReadAttempts;
+
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(ReadRetryMs);
+            try
             {
-                string raw = File.ReadAllText(ConfigPath);
-                var cfg = JsonSerializer.Deserialize<DeskLuxConfig>(raw, JsonOpts);
-                if (cfg != null)
-                {
-                    cfg.EnsureValid();
-                    return cfg;
-                }
+                raw = File.ReadAllBytes(path);
+            }
+            catch (FileNotFoundException) { return new ReadResult(ReadState.Missing, null, null, ""); }
+            catch (DirectoryNotFoundException) { return new ReadResult(ReadState.Missing, null, null, ""); }
+            catch (Exception ex)
+            {
+                // Typically a sharing violation while another process is mid-save: retry.
+                state = ReadState.IoError;
+                raw = null;
+                error = $"cannot read {Path.GetFileName(path)}: {ex.Message}";
+                continue;
+            }
+
+            try
+            {
+                ReadOnlySpan<byte> utf8 = raw;
+                if (utf8.Length >= 3 && utf8[0] == 0xEF && utf8[1] == 0xBB && utf8[2] == 0xBF) utf8 = utf8[3..];
+                var cfg = JsonSerializer.Deserialize<DeskLuxConfig>(utf8, JsonOpts)
+                          ?? throw new JsonException("top-level JSON value must be an object");
+                cfg.EnsureValid();
+                return new ReadResult(ReadState.Ok, cfg, raw, "");
+            }
+            catch (Exception ex)
+            {
+                state = ReadState.Invalid;
+                error = $"{Path.GetFileName(path)} is not a valid DeskLux config: {ex.Message}";
             }
         }
-        catch { }
+        return new ReadResult(state, null, raw, error);
+    }
 
-        var def = new DeskLuxConfig();
-        def.EnsureValid();
-        def.Save();
-        return def;
+    /// <summary>Keeps a copy of an unparsable config as "name.corrupt-timestamp" (once per distinct content).</summary>
+    private static string? QuarantineCorruptCopy(string path, byte[] raw)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(path) ?? ConfigDir;
+            string name = Path.GetFileName(path);
+            var existing = Directory.GetFiles(dir, name + ".corrupt-*").OrderBy(f => f, StringComparer.Ordinal).ToList();
+            foreach (string prev in existing)
+            {
+                try
+                {
+                    if (new FileInfo(prev).Length == raw.Length && File.ReadAllBytes(prev).AsSpan().SequenceEqual(raw))
+                        return prev;
+                }
+                catch { }
+            }
+
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string dest = Path.Combine(dir, $"{name}.corrupt-{stamp}");
+            for (int n = 2; File.Exists(dest); n++)
+                dest = Path.Combine(dir, $"{name}.corrupt-{stamp}-{n}");
+            File.WriteAllBytes(dest, raw);
+
+            for (int i = 0; i < existing.Count + 1 - MaxCorruptCopies; i++)
+            {
+                try { File.Delete(existing[i]); } catch { }
+            }
+            return dest;
+        }
+        catch { return null; }
+    }
+
+    private static ConfigLoadStatus RecordFailure(string path, ReadResult r)
+    {
+        string? copy = r.State == ReadState.Invalid && r.Raw != null ? QuarantineCorruptCopy(path, r.Raw) : null;
+        var status = new ConfigLoadStatus(false, string.IsNullOrEmpty(r.Error) ? $"cannot read {Path.GetFileName(path)}" : r.Error, copy);
+        lock (StateLock)
+        {
+            _lastStatus = status;
+            _failedSignature = r.State == ReadState.Invalid ? FileSignature(path) : null;
+        }
+        return status;
+    }
+
+    private static void RecordSuccess(byte[] raw)
+    {
+        lock (StateLock)
+        {
+            _lastGoodRaw = raw;
+            _lastStatus = new ConfigLoadStatus(true, null, null);
+            _failedSignature = null;
+        }
+    }
+
+    public static DeskLuxConfig Load()
+    {
+        string path = ConfigPath;
+        var r = TryReadFile(path);
+        if (r.State == ReadState.Ok && r.Config != null && r.Raw != null)
+        {
+            RecordSuccess(r.Raw);
+            return r.Config;
+        }
+
+        if (r.State == ReadState.Missing)
+        {
+            // Defaults are only ever written when no config file exists at all.
+            lock (StateLock)
+            {
+                _lastStatus = new ConfigLoadStatus(true, null, null);
+                _failedSignature = null;
+            }
+            var def = new DeskLuxConfig();
+            def.EnsureValid();
+            def.Save();
+            return def;
+        }
+
+        var status = RecordFailure(path, r);
+        DeskLuxConfig? fallback = null;
+        byte[]? lastGood;
+        lock (StateLock) lastGood = _lastGoodRaw;
+        if (lastGood != null)
+        {
+            try
+            {
+                ReadOnlySpan<byte> utf8 = lastGood;
+                if (utf8.Length >= 3 && utf8[0] == 0xEF && utf8[1] == 0xBB && utf8[2] == 0xBF) utf8 = utf8[3..];
+                fallback = JsonSerializer.Deserialize<DeskLuxConfig>(utf8, JsonOpts);
+            }
+            catch { }
+        }
+        fallback ??= new DeskLuxConfig();
+        fallback.EnsureValid();
+        fallback.LoadError = status.Error;
+        return fallback;
     }
 
     public static readonly (string Key, string Label)[] OrderedPresetKeys =
@@ -414,19 +584,63 @@ public sealed class DeskLuxConfig
         return JsonSerializer.Serialize(clone, JsonOpts);
     }
 
-    public void Save()
+    /// <summary>
+    /// Atomically writes this config. Returns false, leaving the file untouched, when the write fails,
+    /// when this instance stands in for an unreadable file (<see cref="LoadError"/>), or when the file
+    /// currently on disk cannot be read or parsed. The previous readable file is kept as config.json.bak.
+    /// </summary>
+    public bool Save()
     {
-        string? tmp = null;
-        try
+        if (LoadError != null)
         {
-            Directory.CreateDirectory(ConfigDir);
-            tmp = Path.Combine(ConfigDir, $"config.json.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
-            File.WriteAllText(tmp, ToJson());
-            File.Move(tmp, ConfigPath, overwrite: true);
+            Interlocked.Increment(ref _refusedSaves);
+            return false;
         }
-        catch
+
+        string? tmp = null;
+        lock (SaveLock)
         {
-            if (tmp != null) { try { File.Delete(tmp); } catch { } }
+            try
+            {
+                string path = ConfigPath;
+                string dir = Path.GetDirectoryName(path) is { Length: > 0 } d ? d : ConfigDir;
+                string name = Path.GetFileName(path);
+                Directory.CreateDirectory(dir);
+
+                var existing = TryReadFile(path);
+                if (existing.State is ReadState.Invalid or ReadState.IoError)
+                {
+                    RecordFailure(path, existing);
+                    Interlocked.Increment(ref _refusedSaves);
+                    return false;
+                }
+                if (existing.State == ReadState.Ok && existing.Raw != null)
+                {
+                    // One-deep backup of the last readable file before it is replaced.
+                    string bakTmp = Path.Combine(dir, $"{name}.bak.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+                    try
+                    {
+                        File.WriteAllBytes(bakTmp, existing.Raw);
+                        File.Move(bakTmp, Path.Combine(dir, name + ".bak"), overwrite: true);
+                    }
+                    catch
+                    {
+                        try { File.Delete(bakTmp); } catch { }
+                    }
+                }
+
+                byte[] data = System.Text.Encoding.UTF8.GetBytes(ToJson());
+                tmp = Path.Combine(dir, $"{name}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+                File.WriteAllBytes(tmp, data);
+                File.Move(tmp, path, overwrite: true);
+                RecordSuccess(data);
+                return true;
+            }
+            catch
+            {
+                if (tmp != null) { try { File.Delete(tmp); } catch { } }
+                return false;
+            }
         }
     }
 

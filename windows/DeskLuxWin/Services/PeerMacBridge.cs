@@ -336,6 +336,9 @@ public sealed class PeerMacBridge
     public async Task<(bool Ok, string Detail)> PushConfigToMacAsync(string configJson, CancellationToken ct = default)
     {
         if (!IsConfigured) return (false, "Peer mesh credentials missing");
+        // Never replace the peer's config with settings that did not come from a readable local file.
+        var loadStatus = DeskLuxConfig.LastLoadStatus;
+        if (!loadStatus.Valid) return (false, $"local config unreadable, not pushed ({loadStatus.Error})");
         string peerLabel = PeerName;
         string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(configJson));
         string cmd =
