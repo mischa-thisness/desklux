@@ -51,8 +51,9 @@
       "default": ""
     },
     "peerUrl": {
-      "description": "Legacy single-peer mesh URL; prefer 'peers'.",
+      "description": "Legacy single-peer mesh URL (https only); prefer 'peers'. The mesh token is only sent to it when its origin is trusted, see SECURITY.md.",
       "type": "string",
+      "pattern": "^(https://.+)?$",
       "default": ""
     },
     "peers": {
@@ -65,7 +66,7 @@
         "properties": {
           "name": { "type": "string", "default": "" },
           "os": { "type": "string", "enum": ["", "macos", "darwin", "windows", "linux"], "default": "" },
-          "url": { "type": "string", "default": "" },
+          "url": { "description": "https://host[:port] of the peer's mesh endpoint. The mesh token is only sent to it when its origin is trusted, see SECURITY.md.", "type": "string", "pattern": "^(https://.+)?$", "default": "" },
           "tailscaleIp": { "type": "string", "default": "" },
           "enabled": { "type": "boolean", "default": true }
         }

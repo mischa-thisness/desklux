@@ -250,6 +250,8 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
    }
    ```
    Peer endpoints can also be auto-discovered from `~/.config/antigravity-mesh/peers.json` or overridden via `DESKLUX_PEER_URL`, `DESKLUX_PEER_NAME`, and `DESKLUX_LOCAL_NAME`.
+
+   Peer URLs must be `https://`. The mesh token is only sent to origins listed in the mesh's `peers.json`, in `DESKLUX_PEER_URL` / `DESKLUX_MESH_TRUSTED_ORIGINS`, or in `~/.config/antigravity-mesh/desklux-trusted-origins.txt` (one `https://host:port` per line). If your peer URL lives only in DeskLux's `config.json`, add its origin to that file once on each machine, otherwise sync reports "Peer URL origin is not trusted for the mesh token". Details in [SECURITY.md](SECURITY.md).
 2. **Optional Sonos Mute on Desk-Off (`sonosIp`):** `desk-off` automatically resolves your Sonos speaker IP from `sonosIp` in `config.json`, `DESKLUX_SONOS_IP`, or `~/.config/sonos-beam/config.json`.
 3. **AI Agent & MCP Guardrails:**
    - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp`, `/api/v1/*` and the stdio MCP servers' standalone mode. If `config.json` cannot be read and the process has no earlier good copy, agent control is treated as disabled until the file is fixed.
@@ -266,6 +268,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 - **Zero Cloud:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer mesh, and MCP/REST/SSE traffic remains strictly local or on your private Tailscale mesh.
 - **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth & Secret Redaction:** Bearer tokens are checked in constant time and automatically redacted (`***REDACTED***`) in `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")`.
+- **Mesh Token Bound to Trusted Origins:** The peer-mesh token is only sent over `https://` to origins listed outside the agent-writable config, so changing a peer URL through the API cannot redirect it.
 - See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy.
 
 ---

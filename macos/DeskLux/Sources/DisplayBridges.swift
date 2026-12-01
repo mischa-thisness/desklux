@@ -268,9 +268,127 @@ private struct PeerExecResponse: Decodable {
     let returncode: Int?
 }
 
+/// Binds the peer-mesh bearer token to origins the agent API cannot change.
+/// The token authorises remote command execution on the other workstation, while peer URLs in
+/// config.json can be edited through the MCP/REST API. The token is therefore only attached to
+/// https origins listed in DESKLUX_PEER_URL, DESKLUX_MESH_TRUSTED_ORIGINS, the mesh's own
+/// peers.json, or desklux-trusted-origins.txt next to the token file. Never logs the token.
+enum MeshTokenGuard {
+    static let trustedOriginsFileName = "desklux-trusted-origins.txt"
+    static let untrustedHint =
+        "The mesh token is only sent to https origins listed in ~/.config/antigravity-mesh/peers.json, " +
+        "~/.config/antigravity-mesh/desklux-trusted-origins.txt (one origin per line), " +
+        "DESKLUX_PEER_URL or DESKLUX_MESH_TRUSTED_ORIGINS. Add this peer's origin there by hand to enable sync."
+    static let untrustedDetail = "Peer URL origin is not trusted for the mesh token (see SECURITY.md)"
+
+    private static var meshDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/antigravity-mesh")
+    }
+
+    /// Normalised "https://host:port" of a URL string, or nil when it is not a plain https URL.
+    static func httpsOrigin(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
+        return httpsOrigin(of: url)
+    }
+
+    static func httpsOrigin(of url: URL) -> String? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              comps.scheme?.lowercased() == "https",
+              comps.user == nil, comps.password == nil,
+              var host = comps.host?.lowercased() else { return nil }
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty else { return nil }
+        return "https://\(host):\(comps.port ?? 443)"
+    }
+
+    /// Returns nil when the URL is acceptable as a peer URL, otherwise an error code.
+    static func validatePeerURL(_ raw: String) -> String? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.lowercased().hasPrefix("https://") else { return "invalid_url_scheme" }
+        guard httpsOrigin(clean) != nil, let comps = URLComponents(string: clean) else { return "invalid_url" }
+        if comps.query != nil || comps.fragment != nil { return "invalid_url" }
+        let forbidden = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        if clean.unicodeScalars.contains(where: { forbidden.contains($0) }) { return "invalid_url" }
+        return nil
+    }
+
+    static func loadTrustedOrigins() -> Set<String> {
+        let env = ProcessInfo.processInfo.environment
+        var candidates: [String] = []
+        if let peerUrl = env["DESKLUX_PEER_URL"] { candidates.append(peerUrl) }
+        if let list = env["DESKLUX_MESH_TRUSTED_ORIGINS"] {
+            candidates.append(contentsOf: list.components(separatedBy: CharacterSet(charactersIn: ", \t\r\n")))
+        }
+
+        if let data = try? Data(contentsOf: meshDir.appendingPathComponent("peers.json")),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let peersMap = root["peers"] as? [String: Any] {
+            for value in peersMap.values {
+                if let obj = value as? [String: Any], let u = obj["url"] as? String {
+                    candidates.append(u)
+                }
+            }
+        }
+
+        if let text = try? String(contentsOf: meshDir.appendingPathComponent(trustedOriginsFileName), encoding: .utf8) {
+            for rawLine in text.components(separatedBy: .newlines) {
+                let beforeComment = rawLine.components(separatedBy: "#").first ?? ""
+                let line = beforeComment.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty { candidates.append(line) }
+            }
+        }
+
+        var origins = Set<String>()
+        for candidate in candidates {
+            if let origin = httpsOrigin(candidate) { origins.insert(origin) }
+        }
+        return origins
+    }
+
+    static func isTrusted(_ raw: String?) -> Bool {
+        guard let origin = httpsOrigin(raw) else { return false }
+        return loadTrustedOrigins().contains(origin)
+    }
+
+    /// Reads the mesh token (environment first, then the token file). Nil when absent.
+    static func loadToken() -> String? {
+        if let envTok = ProcessInfo.processInfo.environment["DESKLUX_MESH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envTok.isEmpty {
+            return envTok
+        }
+        let raw = (try? String(contentsOf: meshDir.appendingPathComponent("token"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, !raw.isEmpty { return raw }
+        return nil
+    }
+
+    /// The mesh token if, and only if, the request URL points at a trusted https origin; otherwise nil.
+    static func token(for url: URL) -> String? {
+        guard let origin = httpsOrigin(of: url), loadTrustedOrigins().contains(origin) else { return nil }
+        return loadToken()
+    }
+}
+
+/// Peer requests never follow redirects, so an authenticated request cannot be bounced to another host.
+final class PeerNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Keep-alive HTTPS client for the Windows Peer Mesh host (:8443/v1/exec -> DeskLuxWin.exe).
 /// Resolves peer endpoint dynamically from ~/.config/desk-brightness/config.json &
 /// ~/.config/antigravity-mesh/peers.json + token; NEVER logs or prints bearer tokens.
+/// The mesh token is only held and sent when the resolved peer URL is a trusted https origin
+/// (see MeshTokenGuard); a peer URL set through the agent API alone never receives it.
 final class PeerLegionBridge: Sendable {
     private static let legionExe = #""%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe""#
     private static let validDisplays: Set<String> = ["swift", "retina", "legion"]
@@ -281,6 +399,8 @@ final class PeerLegionBridge: Sendable {
     private nonisolated(unsafe) var peerName: String = "win-peer"
     private nonisolated(unsafe) var peerURL: String?
     private nonisolated(unsafe) var bearerToken: String?
+    private nonisolated(unsafe) var trustedOrigin: String?
+    private nonisolated(unsafe) var tokenWithheldFlag: Bool = false
     private nonisolated(unsafe) var offlineCooldownUntil: Date = .distantPast
 
     init(config: DeskLuxConfig? = nil) {
@@ -290,7 +410,7 @@ final class PeerLegionBridge: Sendable {
         cfg.httpMaximumConnectionsPerHost = 4
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.urlCache = nil
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: PeerNoRedirectDelegate(), delegateQueue: nil)
         reloadCredentials(config: config)
     }
 
@@ -306,26 +426,28 @@ final class PeerLegionBridge: Sendable {
         let effectiveCfg = config ?? DeskLuxConfig.load()
         let resolved = effectiveCfg.resolveWindowsPeerEndpoint()
 
-        var loadedToken: String?
-        if let envTok = ProcessInfo.processInfo.environment["DESKLUX_MESH_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !envTok.isEmpty {
-            loadedToken = envTok
-        } else {
-            let tokenURL = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/antigravity-mesh/token")
-            let raw = (try? String(contentsOf: tokenURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let raw, !raw.isEmpty { loadedToken = raw }
-        }
+        // The token is kept in memory only when the resolved peer URL is a trusted https origin.
+        let origin = MeshTokenGuard.httpsOrigin(resolved.url)
+        var trusted = false
+        if let origin { trusted = MeshTokenGuard.loadTrustedOrigins().contains(origin) }
+        let loadedToken: String? = trusted ? MeshTokenGuard.loadToken() : nil
 
         lock.lock()
         peerName = resolved.name.isEmpty ? "win-peer" : resolved.name
         peerURL = resolved.url
         bearerToken = loadedToken
+        trustedOrigin = trusted ? origin : nil
+        tokenWithheldFlag = resolved.url != nil && !trusted
         lock.unlock()
     }
 
     var isConfigured: Bool {
         lock.withLock { peerURL != nil && bearerToken != nil }
+    }
+
+    /// True when a peer URL is configured but its origin is not trusted for the mesh token.
+    var tokenWithheld: Bool {
+        lock.withLock { tokenWithheldFlag }
     }
 
     func clearOfflineCooldown() {
@@ -348,15 +470,19 @@ final class PeerLegionBridge: Sendable {
 
     func ping(overrideURL: String? = nil) async -> (online: Bool, latencyMs: Int, detail: String) {
         let t0 = Date()
-        let (pName, base, token) = snapshotCredentials()
+        let (pName, base, _, _) = snapshotCredentials()
         let targetBase = overrideURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t")) ?? base
         guard let targetBase, !targetBase.isEmpty, let url = URL(string: "\(targetBase)/health") else {
             return (false, 0, "\(pName) URL not configured")
         }
+        guard MeshTokenGuard.httpsOrigin(of: url) != nil else {
+            return (false, 0, "peer URL must be https")
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 2.5
-        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        // Authorization is attached only for trusted origins; any other peer gets a plain health probe.
+        if let token = MeshTokenGuard.token(for: url) { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         do {
             let (_, resp) = try await session.data(for: req)
             let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
@@ -524,8 +650,8 @@ final class PeerLegionBridge: Sendable {
         return (res.ok, res.ok ? "Peer patch → \(safeMode)" : res.error)
     }
 
-    private func snapshotCredentials() -> (String, String?, String?) {
-        lock.withLock { (peerName, peerURL, bearerToken) }
+    private func snapshotCredentials() -> (String, String?, String?, String?) {
+        lock.withLock { (peerName, peerURL, bearerToken, trustedOrigin) }
     }
 
     private func execOnLegion(
@@ -533,10 +659,14 @@ final class PeerLegionBridge: Sendable {
         shell: String,
         timeoutSec: Int
     ) async -> (ok: Bool, stdout: String, error: String) {
-        let (_, base, token) = snapshotCredentials()
+        let (_, base, token, trusted) = snapshotCredentials()
 
         guard let base, let token, let url = URL(string: "\(base)/v1/exec") else {
-            return (false, "", "Mesh credentials missing")
+            return (false, "", tokenWithheld ? MeshTokenGuard.untrustedDetail : "Mesh credentials missing")
+        }
+        // Last check on the exact URL being requested: the token never leaves for any other origin.
+        guard let trusted, MeshTokenGuard.httpsOrigin(of: url) == trusted else {
+            return (false, "", MeshTokenGuard.untrustedDetail)
         }
 
         var req = URLRequest(url: url)

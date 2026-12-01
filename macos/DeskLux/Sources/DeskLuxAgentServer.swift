@@ -1062,7 +1062,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return (true, [
                 "ok": true,
                 "local_host": cfg.resolveLocalHostName(),
-                "active_peer": ["name": resolved.name, "url": resolved.url ?? "", "configured": coordinator.legionBridge.isConfigured],
+                "active_peer": ["name": resolved.name, "url": resolved.url ?? "", "configured": coordinator.legionBridge.isConfigured, "mesh_token_trusted": MeshTokenGuard.isTrusted(resolved.url)],
                 "configured_peers": peersList,
             ])
         }
@@ -1083,8 +1083,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             guard !name.isEmpty, !url.isEmpty else {
                 return (false, ["ok": false, "error": "missing_name_or_url"])
             }
-            guard url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://") else {
-                return (false, ["ok": false, "error": "invalid_url_scheme"])
+            if let urlError = MeshTokenGuard.validatePeerURL(url) {
+                return (false, ["ok": false, "error": urlError, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."])
             }
             if let idx = cfg.peers.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) {
                 cfg.peers[idx].os = os
@@ -1097,7 +1097,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             cfg.save()
             coordinator.legionBridge.reloadCredentials(config: cfg)
             notifyMutated()
-            return (true, ["ok": true, "action": "upsert", "name": name, "os": os, "url": url, "enabled": enabled])
+            let meshTokenTrusted = MeshTokenGuard.isTrusted(url)
+            var upsertResult: [String: Any] = ["ok": true, "action": "upsert", "name": name, "os": os, "url": url, "enabled": enabled, "mesh_token_trusted": meshTokenTrusted]
+            if !meshTokenTrusted { upsertResult["hint"] = MeshTokenGuard.untrustedHint }
+            return (true, upsertResult)
         }
 
         if action == "remove" {
@@ -1308,7 +1311,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
         var issues: [String] = []
         if !mac.betterDisplayReachable { issues.append("BetterDisplay local HTTP server (:55777) is unreachable.") }
-        if !coordinator.legionBridge.isConfigured { issues.append("Windows peer mesh endpoint or token not configured (local-only mode).") }
+        if coordinator.legionBridge.tokenWithheld {
+            issues.append("Peer URL origin is not trusted for the mesh token, so peer sync is off. " + MeshTokenGuard.untrustedHint)
+        } else if !coordinator.legionBridge.isConfigured {
+            issues.append("Windows peer mesh endpoint or token not configured (local-only mode).")
+        }
         if !displayOffKbd { issues.append("display-off-kbd helper not installed at ~/.local/bin/display-off-kbd.") }
         if cfg.isNewerSchema {
             issues.append("config.json has schema version \(cfg.version), newer than this program understands (\(DeskLuxConfig.currentSchemaVersion)); unknown settings are kept but ignored. Update DeskLux.")
@@ -1404,6 +1411,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "peer": [
                 "name": report.peerHost,
                 "configured": coordinator.legionBridge.isConfigured,
+                "mesh_token_trusted": coordinator.legionBridge.isConfigured && !coordinator.legionBridge.tokenWithheld,
                 "online": report.legion.online,
                 "rtt_ms": report.legion.latencyMs,
                 "error": report.legion.error as Any,
@@ -1622,7 +1630,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "push_to_peer": ["type": "boolean"],
                 ], required: ["action"]),
         toolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
-                "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+                "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
                 [
                     "action": ["type": "string", "enum": ["list", "ping", "upsert", "remove"]],
                     "name": ["type": "string"],

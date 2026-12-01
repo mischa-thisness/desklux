@@ -21,6 +21,14 @@ DeskLux is designed to operate with **zero cloud dependencies**. All display lum
    - `"agentAllowDisplayPower"` (default `true`) gates `displays_off_awake` / `desk_off` / `displays_wake`, while `"agentAllowLock"` defaults strictly to `false` so agents cannot lock workstations unless explicitly opted in.
 5. **Externalized Runtime Secrets & Zero-PII Configs:**
    - Peer mesh credentials (`~/.config/antigravity-mesh/token`), hostnames, Tailscale FQDNs, and Sonos LAN IPs live strictly outside the repository in `~/.config/desk-brightness/config.json` (or environment variables).
+6. **Mesh Token Bound to Trusted Origins:**
+   - The peer-mesh token (`~/.config/antigravity-mesh/token` or `DESKLUX_MESH_TOKEN`) authorises command execution on the other workstation, and `peers[].url` / `peerUrl` in `config.json` can be changed through the agent API (`desklux_peers`). The apps, `mcp/desklux_mcp.py` and the `desk-off` / `desk-brightness` scripts therefore send the token only to an `https://` origin (scheme, host and port) that is listed somewhere the agent API cannot write:
+     - a peer `url` in the mesh's own `~/.config/antigravity-mesh/peers.json`,
+     - a line in `~/.config/antigravity-mesh/desklux-trusted-origins.txt` (one origin per line, `#` starts a comment), for example `https://studio-mac.example.ts.net:8443`,
+     - the `DESKLUX_PEER_URL` or `DESKLUX_MESH_TRUSTED_ORIGINS` (comma or space separated) environment variables.
+   - A peer whose origin is not on that list is still stored and can be pinged, but the ping is a plain health probe without an `Authorization` header and sync to it is refused with "Peer URL origin is not trusted for the mesh token". `desklux_peers` and `desklux_status` report this as `mesh_token_trusted: false`.
+   - `http://` peer URLs, URLs with embedded credentials, a query or a fragment are rejected by `desklux_peers upsert`; an `http://` URL already present in a hand-edited config is never contacted. Peer requests do not follow HTTP redirects.
+   - If the agent API was ever reachable by software you do not trust while running a version before this change, rotate the mesh token on both machines.
 
 ## Reporting a Vulnerability
 

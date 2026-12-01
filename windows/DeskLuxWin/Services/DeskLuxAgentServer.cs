@@ -1319,7 +1319,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 ok = true,
                 local_host = _coord.LocalHostName,
-                active_peer = new { name = activeName, url = activeUrl ?? "", configured = _coord.MacBridge.IsConfigured },
+                active_peer = new { name = activeName, url = activeUrl ?? "", configured = _coord.MacBridge.IsConfigured, mesh_token_trusted = MeshTokenGuard.IsTrusted(activeUrl) },
                 configured_peers = _coord.Config.Peers
             });
         }
@@ -1354,8 +1354,9 @@ public sealed class DeskLuxAgentServer : IDisposable
 
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
                 return (false, new { ok = false, error = "missing_name_or_url" });
-            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                return (false, new { ok = false, error = "invalid_url_scheme" });
+            string? urlError = MeshTokenGuard.ValidatePeerUrl(url);
+            if (urlError != null)
+                return (false, new { ok = false, error = urlError, hint = "Peer URLs must be https://host[:port] without credentials, query or fragment." });
 
             var existing = _coord.Config.Peers.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
@@ -1379,7 +1380,19 @@ public sealed class DeskLuxAgentServer : IDisposable
             _coord.Config.Save();
             _coord.MacBridge.ReloadMeshCredentials(_coord.Config);
             NotifyStateMutated();
-            return (true, new { ok = true, action = "upsert", name, os, url, enabled, peers = _coord.Config.Peers });
+            bool meshTokenTrusted = MeshTokenGuard.IsTrusted(url);
+            return (true, new
+            {
+                ok = true,
+                action = "upsert",
+                name,
+                os,
+                url,
+                enabled,
+                peers = _coord.Config.Peers,
+                mesh_token_trusted = meshTokenTrusted,
+                hint = meshTokenTrusted ? null : MeshTokenGuard.UntrustedHint
+            });
         }
 
         if (action == "remove")
@@ -1655,7 +1668,8 @@ public sealed class DeskLuxAgentServer : IDisposable
         var issues = new List<string>();
         if (localSnap.All.Count == 0) issues.Add("No active Win32 CCD displays enumerated.");
         if (!wmi.HasValue) issues.Add("WMI internal laptop brightness interface unavailable (normal on desktop PCs without internal eDP panel).");
-        if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
+        if (_coord.MacBridge.TokenWithheld) issues.Add("Peer URL origin is not trusted for the mesh token, so peer sync is off. " + MeshTokenGuard.UntrustedHint);
+        else if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
         if (!displayOffExists) issues.Add("display-off.exe not installed at ~/.local/bin/display-off.exe (run windows/build.ps1 -BuildDisplayOff).");
         if (cfg.IsNewerSchema)
             issues.Add($"config.json has schema version {cfg.Version}, newer than this program understands ({DeskLuxConfig.CurrentSchemaVersion}); unknown settings are kept but ignored. Update DeskLux.");
@@ -1781,6 +1795,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 name = st.PeerHost,
                 configured = _coord.MacBridge.IsConfigured,
+                mesh_token_trusted = !_coord.MacBridge.TokenWithheld && _coord.MacBridge.IsConfigured,
                 online = st.Mac.Online,
                 rtt_ms = st.Mac.LatencyMs,
                 error = st.Mac.Error
@@ -1958,7 +1973,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }, required: new[] { "action" }),
 
         ToolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
-            "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+            "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "ping", "upsert", "remove") },

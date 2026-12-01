@@ -76,6 +76,73 @@ def resolve_local_name() -> str:
     return socket.gethostname().lower()
 
 
+# ── Mesh token origin binding ────────────────────────────────────────────────────
+# The mesh token authorises remote command execution on the peer, while peer URLs in
+# config.json can be changed through the agent API. The token is therefore only sent
+# to https origins listed where that API cannot write: DESKLUX_PEER_URL,
+# DESKLUX_MESH_TRUSTED_ORIGINS, the mesh's own peers.json, or
+# desklux-trusted-origins.txt next to the token file.
+MESH_TRUSTED_ORIGINS = MESH_TOKEN.parent / "desklux-trusted-origins.txt"
+
+
+def https_origin(url: Any) -> str:
+    """Normalised 'https://host:port' of a URL, or '' when it is not a plain https URL."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    return f"https://{parts.hostname.lower().rstrip('.')}:{port or 443}"
+
+
+def mesh_trusted_origins() -> set[str]:
+    candidates = [os.environ.get("DESKLUX_PEER_URL", "")]
+    candidates += os.environ.get("DESKLUX_MESH_TRUSTED_ORIGINS", "").replace(",", " ").split()
+    try:
+        peers = json.loads(MESH_PEERS.read_text(encoding="utf-8-sig")).get("peers")
+    except Exception:
+        peers = None
+    if isinstance(peers, dict):
+        for info in peers.values():
+            if isinstance(info, dict) and isinstance(info.get("url"), str):
+                candidates.append(info["url"])
+    try:
+        for line in MESH_TRUSTED_ORIGINS.read_text(encoding="utf-8-sig").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                candidates.append(line)
+    except Exception:
+        pass
+    return {o for o in (https_origin(c) for c in candidates) if o}
+
+
+def read_mesh_token(url: str) -> str:
+    """Return the mesh token for a request to url; raise if url is not a trusted https origin."""
+    origin = https_origin(url)
+    if not origin or origin not in mesh_trusted_origins():
+        raise PermissionError(
+            "peer URL origin is not trusted for the mesh token; add it to "
+            "~/.config/antigravity-mesh/desklux-trusted-origins.txt (see SECURITY.md)"
+        )
+    return os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Peer requests never follow redirects, so the token cannot be replayed to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_peer(req: urllib.request.Request, timeout: float):
+    tls = ssl.create_default_context()
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls), _NoRedirect()).open(req, timeout=timeout)
+
+
 def resolve_mac_peer() -> tuple[str, str]:
     env_url = os.environ.get("DESKLUX_PEER_URL", "").strip().rstrip("/")
     env_name = os.environ.get("DESKLUX_PEER_NAME", "").strip()
@@ -211,7 +278,7 @@ def _exec_on_mac(cmd: str, timeout: float = 3.5) -> dict[str, Any]:
         }
 
     try:
-        token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+        token = read_mesh_token(peer_url.rstrip("/") + "/v1/exec")
     except Exception as exc:
         return {"ok": False, "peer": peer_name, "error": f"unable to read peer mesh token: {exc}"}
 
@@ -229,8 +296,7 @@ def _exec_on_mac(cmd: str, timeout: float = 3.5) -> dict[str, Any]:
     )
 
     try:
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with open_peer(req, timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
         return {
             "ok": bool(body.get("ok")),

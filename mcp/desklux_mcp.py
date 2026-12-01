@@ -549,6 +549,99 @@ def resolve_primary_peer(cfg: Dict[str, Any]) -> Tuple[str, str]:
     return (str(cfg.get("peerName") or f"{target_os}-peer").strip(), "")
 
 
+# ── Mesh token origin binding ───────────────────────────────────────────────────
+# The peer-mesh bearer token authorises remote command execution on the other
+# workstation. Peer URLs in config.json can be changed through the agent API, so
+# the token is only ever attached to https origins listed in places the agent API
+# cannot write: DESKLUX_PEER_URL, DESKLUX_MESH_TRUSTED_ORIGINS, the mesh's own
+# peers.json, or desklux-trusted-origins.txt next to the token file.
+MESH_TRUSTED_ORIGINS_FILE = "desklux-trusted-origins.txt"
+MESH_UNTRUSTED_HINT = (
+    "The mesh token is only sent to https origins listed in ~/.config/antigravity-mesh/peers.json, "
+    "~/.config/antigravity-mesh/" + MESH_TRUSTED_ORIGINS_FILE + " (one origin per line), "
+    "DESKLUX_PEER_URL or DESKLUX_MESH_TRUSTED_ORIGINS. Add this peer's origin there by hand to enable sync."
+)
+
+
+def _mesh_dir() -> Path:
+    return Path.home() / ".config" / "antigravity-mesh"
+
+
+def https_origin(url: Any) -> str:
+    """Normalised 'https://host:port' of a URL, or '' when it is not a plain https URL."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    return f"https://{parts.hostname.lower().rstrip('.')}:{port or 443}"
+
+
+def validate_peer_url(url: str) -> str:
+    """Return '' when url is acceptable as a peer URL, else an error code."""
+    if not str(url or "").lower().startswith("https://"):
+        return "invalid_url_scheme"
+    if not https_origin(url):
+        return "invalid_url"
+    parts = urllib.parse.urlsplit(url)
+    if parts.query or parts.fragment or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return "invalid_url"
+    return ""
+
+
+def mesh_trusted_origins() -> set:
+    candidates: List[str] = [os.environ.get("DESKLUX_PEER_URL", "")]
+    candidates += re.split(r"[,\s]+", os.environ.get("DESKLUX_MESH_TRUSTED_ORIGINS", ""))
+    mesh = _read_json_safe(_mesh_dir() / "peers.json")
+    peers = mesh.get("peers")
+    if isinstance(peers, dict):
+        for info in peers.values():
+            if isinstance(info, dict) and isinstance(info.get("url"), str):
+                candidates.append(info["url"])
+    try:
+        for line in (_mesh_dir() / MESH_TRUSTED_ORIGINS_FILE).read_text(encoding="utf-8-sig").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                candidates.append(line)
+    except Exception:
+        pass
+    return {o for o in (https_origin(c) for c in candidates) if o}
+
+
+def is_mesh_trusted_url(url: Any) -> bool:
+    origin = https_origin(url)
+    return bool(origin) and origin in mesh_trusted_origins()
+
+
+def mesh_token_for(url: Any) -> str:
+    """The mesh bearer token if (and only if) url points at a trusted https origin, else ''."""
+    if not is_mesh_trusted_url(url):
+        return ""
+    token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip()
+    if not token:
+        try:
+            token = (_mesh_dir() / "token").read_text(encoding="utf-8").strip()
+        except Exception:
+            token = ""
+    return token
+
+
+def mesh_auth_headers(url: Any) -> Dict[str, str]:
+    token = mesh_token_for(url)
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Peer requests never follow redirects, so headers cannot be replayed to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
 def effective_max_nits(cfg: Dict[str, Any]) -> float:
     if cfg.get("lockToSwiftMax"):
         return float(cfg.get("displays", {}).get("swift", {}).get("maxSdrNits", 265))
@@ -737,23 +830,19 @@ def _ping_peer_mesh(url: str, timeout: float = 2.0) -> Tuple[bool, int, str]:
         return False, 0, "hardware_disabled"
     if not url:
         return False, 0, "peer_not_configured"
+    if not https_origin(url):
+        return False, 0, "peer_url_not_https"
     t0 = time.monotonic()
-    token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip()
-    if not token:
-        tok_path = Path.home() / ".config" / "antigravity-mesh" / "token"
-        if tok_path.exists():
-            try:
-                token = tok_path.read_text(encoding="utf-8").strip()
-            except Exception:
-                token = ""
+    # Authorization is attached only for trusted origins; any other peer gets a plain health probe.
     req = urllib.request.Request(
         f"{url.rstrip('/')}/v1/health",
-        headers={"Authorization": f"Bearer {token}"} if token else {},
+        headers=mesh_auth_headers(url),
         method="GET",
     )
     try:
         ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             ms = int((time.monotonic() - t0) * 1000)
             return 200 <= resp.status < 300, ms, f"HTTP {resp.status}"
     except Exception as exc:
@@ -973,7 +1062,7 @@ TOOLS_LIST: List[Dict[str, Any]] = [
     _tool_def(
         "desklux_peers",
         "Manage Peer Workstations & Mesh Routes",
-        "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+        "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
         {
             "action": {"type": "string", "enum": ["list", "ping", "upsert", "remove"]},
             "name": {"type": "string"},
@@ -1156,6 +1245,7 @@ class DeskLuxAgentCore:
                 "name": peer_host,
                 "url": peer_url,
                 "configured": bool(peer_url),
+                "mesh_token_trusted": is_mesh_trusted_url(peer_url),
                 "online": peer_online,
                 "rtt_ms": peer_rtt,
                 "detail": peer_detail,
@@ -1718,7 +1808,7 @@ class DeskLuxAgentCore:
             return True, {
                 "ok": True,
                 "local_host": resolve_local_host(cfg),
-                "active_peer": {"name": p_name, "url": p_url, "configured": bool(p_url)},
+                "active_peer": {"name": p_name, "url": p_url, "configured": bool(p_url), "mesh_token_trusted": is_mesh_trusted_url(p_url)},
                 "configured_peers": cfg["peers"],
             }
 
@@ -1741,8 +1831,9 @@ class DeskLuxAgentCore:
             enabled = bool(args.get("enabled", True))
             if not name or not url:
                 return False, {"ok": False, "error": "missing_name_or_url"}
-            if not (url.startswith("http://") or url.startswith("https://")):
-                return False, {"ok": False, "error": "invalid_url_scheme"}
+            url_error = validate_peer_url(url)
+            if url_error:
+                return False, {"ok": False, "error": url_error, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."}
             updated = False
             for p in cfg["peers"]:
                 if isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower():
@@ -1757,7 +1848,11 @@ class DeskLuxAgentCore:
                 cfg["peers"].append({"name": name, "os": os_val, "url": url, "tailscaleIp": ts_ip, "enabled": enabled})
             save_config(cfg)
             self.broadcast_sse("status")
-            return True, {"ok": True, "action": "upsert", "name": name, "os": os_val, "url": url, "enabled": enabled, "peers": cfg["peers"]}
+            result = {"ok": True, "action": "upsert", "name": name, "os": os_val, "url": url, "enabled": enabled, "peers": cfg["peers"]}
+            result["mesh_token_trusted"] = is_mesh_trusted_url(url)
+            if not result["mesh_token_trusted"]:
+                result["hint"] = MESH_UNTRUSTED_HINT
+            return True, result
 
         if action == "remove":
             name = str(args.get("name") or "").strip()
@@ -2546,6 +2641,44 @@ def run_self_test() -> int:
 
             ok, peer_up = call_tool("desklux_peers", {"action": "upsert", "name": "studio-mac", "os": "macos", "url": "https://studio-mac.example.ts.net:8443", "tailscale_ip": "100.64.0.10"})
             assert ok and len(peer_up["peers"]) == 1
+            assert peer_up["mesh_token_trusted"] is False and "hint" in peer_up
+            # Mesh token origin binding: the token goes only to trusted https origins, never to a URL set via the API
+            os.environ["DESKLUX_MESH_TOKEN"] = "test-mesh-token-not-a-secret"
+            os.environ["DESKLUX_MESH_TRUSTED_ORIGINS"] = "https://trusted-peer.example.ts.net:8443"
+            assert mesh_auth_headers("https://trusted-peer.example.ts.net:8443/") == {"Authorization": "Bearer test-mesh-token-not-a-secret"}
+            assert mesh_auth_headers("https://TRUSTED-peer.example.ts.net:8443/v1/exec")
+            for untrusted in (
+                "https://studio-mac.example.ts.net:8443",            # set through the API just above
+                "http://trusted-peer.example.ts.net:8443",           # clear text
+                "https://trusted-peer.example.ts.net",               # other port
+                "https://trusted-peer.example.ts.net:8444",
+                "https://trusted-peer.example.ts.net:8443@attacker.example",
+                "https://user:pw@trusted-peer.example.ts.net:8443",
+                "https://trusted-peer.example.ts.net.attacker.example:8443",
+                "https://attacker.example/?https://trusted-peer.example.ts.net:8443",
+                "",
+            ):
+                assert mesh_auth_headers(untrusted) == {}, f"Mesh token would be sent to untrusted URL {untrusted!r}"
+                assert mesh_token_for(untrusted) == ""
+            os.environ["DESKLUX_NO_HARDWARE"] = "0"
+            try:
+                assert _ping_peer_mesh("http://attacker.example:8443") == (False, 0, "peer_url_not_https")
+            finally:
+                os.environ["DESKLUX_NO_HARDWARE"] = "1"
+            for bad_url, code in (
+                ("http://studio-mac.example.ts.net:8443", "invalid_url_scheme"),
+                ("ftp://studio-mac.example.ts.net", "invalid_url_scheme"),
+                ("https://user:pw@studio-mac.example.ts.net:8443", "invalid_url"),
+                ("https://studio-mac.example.ts.net:8443/?next=x", "invalid_url"),
+                ("https://:8443", "invalid_url"),
+            ):
+                ok, rej = call_tool("desklux_peers", {"action": "upsert", "name": "studio-mac", "url": bad_url})
+                assert not ok and rej["error"] == code, f"Peer URL {bad_url!r} was not rejected with {code}: {rej}"
+            assert [p["url"] for p in load_config()["peers"] if p.get("name") == "studio-mac"] == ["https://studio-mac.example.ts.net:8443"]
+            ok, peer_ls = call_tool("desklux_peers", {"action": "list"})
+            assert ok and "mesh_token_trusted" in peer_ls["active_peer"]
+            os.environ.pop("DESKLUX_MESH_TOKEN", None)
+            os.environ.pop("DESKLUX_MESH_TRUSTED_ORIGINS", None)
             ok, peer_rm = call_tool("desklux_peers", {"action": "remove", "name": "studio-mac"})
             assert ok and peer_rm["removed"] == 1
 
@@ -2737,6 +2870,7 @@ def run_self_test() -> int:
                                   "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
                                  + (["defaults_match_schema"] if schema_checked else []),
                 "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed"],
+                "peer_checks": ["mesh_token_only_to_trusted_https_origin", "http_peer_url_rejected", "ping_requires_https"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
             return 0
