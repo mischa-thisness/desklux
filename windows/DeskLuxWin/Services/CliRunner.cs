@@ -40,6 +40,43 @@ public static class CliRunner
         "--mcp", "--mcp-config", "--print-default-config"
     };
 
+    /// <summary>Options that take a value (<c>--delay 300</c> or <c>--delay=300</c>).</summary>
+    internal static readonly HashSet<string> ValueFlags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--display", "--nits", "--step", "--preset", "--legion", "--retina", "--swift-sdr", "--delay"
+    };
+
+    /// <summary>
+    /// Every switch the CLI understands. Anything else starting with <c>--</c> is rejected with
+    /// exit code 2, so a caller passing a misspelt or unsupported flag fails instead of silently
+    /// running with a wider scope (for example an ignored peer-only flag blanking local displays).
+    /// </summary>
+    internal static readonly HashSet<string> KnownFlags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--json", "--local", "--local-only", "--peer-only", "--osd", "--raw", "--dry-run",
+        "--status", "--toggle", "--show", "--calibrate", "--displays-off", "--help",
+        "--mcp", "--mcp-config", "--print-default-config", "--tray", "--export-icon"
+    };
+
+    /// <summary>Returns the first <c>--option</c> the CLI does not understand, or null.</summary>
+    internal static string? FindUnknownFlag(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            string a = args[i];
+            if (!a.StartsWith("--", StringComparison.Ordinal)) continue;
+            int eq = a.IndexOf('=');
+            string name = eq > 0 ? a[..eq] : a;
+            if (ValueFlags.Contains(name))
+            {
+                if (eq < 0) i++;
+                continue;
+            }
+            if (!KnownFlags.Contains(name)) return name;
+        }
+        return null;
+    }
+
     public static bool IsCliInvocation(string[] args)
     {
         if (args.Length == 0) return false;
@@ -77,6 +114,7 @@ public static class CliRunner
     {
         bool json = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
         bool localOnly = args.Any(a => a.Equals("--local", StringComparison.OrdinalIgnoreCase) || a.Equals("--local-only", StringComparison.OrdinalIgnoreCase));
+        bool peerOnly = args.Any(a => a.Equals("--peer-only", StringComparison.OrdinalIgnoreCase));
         bool showOsd = args.Any(a => a.Equals("--osd", StringComparison.OrdinalIgnoreCase));
         bool rawMode = args.Any(a => a.Equals("--raw", StringComparison.OrdinalIgnoreCase));
         string? onlyDisplay = GetFlagValue(args, "--display");
@@ -88,14 +126,7 @@ public static class CliRunner
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
-            if (a.Equals("--display", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--nits", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--step", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--preset", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--legion", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--retina", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--swift-sdr", StringComparison.OrdinalIgnoreCase) ||
-                a.Equals("--delay", StringComparison.OrdinalIgnoreCase))
+            if (ValueFlags.Contains(a))
             {
                 i++;
                 continue;
@@ -137,6 +168,23 @@ public static class CliRunner
             string client = mcpCfgFlag ?? (args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal) ? args[1] : "http");
             Console.WriteLine(DeskLuxAgentServer.FormatMcpClientConfig(client));
             return 0;
+        }
+
+        string? unknownFlag = FindUnknownFlag(args);
+        if (unknownFlag != null)
+        {
+            Console.Error.WriteLine($"Unknown option '{unknownFlag}'. Run 'desk-brightness --help' for usage.");
+            return 2;
+        }
+        if (peerOnly && localOnly)
+        {
+            Console.Error.WriteLine("--peer-only and --local cannot be combined.");
+            return 2;
+        }
+        if (peerOnly && cmd is not ("displays-off" or "off" or "sleep-displays" or "displays-wake" or "wake"))
+        {
+            Console.Error.WriteLine("--peer-only is only supported by displays-off and displays-wake.");
+            return 2;
         }
 
         if (cmd is "toggle" or "show")
@@ -351,7 +399,9 @@ public static class CliRunner
             case "sleep-displays":
             {
                 bool dryRun = args.Any(a => a.Equals("--dry-run", StringComparison.OrdinalIgnoreCase));
-                var res = await coord.TurnOffAllDisplaysKeepAwakeAsync(includePeer: !localOnly, delayMs: delayMs, dryRun: dryRun);
+                var res = peerOnly
+                    ? await coord.TurnOffDisplaysAsync(scope: "peer", keepAwake: true, muteSonos: false, delayMs: delayMs, dryRun: dryRun)
+                    : await coord.TurnOffAllDisplaysKeepAwakeAsync(includePeer: !localOnly, delayMs: delayMs, dryRun: dryRun);
                 if (json)
                     Console.WriteLine(JsonSerializer.Serialize(res, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
                 else
@@ -362,7 +412,7 @@ public static class CliRunner
             case "displays-wake":
             case "wake":
             {
-                var (ok, detail, raw) = await coord.WakeAllDisplaysAsync(includePeer: !localOnly);
+                var (ok, detail, raw) = await coord.WakeAllDisplaysAsync(includePeer: !localOnly, scope: peerOnly ? "peer" : (localOnly ? "local" : "all"));
                 if (json)
                     Console.WriteLine(string.IsNullOrWhiteSpace(raw) ? (ok ? "{\"ok\":true}" : "{\"ok\":false}") : raw);
                 else
@@ -488,8 +538,8 @@ Usage:
   desk-brightness calibrate [--nits <ref>] [--legion <0-100>] [--retina <nits>] [--swift-sdr <0-100>] [--local] [--json]
   desk-brightness calibrate-ui
   desk-brightness patch <split|white|gray|ui|off>
-  desk-brightness displays-off [--local] [--delay <ms>] [--dry-run] [--json]
-  desk-brightness displays-wake [--local] [--json]
+  desk-brightness displays-off [--local|--peer-only] [--delay <ms>] [--dry-run] [--json]
+  desk-brightness displays-wake [--local|--peer-only] [--json]
   desk-brightness sync-config | push-config
 
 Hotkeys (when tray app is running):

@@ -834,6 +834,68 @@ def _run_local_cli(args: List[str], timeout: float = 6.0) -> Tuple[bool, str, st
         return False, "", str(exc)
 
 
+DISPLAY_POWER_SCOPES = ("all", "local", "peer")
+
+# Platform desk-off scripts, relative to the repository root. Both accept the same
+# machine-neutral flags (--no-local/--no-peer, --no-mute, --keep-awake, --delay, --wake, --json);
+# only the Windows script implements --lock.
+DESK_OFF_SCRIPTS: Dict[str, Tuple[str, ...]] = {
+    "windows": ("windows", "bin", "desk-off.py"),
+    "macos": ("macos", "cli", "desk-off"),
+}
+
+
+def desk_off_script_path(os_key: str) -> Path:
+    return REPO_ROOT.joinpath(*DESK_OFF_SCRIPTS[os_key])
+
+
+def build_desk_off_argv(
+    os_key: str,
+    action: str,
+    scope: str,
+    *,
+    keep_awake: bool,
+    mute_sonos: bool,
+    lock: bool,
+    delay_ms: int,
+    sync_peer: bool = True,
+) -> Tuple[Optional[List[str]], Optional[str]]:
+    """Arguments for the platform desk-off script (without interpreter and script path).
+
+    Returns (argv, None) or (None, error_code). This is the single mapping from the
+    desklux_display_power tool to the script's command line; tests/test_display_power_argv.py
+    parses every result with the script's own argparse parser.
+    """
+    if os_key not in DESK_OFF_SCRIPTS:
+        return None, f"desk_off_unsupported_on_{os_key}"
+    if scope not in DISPLAY_POWER_SCOPES:
+        return None, "invalid_scope"
+    include_local = scope != "peer"
+    # Same rule as the native apps: scope "all" reaches the peer only when syncPeer is on.
+    include_peer = scope == "peer" or (scope == "all" and sync_peer)
+
+    if action == "displays_wake":
+        argv = ["--wake", "--json"]
+    elif action in ("displays_off_awake", "desk_off"):
+        if lock and os_key != "windows":
+            return None, f"lock_unsupported_on_{os_key}"
+        argv = ["--json", "--delay", str(max(0, int(delay_ms)))]
+        if keep_awake:
+            argv.append("--keep-awake")
+        if not mute_sonos:
+            argv.append("--no-mute")
+        if lock:
+            argv.append("--lock")
+    else:
+        return None, "invalid_action"
+
+    if not include_peer:
+        argv.append("--no-peer")
+    if not include_local:
+        argv.append("--no-local")
+    return argv, None
+
+
 def _ping_peer_mesh(url: str, timeout: float = 2.0) -> Tuple[bool, int, str]:
     if _no_hardware():
         return False, 0, "hardware_disabled"
@@ -1631,74 +1693,56 @@ class DeskLuxAgentCore:
                 "hint": "Set agentAllowLock=true in ~/.config/desk-brightness/config.json to allow AI agents to lock the workstation.",
             }
 
-        if action == "displays_wake":
-            if dry_run or _no_hardware():
+        if action not in ("displays_wake", "displays_off_awake", "desk_off"):
+            return False, {"ok": False, "error": "invalid_action", "action": action}
+        if scope not in DISPLAY_POWER_SCOPES:
+            return False, {"ok": False, "error": "invalid_scope", "scope": scope, "allowed": list(DISPLAY_POWER_SCOPES)}
+
+        keep_awake = action == "displays_off_awake" or bool(args.get("keep_awake", False))
+        mute_sonos = bool(args.get("mute_sonos", action == "desk_off"))
+        if dry_run or _no_hardware():
+            if action == "displays_wake":
                 return True, {"ok": True, "action": action, "scope": scope, "dry_run": True}
-            cli_args = ["wake", "--json"]
-            if scope == "local":
-                cli_args.append("--local")
-            elif scope == "peer":
-                cli_args.append("--peer-only")
-            ok, out, err = _run_local_cli(cli_args, timeout=8.0)
-            self.broadcast_sse("status")
-            return ok, {"ok": ok, "action": action, "scope": scope, "stdout": out, "error": err or None}
+            return True, {
+                "ok": True,
+                "action": action,
+                "scope": scope,
+                "keep_awake": keep_awake,
+                "mute_sonos": mute_sonos,
+                "lock": lock_ws,
+                "delay_ms": delay_ms,
+                "dry_run": True,
+            }
 
-        if action in ("displays_off_awake", "desk_off"):
-            keep_awake = action == "displays_off_awake" or bool(args.get("keep_awake", False))
-            mute_sonos = bool(args.get("mute_sonos", action == "desk_off"))
-            if dry_run or _no_hardware():
-                return True, {
-                    "ok": True,
-                    "action": action,
-                    "scope": scope,
-                    "keep_awake": keep_awake,
-                    "mute_sonos": mute_sonos,
-                    "lock": lock_ws,
-                    "delay_ms": delay_ms,
-                    "dry_run": True,
-                }
-            if keep_awake and not mute_sonos and not lock_ws:
-                cli_args = ["displays-off", "--json"]
-                if scope == "local":
-                    cli_args.append("--local")
-                elif scope == "peer":
-                    cli_args.append("--peer-only")
-                ok, out, err = _run_local_cli(cli_args, timeout=8.0)
-                self.broadcast_sse("status")
-                return ok, {"ok": ok, "action": action, "scope": scope, "stdout": out, "error": err or None}
-
-            # Full desk-off script invocation
-            my_os = host_os_key()
-            if my_os == "windows":
-                script = REPO_ROOT / "windows" / "bin" / "desk-off.py"
-                cmd = [sys.executable, str(script), "--delay-ms", str(delay_ms)]
-                if scope == "local":
-                    cmd.append("--no-peer")
-                if keep_awake:
-                    cmd.append("--keep-awake")
-                if not mute_sonos:
-                    cmd.append("--no-sonos")
-                if lock_ws:
-                    cmd.append("--lock")
-            elif my_os == "macos":
-                script = REPO_ROOT / "macos" / "cli" / "desk-off"
-                cmd = [sys.executable, str(script)]
-                if scope == "local":
-                    cmd.append("--local")
-                if not mute_sonos:
-                    cmd.append("--no-sonos")
-                if lock_ws:
-                    cmd.append("--lock")
-            else:
-                return False, {"ok": False, "error": "desk_off_unsupported_on_linux"}
-            try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
-                self.broadcast_sse("status")
-                return res.returncode == 0, {"ok": res.returncode == 0, "action": action, "scope": scope, "stdout": res.stdout.strip(), "stderr": res.stderr.strip()}
-            except Exception as exc:
-                return False, {"ok": False, "error": str(exc)}
-
-        return False, {"ok": False, "error": "invalid_action", "action": action}
+        # Every display-power action runs the platform desk-off script, as the native apps do.
+        my_os = host_os_key()
+        argv, argv_err = build_desk_off_argv(
+            my_os,
+            action,
+            scope,
+            keep_awake=keep_awake,
+            mute_sonos=mute_sonos,
+            lock=lock_ws,
+            delay_ms=delay_ms,
+            sync_peer=bool(cfg.get("syncPeer", True)),
+        )
+        if argv is None:
+            return False, {"ok": False, "action": action, "scope": scope, "error": argv_err}
+        script = desk_off_script_path(my_os)
+        try:
+            res = subprocess.run([sys.executable, str(script), *argv], capture_output=True, text=True, timeout=15.0)
+        except Exception as exc:
+            return False, {"ok": False, "action": action, "scope": scope, "error": str(exc)}
+        self.broadcast_sse("status")
+        out = (res.stdout or "").strip()
+        payload: Dict[str, Any] = {"ok": res.returncode == 0, "action": action, "scope": scope, "stdout": out, "stderr": (res.stderr or "").strip()}
+        try:
+            parsed = json.loads(out) if out else None
+            if isinstance(parsed, dict):
+                payload["result"] = parsed
+        except ValueError:
+            pass
+        return res.returncode == 0, payload
 
     def _exec_calibration(self, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         cfg = load_config()

@@ -601,15 +601,22 @@ def cmd_status() -> dict[str, Any]:
     }
 
 
-def cmd_wake(include_peer: bool = True, peer_timeout: float = 2.5) -> dict[str, Any]:
+def cmd_wake(include_peer: bool = True, peer_timeout: float = 2.5, include_local: bool = True) -> dict[str, Any]:
     out: dict[str, Any] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_mac = pool.submit(_wake_mac_local)
+        f_mac = pool.submit(_wake_mac_local) if include_local else None
         f_leg = pool.submit(wake_peer_displays, peer_timeout) if include_peer else None
-        out["mac_and_asus"] = f_mac.result()
+        if f_mac is not None:
+            out["mac_and_asus"] = f_mac.result()
         if f_leg is not None:
             out["peer"] = f_leg.result()
-    out["ok"] = bool(out["mac_and_asus"].get("ok"))
+    if "mac_and_asus" in out:
+        out["ok"] = bool(out["mac_and_asus"].get("ok"))
+    elif "peer" in out:
+        # Peer-only wake (--no-local): the result is the peer's.
+        out["ok"] = bool(out["peer"].get("ok") or out["peer"].get("skipped"))
+    else:
+        out["ok"] = True
     return out
 
 
@@ -620,7 +627,8 @@ def _wake_mac_local() -> dict[str, Any]:
     return {"ok": res.returncode == 0, "stderr": (res.stderr or "").strip()}
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command-line contract. Callers (DeskLux.app, mcp/desklux_mcp.py) are tested against it."""
     ap = argparse.ArgumentParser(
         description="Turn off all desk displays (Windows peer, MacBook XDR, external OLED) with optional keep-awake & Sonos mute."
     )
@@ -637,7 +645,11 @@ def main() -> int:
     ap.add_argument("--direct-mac", action="store_true", help="Spawn display-off-kbd directly instead of via Hammerspoon")
     ap.add_argument("--from-hs", action="store_true", help="Caller is Hammerspoon (skip redundant hs IPC callback)")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     if args.displays_only:
         args.no_mute = True
@@ -648,7 +660,7 @@ def main() -> int:
         return 0
 
     if args.wake:
-        res = cmd_wake(include_peer=not args.no_legion, peer_timeout=args.legion_timeout)
+        res = cmd_wake(include_peer=not args.no_legion, peer_timeout=args.legion_timeout, include_local=not args.no_mac)
         if args.json:
             print(json.dumps(res, indent=2))
         else:

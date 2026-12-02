@@ -426,7 +426,8 @@ def cmd_status() -> dict[str, Any]:
     }
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command-line contract. Callers (DeskLuxWin, mcp/desklux_mcp.py) are tested against it."""
     ap = argparse.ArgumentParser(
         description="Turn off all desk displays (macOS peer, external OLED, Windows OLED) with optional keep-awake & Sonos mute."
     )
@@ -442,7 +443,11 @@ def main() -> int:
     ap.add_argument("--delay", type=int, default=250, help="Delay (ms) before Windows display-off (default: 250)")
     ap.add_argument("--mac-timeout", "--peer-timeout", dest="mac_timeout", type=float, default=3.5, help="HTTP timeout (s) for macOS peer exec")
     ap.add_argument("--json", action="store_true", help="Emit JSON summary")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     if args.displays_only:
         args.no_mute = True
@@ -461,7 +466,13 @@ def main() -> int:
                 out["local"] = f_leg.result()
             if f_mac is not None:
                 out["peer"] = f_mac.result()
-        out["ok"] = bool(out.get("local", {}).get("ok", True))
+        if "local" in out:
+            out["ok"] = bool(out["local"].get("ok"))
+        elif "peer" in out:
+            # Peer-only wake (--no-local): the result is the peer's.
+            out["ok"] = bool(out["peer"].get("ok") or out["peer"].get("skipped"))
+        else:
+            out["ok"] = True
         if args.json:
             print(json.dumps(out, indent=2))
         else:

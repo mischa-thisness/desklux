@@ -519,10 +519,52 @@ enum DeskLuxCLI {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Options that take a value (`--delay 300` or `--delay=300`).
+    static let valueFlags: Set<String> = [
+        "--display", "--nits", "--step", "--preset",
+        "--legion", "--retina", "--swift-sdr", "--delay"
+    ]
+
+    /// Every switch the CLI understands. Anything else starting with `--` is rejected with exit
+    /// code 2, so a misspelt or unsupported flag fails instead of silently running with a wider
+    /// scope (for example an ignored peer-only flag blanking local displays).
+    static let knownFlags: Set<String> = [
+        "--json", "--local", "--local-only", "--peer-only", "--osd", "--dry-run",
+        "--status", "--toggle", "--show", "--calibrate", "--displays-off", "--help",
+        "--mcp-config", "--print-default-config", "--background"
+    ]
+
+    /// Returns the first `--option` the CLI does not understand, or nil.
+    static func findUnknownFlag(_ args: [String]) -> String? {
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            i += 1
+            guard a.hasPrefix("--") else { continue }
+            let name = (a.split(separator: "=", maxSplits: 1).first.map(String.init) ?? a).lowercased()
+            if valueFlags.contains(name) {
+                if !a.contains("=") { i += 1 }
+                continue
+            }
+            if !knownFlags.contains(name) { return name }
+        }
+        return nil
+    }
+
     private static func runAsync(args: [String]) async -> Int32 {
         let asJSON = args.contains("--json")
         let localOnly = args.contains("--local") || args.contains("--local-only")
+        let peerOnly = args.contains("--peer-only")
         let showOsd = args.contains("--osd")
+
+        if let unknown = findUnknownFlag(args) {
+            fputs("Unknown option '\(unknown)'. Run 'DeskLux --help' for usage.\n", stderr)
+            return 2
+        }
+        if peerOnly && localOnly {
+            fputs("--peer-only and --local cannot be combined.\n", stderr)
+            return 2
+        }
 
         let onlyDisplay = flagValue(in: args, flag: "--display")
         let nitsFlag = flagValue(in: args, flag: "--nits")
@@ -538,10 +580,6 @@ enum DeskLuxCLI {
             return 220
         }()
 
-        let valueFlags: Set<String> = [
-            "--display", "--nits", "--step", "--preset",
-            "--legion", "--retina", "--swift-sdr", "--delay"
-        ]
         var positional: [String] = []
         var i = 0
         while i < args.count {
@@ -567,6 +605,12 @@ enum DeskLuxCLI {
             if args.contains("--status") { return "status" }
             return "help"
         }()
+
+        let powerVerbs: Set<String> = ["displays-off", "off", "sleep-displays", "displays-wake", "wake"]
+        if peerOnly && !powerVerbs.contains(cmd) {
+            fputs("--peer-only is only supported by displays-off and displays-wake.\n", stderr)
+            return 2
+        }
 
         let coord = DeskLuxCoordinator()
         var cfg = DeskLuxConfig.load()
@@ -721,12 +765,19 @@ enum DeskLuxCLI {
 
         case "displays-off", "off", "sleep-displays":
             let dryRun = args.contains("--dry-run")
-            let res = await coord.turnOffAllDisplaysKeepAwake(
-                config: cfg,
-                includePeer: !localOnly,
-                delayMs: delayMs,
-                dryRun: dryRun
-            )
+            let res: DisplaysOffResult
+            if peerOnly {
+                res = await coord.turnOffDisplays(
+                    config: cfg, scope: "peer", keepAwake: true, muteSonos: false, delayMs: delayMs, dryRun: dryRun
+                )
+            } else {
+                res = await coord.turnOffAllDisplaysKeepAwake(
+                    config: cfg,
+                    includePeer: !localOnly,
+                    delayMs: delayMs,
+                    dryRun: dryRun
+                )
+            }
             if asJSON {
                 printJSON(res)
             } else {
@@ -735,7 +786,11 @@ enum DeskLuxCLI {
             return res.ok ? 0 : 1
 
         case "displays-wake", "wake":
-            let (ok, detail, raw) = await coord.wakeAllDisplays(config: cfg, includePeer: !localOnly)
+            let (ok, detail, raw) = await coord.wakeAllDisplays(
+                config: cfg,
+                includePeer: !localOnly,
+                scope: peerOnly ? "peer" : (localOnly ? "local" : "all")
+            )
             if asJSON {
                 print(raw.isEmpty ? "{\"ok\":\(ok ? "true" : "false")}" : raw)
             } else {
@@ -817,8 +872,8 @@ enum DeskLuxCLI {
           DeskLux calibrate [--nits <ref>] [--legion <0-100>] [--retina <nits>] [--swift-sdr <0-100>] [--local] [--json]
           DeskLux calibrate-ui
           DeskLux patch <split|white|gray|ui|off>
-          DeskLux displays-off [--local] [--delay <ms>] [--dry-run] [--json]   Turn off all displays, keep machines awake
-          DeskLux displays-wake [--local] [--json]                              Wake all mesh displays & release keep-awake
+          DeskLux displays-off [--local|--peer-only] [--delay <ms>] [--dry-run] [--json]   Turn off displays, keep machines awake
+          DeskLux displays-wake [--local|--peer-only] [--json]                              Wake displays & release keep-awake
           DeskLux sync-config | push-config
 
         Hotkeys:
