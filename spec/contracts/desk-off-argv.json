@@ -1,0 +1,27 @@
+{
+  "description": "Command lines the native apps pass to the platform desk-off script (after interpreter and script path). windows: DeskLuxCoordinator.BuildDeskOffArgs/BuildDeskWakeArgs (asserted by windows/DeskLuxWin.Tests); macos: DeskLuxCoordinator.deskOffArgs/deskWakeArgs in DeskLux.app. tests/test_display_power_argv.py parses every argv with the target script's argparse parser and checks its meaning.",
+  "windows": [
+    {"name": "all_keep_awake", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": true, "muteSonos": false, "delayMs": 220, "dryRun": false, "lockWorkstation": false}, "argv": ["--delay", "220", "--json", "--keep-awake", "--no-mute"]},
+    {"name": "local_only", "kind": "off", "input": {"includeLocal": true, "includePeer": false, "keepAwake": true, "muteSonos": false, "delayMs": 220, "dryRun": false, "lockWorkstation": false}, "argv": ["--delay", "220", "--json", "--keep-awake", "--no-mute", "--no-mac"]},
+    {"name": "peer_only", "kind": "off", "input": {"includeLocal": false, "includePeer": true, "keepAwake": true, "muteSonos": false, "delayMs": 220, "dryRun": false, "lockWorkstation": false}, "argv": ["--delay", "220", "--json", "--keep-awake", "--no-mute", "--no-legion"]},
+    {"name": "desk_off_mute", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": false, "muteSonos": true, "delayMs": 250, "dryRun": false, "lockWorkstation": true}, "argv": ["--delay", "250", "--json", "--lock"]},
+    {"name": "dry_run", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": true, "muteSonos": false, "delayMs": 0, "dryRun": true, "lockWorkstation": false}, "argv": ["--delay", "0", "--json", "--keep-awake", "--no-mute", "--dry-run"]},
+    {"name": "delay_clamped_high", "kind": "off", "input": {"includeLocal": true, "includePeer": false, "keepAwake": false, "muteSonos": true, "delayMs": 99999, "dryRun": false, "lockWorkstation": false}, "argv": ["--delay", "30000", "--json", "--no-mac"]},
+    {"name": "delay_clamped_low", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": false, "muteSonos": false, "delayMs": -5, "dryRun": false, "lockWorkstation": false}, "argv": ["--delay", "0", "--json", "--no-mute"]},
+    {"name": "wake_all", "kind": "wake", "input": {"includeLocal": true, "includePeer": true}, "argv": ["--wake", "--json"]},
+    {"name": "wake_local", "kind": "wake", "input": {"includeLocal": true, "includePeer": false}, "argv": ["--wake", "--json", "--no-mac"]},
+    {"name": "wake_peer", "kind": "wake", "input": {"includeLocal": false, "includePeer": true}, "argv": ["--wake", "--json", "--no-legion"]}
+  ],
+  "macos": [
+    {"name": "all_keep_awake", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": true, "muteSonos": false, "delayMs": 220, "dryRun": false}, "argv": ["--delay", "220", "--json", "--keep-awake", "--no-mute"]},
+    {"name": "local_only", "kind": "off", "input": {"includeLocal": true, "includePeer": false, "keepAwake": true, "muteSonos": false, "delayMs": 220, "dryRun": false}, "argv": ["--delay", "220", "--json", "--keep-awake", "--no-mute", "--no-legion"]},
+    {"name": "peer_only", "kind": "off", "input": {"includeLocal": false, "includePeer": true, "keepAwake": true, "muteSonos": false, "delayMs": 220, "dryRun": false}, "argv": ["--delay", "220", "--json", "--keep-awake", "--no-mute", "--no-mac"]},
+    {"name": "desk_off_mute", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": false, "muteSonos": true, "delayMs": 250, "dryRun": false}, "argv": ["--delay", "250", "--json"]},
+    {"name": "dry_run", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": true, "muteSonos": false, "delayMs": 0, "dryRun": true}, "argv": ["--delay", "0", "--json", "--keep-awake", "--no-mute", "--dry-run"]},
+    {"name": "delay_clamped_high", "kind": "off", "input": {"includeLocal": true, "includePeer": false, "keepAwake": false, "muteSonos": true, "delayMs": 99999, "dryRun": false}, "argv": ["--delay", "30000", "--json", "--no-legion"]},
+    {"name": "delay_clamped_low", "kind": "off", "input": {"includeLocal": true, "includePeer": true, "keepAwake": false, "muteSonos": false, "delayMs": -5, "dryRun": false}, "argv": ["--delay", "0", "--json", "--no-mute"]},
+    {"name": "wake_all", "kind": "wake", "input": {"includeLocal": true, "includePeer": true}, "argv": ["--wake", "--json"]},
+    {"name": "wake_local", "kind": "wake", "input": {"includeLocal": true, "includePeer": false}, "argv": ["--wake", "--json", "--no-legion"]},
+    {"name": "wake_peer", "kind": "wake", "input": {"includeLocal": false, "includePeer": true}, "argv": ["--wake", "--json", "--no-mac"]}
+  ]
+}

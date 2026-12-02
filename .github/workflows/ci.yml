@@ -43,13 +43,21 @@ jobs:
           python3 mcp/desklux_mcp.py --print-config stdio >/dev/null
           python3 mcp/desklux_mcp.py --print-config vscode >/dev/null
 
+      - name: Run pytest suite (golden curve vectors, argv contracts, MCP core)
+        env:
+          DESKLUX_NO_HARDWARE: "1"
+          DESKLUX_STANDALONE: "1"
+        run: |
+          python3 -m pip install --disable-pip-version-check pytest==8.3.4
+          python3 -m pytest -q -p no:cacheprovider tests
+
       - name: Check for hardcoded user paths or non-example private endpoints
         run: |
           python3 - <<'PY'
           import pathlib, re, sys
 
           root = pathlib.Path(".")
-          skip_dirs = {".git", "obj", "publish", "publish_stage", "__pycache__"}
+          skip_dirs = {".git", "obj", "publish", "publish_stage", "__pycache__", ".venv", ".pytest_cache"}
           patterns = [
               ("hardcoded_windows_user_path", re.compile(r"C:\\\\?Users\\\\?[A-Za-z0-9._-]+(?!\\<)", re.IGNORECASE)),
               ("hardcoded_macos_user_path", re.compile(r"/Users/(?!<|\$)[A-Za-z0-9._-]+/")),
@@ -60,7 +68,8 @@ jobs:
           for p in root.rglob("*"):
               if not p.is_file() or any(part in skip_dirs for part in p.parts):
                   continue
-              if len(p.parts) >= 3 and p.parts[0] == "windows" and p.parts[1] == "DeskLuxWin" and p.parts[2] == "bin":
+              # Build output of windows/DeskLuxWin and windows/DeskLuxWin.Tests (windows/bin holds sources).
+              if len(p.parts) >= 4 and p.parts[0] == "windows" and p.parts[1].startswith("DeskLuxWin") and p.parts[2] == "bin":
                   continue
               if p.suffix.lower() in {".ico", ".png", ".exe", ".dll", ".pyc", ".icns"}:
                   continue
@@ -94,6 +103,9 @@ jobs:
       - name: Build DeskLuxWin
         run: dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release --nologo
 
+      - name: Run DeskLuxWin.Tests (xUnit; temp config, no hardware, no listener)
+        run: dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release --nologo
+
       - name: Verify DeskLuxWin --mcp-config output
         shell: pwsh
         run: |
@@ -113,3 +125,18 @@ jobs:
           r = subprocess.run(["windows/DeskLuxWin/bin/Release/net8.0-windows/DeskLuxWin.exe", "--print-default-config"], capture_output=True, check=True)
           sys.exit(subprocess.run([sys.executable, "config/validate_config.py", "--defaults", "-"], input=r.stdout).returncode)
           '
+
+  macos-display-off-kbd:
+    name: macOS display-off-kbd self-test
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build display-off-kbd
+        run: |
+          clang -fobjc-arc -O2 -Wall -Wextra -Werror \
+            -framework Cocoa -framework IOKit -framework CoreGraphics -framework ApplicationServices \
+            -o "$RUNNER_TEMP/display-off-kbd" macos/display-off-kbd/main.m
+
+      - name: Run display-off-kbd --self-test (wake classification and freshness rules)
+        run: '"$RUNNER_TEMP/display-off-kbd" --self-test'

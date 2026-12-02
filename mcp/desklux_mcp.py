@@ -2608,6 +2608,10 @@ def format_client_config(client: str) -> str:
 
 def run_self_test() -> int:
     """Comprehensive isolated self-test against a temporary config dir (zero mutation to user config)."""
+    if not __debug__:
+        # python -O strips every assert below, which would turn the self-test into a silent pass.
+        print("desklux_mcp --self-test needs assertions; run it without -O / PYTHONOPTIMIZE.", file=sys.stderr)
+        return 2
     orig_env = dict(os.environ)
     with tempfile.TemporaryDirectory(prefix="desklux-mcp-selftest-") as tmpdir:
         tmp_cfg = Path(tmpdir) / "config.json"

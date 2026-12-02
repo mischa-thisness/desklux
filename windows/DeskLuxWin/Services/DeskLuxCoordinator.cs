@@ -369,13 +369,8 @@ public sealed class DeskLuxCoordinator : IDisposable
         string script = ResolveDeskOffScriptPath();
         string pyExe = ResolvePythonExecutable();
 
-        var argList = new List<string> { "-X", "utf8", $"\"{script}\"", "--delay", Math.Clamp(delayMs, 0, 30000).ToString(), "--json" };
-        if (keepAwake) argList.Add("--keep-awake");
-        if (!muteSonos) argList.Add("--no-mute");
-        if (lockWorkstation) argList.Add("--lock");
-        if (!syncRemote) argList.Add("--no-mac");
-        if (!includeLocal) argList.Add("--no-legion");
-        if (dryRun) argList.Add("--dry-run");
+        var argList = new List<string> { "-X", "utf8", $"\"{script}\"" };
+        argList.AddRange(BuildDeskOffArgs(includeLocal, syncRemote, keepAwake, muteSonos, lockWorkstation, delayMs, dryRun));
 
         var (ok, stdout, stderr) = await RunSubprocessAsync(pyExe, string.Join(" ", argList), timeoutMs: 12000, ct);
         sw.Stop();
@@ -410,6 +405,33 @@ public sealed class DeskLuxCoordinator : IDisposable
         };
     }
 
+    /// <summary>
+    /// Arguments for windows/bin/desk-off.py (after interpreter and script path). The expected lists
+    /// live in spec/contracts/desk-off-argv.json, which the xUnit tests compare against and pytest
+    /// parses with desk-off.py's own argparse parser.
+    /// </summary>
+    internal static List<string> BuildDeskOffArgs(
+        bool includeLocal, bool includePeer, bool keepAwake, bool muteSonos, bool lockWorkstation, int delayMs, bool dryRun)
+    {
+        var args = new List<string> { "--delay", Math.Clamp(delayMs, 0, 30000).ToString(System.Globalization.CultureInfo.InvariantCulture), "--json" };
+        if (keepAwake) args.Add("--keep-awake");
+        if (!muteSonos) args.Add("--no-mute");
+        if (lockWorkstation) args.Add("--lock");
+        if (!includePeer) args.Add("--no-mac");
+        if (!includeLocal) args.Add("--no-legion");
+        if (dryRun) args.Add("--dry-run");
+        return args;
+    }
+
+    /// <summary>Arguments for <c>desk-off.py --wake</c>; see <see cref="BuildDeskOffArgs"/>.</summary>
+    internal static List<string> BuildDeskWakeArgs(bool includeLocal, bool includePeer)
+    {
+        var args = new List<string> { "--wake", "--json" };
+        if (!includePeer) args.Add("--no-mac");
+        if (!includeLocal) args.Add("--no-legion");
+        return args;
+    }
+
     public async Task<(bool Ok, string Detail, string RawJson)> WakeAllDisplaysAsync(
         bool includePeer = true,
         string scope = "all",
@@ -420,9 +442,8 @@ public sealed class DeskLuxCoordinator : IDisposable
         bool syncRemote = (normScope == "peer" || (includePeer && Config.SyncPeer)) && normScope != "local";
         string pyExe = ResolvePythonExecutable();
         string script = ResolveDeskOffScriptPath();
-        var args = new List<string> { "-X", "utf8", $"\"{script}\"", "--wake", "--json" };
-        if (!syncRemote) args.Add("--no-mac");
-        if (!includeLocal) args.Add("--no-legion");
+        var args = new List<string> { "-X", "utf8", $"\"{script}\"" };
+        args.AddRange(BuildDeskWakeArgs(includeLocal, syncRemote));
         var (ok, stdout, stderr) = await RunSubprocessAsync(pyExe, string.Join(" ", args), timeoutMs: 8000, ct);
         string detail = ok
             ? (syncRemote && includeLocal ? "Mesh displays woken" : (includeLocal ? "Local displays woken" : $"{PeerHostName} displays woken"))

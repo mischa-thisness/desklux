@@ -8,6 +8,7 @@ displays the caller did not ask for.
 from __future__ import annotations
 
 import itertools
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -149,6 +150,33 @@ def test_fallback_reports_macos_lock_as_unsupported(mcp, monkeypatch):
     monkeypatch.setattr(mcp.subprocess, "run", lambda *a, **k: pytest.fail("must not run"))
     ok, res = mcp.DeskLuxAgentCore(port=0)._exec_display_power({"action": "desk_off", "lock": True})
     assert not ok and res["error"] == "lock_unsupported_on_macos"
+
+
+NATIVE_CONTRACT = json.loads(
+    (Path(__file__).resolve().parent.parent / "spec" / "contracts" / "desk-off-argv.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    "os_key,case",
+    [pytest.param(os_key, c, id=f"{os_key}-{c['name']}") for os_key in ("windows", "macos") for c in NATIVE_CONTRACT[os_key]],
+)
+def test_native_app_argv_contract(win_desk_off, mac_desk_off, os_key, case):
+    """The argv DeskLuxWin/DeskLux.app build (fixture asserted by xUnit) parses and means what its input says."""
+    ns = _parse(_parsers(win_desk_off, mac_desk_off)[os_key], case["argv"])
+    inp = case["input"]
+    assert _scope_fields(os_key, ns) == (not inp["includeLocal"], not inp["includePeer"])
+    assert ns.json is True
+    if case["kind"] == "wake":
+        assert ns.wake is True
+        return
+    assert ns.wake is False
+    assert ns.delay == max(0, min(30000, inp["delayMs"]))
+    assert ns.keep_awake == inp["keepAwake"]
+    assert ns.no_mute == (not inp["muteSonos"])
+    assert ns.dry_run == inp["dryRun"]
+    if os_key == "windows":
+        assert ns.lock == inp["lockWorkstation"]
 
 
 def test_windows_script_peer_desk_off_command_parses_on_macos(win_desk_off, mac_desk_off):

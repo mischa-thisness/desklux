@@ -252,12 +252,10 @@ final class DeskLuxCoordinator: Sendable {
         let syncRemote = (normScope == "peer" || (normScope == "all" && config.syncPeer))
         let scriptPath = Self.resolveDeskOffScriptPath()
 
-        var args = ["--delay", String(min(max(delayMs, 0), 30000)), "--json"]
-        if keepAwake { args.append("--keep-awake") }
-        if !muteSonos { args.append("--no-mute") }
-        if !syncRemote { args.append("--no-legion") }
-        if !includeLocal { args.append("--no-mac") }
-        if dryRun { args.append("--dry-run") }
+        let args = Self.deskOffArgs(
+            includeLocal: includeLocal, includePeer: syncRemote, keepAwake: keepAwake,
+            muteSonos: muteSonos, delayMs: delayMs, dryRun: dryRun
+        )
 
         let (ok, out, err) = await runSubprocess(executable: scriptPath, arguments: args, timeoutSeconds: 12.0)
         let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
@@ -296,9 +294,7 @@ final class DeskLuxCoordinator: Sendable {
         let includeLocal = normScope != "peer"
         let syncRemote = (normScope == "peer" || (includePeer && config.syncPeer)) && normScope != "local"
         let scriptPath = Self.resolveDeskOffScriptPath()
-        var args = ["--wake", "--json"]
-        if !syncRemote { args.append("--no-legion") }
-        if !includeLocal { args.append("--no-mac") }
+        let args = Self.deskWakeArgs(includeLocal: includeLocal, includePeer: syncRemote)
         let (ok, out, err) = await runSubprocess(executable: scriptPath, arguments: args, timeoutSeconds: 8.0)
         let detail = ok ? (syncRemote && includeLocal ? "Mesh displays woken" : "Displays woken") : (err.isEmpty ? "wake failed" : err)
         return (ok, detail, out)
@@ -312,6 +308,28 @@ final class DeskLuxCoordinator: Sendable {
         }
         let (ok, out, _) = await runSubprocess(executable: bin, arguments: ["--status"], timeoutSeconds: 3.0)
         return (ok, out.isEmpty ? "{\"keep_awake_guard_running\":false}" : out)
+    }
+
+    /// Arguments for macos/cli/desk-off. The expected lists live in spec/contracts/desk-off-argv.json,
+    /// which pytest parses with desk-off's own argparse parser.
+    static func deskOffArgs(
+        includeLocal: Bool, includePeer: Bool, keepAwake: Bool, muteSonos: Bool, delayMs: Int, dryRun: Bool
+    ) -> [String] {
+        var args = ["--delay", String(min(max(delayMs, 0), 30000)), "--json"]
+        if keepAwake { args.append("--keep-awake") }
+        if !muteSonos { args.append("--no-mute") }
+        if !includePeer { args.append("--no-legion") }
+        if !includeLocal { args.append("--no-mac") }
+        if dryRun { args.append("--dry-run") }
+        return args
+    }
+
+    /// Arguments for `desk-off --wake`; see `deskOffArgs`.
+    static func deskWakeArgs(includeLocal: Bool, includePeer: Bool) -> [String] {
+        var args = ["--wake", "--json"]
+        if !includePeer { args.append("--no-legion") }
+        if !includeLocal { args.append("--no-mac") }
+        return args
     }
 
     static func resolveDeskOffScriptPath() -> String {

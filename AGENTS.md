@@ -13,4 +13,5 @@ Read `README.md` and `mcp/README.md` for architecture, protocol, and setup detai
 - **Verification Commands:**
   - Windows build: `dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release`
   - Python compile & isolated self-test: `python3 mcp/desklux_mcp.py --self-test`
+  - Tests (hermetic: temp config, no hardware, no port 18432): `python3 -m pytest -q tests` and `dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release`. Curve math is pinned by `spec/golden/curve_vectors.json`; desk-off command lines by `spec/contracts/desk-off-argv.json`.
   - macOS build (on Apple Silicon macOS 14+): `cd macos/DeskLux && ./build.sh`

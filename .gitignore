@@ -21,6 +21,11 @@ windows/DeskLuxWin/bin/
 windows/DeskLuxWin/obj/
 windows/DeskLuxWin/publish/
 windows/DeskLuxWin/publish_stage/
+windows/DeskLuxWin.Tests/bin/
+windows/DeskLuxWin.Tests/obj/
+.venv/
+.pytest_cache/
+TestResults/
 *.exe
 *.dll
 *.pdb

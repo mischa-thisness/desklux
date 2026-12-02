@@ -174,6 +174,7 @@ desklux/
 │   └── raycast/              # 9 macOS Raycast Script Commands
 ├── windows/
 │   ├── DeskLuxWin/           # Native .NET 8 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.0)
+│   ├── DeskLuxWin.Tests/     # xUnit tests (curve vectors, CLI/argv contracts, config, REST router)
 │   ├── display-off/          # Native C# Windows display-off helper (DisplayOff.cs -> display-off.exe)
 │   ├── bin/                  # desk-brightness.cmd, desk-off.cmd, desk-off.py
 │   ├── raycast/              # 9 Windows Raycast Script Commands
@@ -187,7 +188,11 @@ desklux/
 │   ├── config.schema.json    # JSON Schema: single definition of config.json (keys, types, defaults)
 │   ├── validate_config.py    # Stdlib validator used by CI (example + every program's defaults)
 │   └── config.example.json   # Example ~/.config/desk-brightness/config.json
-├── .github/workflows/ci.yml  # CI: .NET 8 build, Python MCP self-test & zero-PII hygiene gate
+├── spec/
+│   ├── golden/               # curve_vectors.json: expected curve math for every implementation
+│   └── contracts/            # desk-off-argv.json: command lines the apps pass to desk-off
+├── tests/                    # pytest suite (vectors, argv contracts, MCP core); hermetic, no hardware
+├── .github/workflows/ci.yml  # CI: .NET 8 build + xUnit, pytest, MCP self-test, display-off-kbd self-test & zero-PII hygiene gate
 ├── llms.txt                  # Machine-readable AI discovery index
 ├── AGENTS.md                 # Developer / coding-agent quick context
 ├── SECURITY.md               # Security architecture & vulnerability disclosure policy
