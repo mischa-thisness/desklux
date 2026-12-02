@@ -258,8 +258,8 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
    - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.
    - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes unless `"force": true` is passed.
    - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking.
-4. **If `config.json` cannot be read (typo, trailing comma, wrong value type):** no DeskLux program overwrites it. Defaults are only written when the file does not exist. The unreadable file stays in place and is copied once to `config.json.corrupt-<timestamp>`; the running app keeps the last settings it loaded successfully, refuses to save, and reports the problem in its status line, on the CLI's stderr, and in `desklux_diagnostics` (`config.valid: false`, `config.error`, `config.corrupt_copy`). Fix the file and it is picked up again. Every successful save also keeps the previous file as `config.json.bak`.
    - `"agentRemoteToken"` (default `""`, env `DESKLUX_MCP_TOKEN`) & `"agentAllowRemote"` (default `false`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
+4. **If `config.json` cannot be read (typo, trailing comma, wrong value type):** no DeskLux program overwrites it. Defaults are only written when the file does not exist. The unreadable file stays in place and is copied once to `config.json.corrupt-<timestamp>`; the running app keeps the last settings it loaded successfully, refuses to save, and reports the problem in its status line, on the CLI's stderr, and in `desklux_diagnostics` (`config.valid: false`, `config.error`, `config.corrupt_copy`). Fix the file and it is picked up again. Every successful save also keeps the previous file as `config.json.bak`.
 
 ---
 
