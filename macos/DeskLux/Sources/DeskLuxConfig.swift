@@ -666,7 +666,10 @@ struct DeskLuxConfig: Codable, Sendable {
         self.sonosIp = try c.decodeIfPresent(String.self, forKey: .sonosIp) ?? ""
         self.sonosInterface = try c.decodeIfPresent(String.self, forKey: .sonosInterface) ?? ""
         self.schedule = try c.decodeIfPresent(ScheduleConfig.self, forKey: .schedule) ?? ScheduleConfig()
-        self.agentMcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentMcpEnabled) ?? true
+        // Guardrails that default to true must not fall back to true on an explicit null:
+        // decode() throws on null, so the file is treated as unreadable (last good / fail closed),
+        // matching the C# and Python loaders.
+        self.agentMcpEnabled = try c.contains(.agentMcpEnabled) ? c.decode(Bool.self, forKey: .agentMcpEnabled) : true
         let decodedPort = try c.decodeIfPresent(Int.self, forKey: .agentMcpPort) ?? 18432
         self.agentMcpPort = (1024...65535).contains(decodedPort) ? decodedPort : 18432
         self.agentRemoteToken = try c.decodeIfPresent(String.self, forKey: .agentRemoteToken) ?? ""
@@ -675,7 +678,7 @@ struct DeskLuxConfig: Codable, Sendable {
         let maxN = try c.decodeIfPresent(Double.self, forKey: .agentMaxNits) ?? 450.0
         self.agentMinNits = min(max(minN, 15.0), 500.0)
         self.agentMaxNits = min(max(maxN, self.agentMinNits), 500.0)
-        self.agentAllowDisplayPower = try c.decodeIfPresent(Bool.self, forKey: .agentAllowDisplayPower) ?? true
+        self.agentAllowDisplayPower = try c.contains(.agentAllowDisplayPower) ? c.decode(Bool.self, forKey: .agentAllowDisplayPower) : true
         self.agentAllowLock = try c.decodeIfPresent(Bool.self, forKey: .agentAllowLock) ?? false
         let steps = try c.decodeIfPresent([Double].self, forKey: .nitsSteps) ?? Self.defaultSteps
         self.nitsSteps = (steps.count >= 2 ? steps : Self.defaultSteps).sorted()

@@ -217,8 +217,17 @@ def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+# Agent guardrails must be real JSON booleans. A string such as "false" would be truthy here
+# (while the C# and Swift loaders reject it), so a non-boolean value makes the file invalid and
+# the loader keeps the last good config or fails closed instead of silently enabling access.
+AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock")
+
+
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     merged = _deep_merge(DEFAULT_CONFIG, migrate_config(cfg))
+    for key in AGENT_GUARDRAIL_BOOL_KEYS:
+        if not isinstance(merged.get(key), bool):
+            raise ValueError(f"'{key}' must be true or false")
     for derived in DERIVED_CONFIG_KEYS:
         merged.pop(derived, None)
     port = int(merged.get("agentMcpPort") or DEFAULT_PORT)
@@ -2858,6 +2867,17 @@ def run_self_test() -> int:
             ok, fc = call_tool("desklux_brightness", {"action": "set_nits", "nits": 120})
             assert (not ok) and fc["error"] == "agent_mcp_disabled" and fc.get("config_error"), "Unreadable config did not fail closed"
             assert tmp_cfg.read_bytes() == unreadable, "Unreadable config.json was overwritten"
+            # A non-boolean guardrail (e.g. the string "false") is invalid, never truthy
+            for bad_flag in (b'"false"', b'0', b'null'):
+                flag_bytes = b'{"agentMcpEnabled": ' + bad_flag + b'}'
+                tmp_cfg.write_bytes(flag_bytes)
+                with _CONFIG_STATE_LOCK:
+                    _LAST_GOOD_CONFIG = None
+                flagged = load_config()
+                assert flagged["agentMcpEnabled"] is False, f"agentMcpEnabled={bad_flag!r} did not fail closed"
+                ok, fc = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+                assert (not ok) and fc["error"] == "agent_mcp_disabled"
+                assert tmp_cfg.read_bytes() == flag_bytes
 
             print(json.dumps({
                 "ok": True,
@@ -2869,7 +2889,7 @@ def run_self_test() -> int:
                 "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup",
                                   "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
                                  + (["defaults_match_schema"] if schema_checked else []),
-                "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed"],
+                "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed", "non_boolean_guardrail_fails_closed"],
                 "peer_checks": ["mesh_token_only_to_trusted_https_origin", "http_peer_url_rejected", "ping_requires_https"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
