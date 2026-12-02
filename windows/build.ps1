@@ -38,6 +38,9 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXIT
 $trayTask = $null
 if ($RestartTray) {
     $trayTask = Get-ScheduledTask -TaskPath '\' -TaskName 'DeskLuxWin-Tray' -ErrorAction SilentlyContinue
+    if ($trayTask -and $trayTask.Principal.RunLevel -eq 'Highest') {
+        Write-Warning "\DeskLuxWin-Tray runs with highest privileges; the app then refuses to run its display-power helpers. Run windows\install.ps1 (not elevated) to replace it with a least-privilege task."
+    }
     if ($trayTask) {
         Write-Host "==> Stopping \DeskLuxWin-Tray ..."
         Stop-ScheduledTask -InputObject $trayTask -ErrorAction SilentlyContinue

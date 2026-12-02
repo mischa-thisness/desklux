@@ -53,7 +53,34 @@ public static class HelperPaths
         return null;
     }
 
-    public static string? Find(string fileName) => Find(fileName, AppDirectory, LegacyBinDirectory);
+    /// <summary>
+    /// True when DeskLuxWin runs with an elevated (administrator) token, for example from an old
+    /// \DeskLuxWin-Tray task registered with highest privileges. Every helper location and the
+    /// per-user Python are writable by unelevated code, so an elevated process never runs them.
+    /// Fails closed: if the token cannot be inspected, the process is treated as elevated.
+    /// </summary>
+    public static bool RunningElevated { get; } = DetectElevated();
+
+    private static bool DetectElevated()
+    {
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return new System.Security.Principal.WindowsPrincipal(identity)
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
+    public const string ElevatedRefusal =
+        "DeskLuxWin is running elevated; it does not run its user-writable display-power helpers with " +
+        "administrator rights. Start it unelevated (windows/install.ps1 registers a least-privilege task).";
+
+    public static string? Find(string fileName) =>
+        RunningElevated ? null : Find(fileName, AppDirectory, LegacyBinDirectory);
 
     /// <summary>Where a missing helper is expected, for error messages.</summary>
     public static string ExpectedPath(string fileName) => Path.Combine(AppDirectory, fileName);
@@ -65,6 +92,7 @@ public static class HelperPaths
     /// </summary>
     public static (string Exe, string[] PrefixArgs)? FindPython()
     {
+        if (RunningElevated) return null;
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);

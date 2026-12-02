@@ -463,6 +463,8 @@ public sealed class DeskLuxCoordinator : IDisposable
 
     internal static string MissingDeskOffHelperMessage(string? script, bool pythonFound)
     {
+        if (HelperPaths.RunningElevated)
+            return HelperPaths.ElevatedRefusal;
         if (script == null)
             return $"desk-off.py not found next to DeskLuxWin.exe ({HelperPaths.AppDirectory}); run windows/install.ps1.";
         if (!pythonFound)

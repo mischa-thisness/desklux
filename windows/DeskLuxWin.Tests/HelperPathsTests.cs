@@ -70,6 +70,16 @@ public sealed class HelperPathsTests : IDisposable
     }
 
     [Fact]
+    public void ElevatedProcessRunsNoUserWritableHelper()
+    {
+        if (!HelperPaths.RunningElevated) return;
+        Assert.Null(HelperPaths.Find(HelperPaths.DisplayOffExe));
+        Assert.Null(HelperPaths.Find(HelperPaths.DeskOffScript));
+        Assert.Null(HelperPaths.FindPython());
+        Assert.Equal(HelperPaths.ElevatedRefusal, DeskLuxCoordinator.MissingDeskOffHelperMessage("x", true));
+    }
+
+    [Fact]
     public void PInvokesLoadOnlyFromSystem32()
     {
         var attr = typeof(HelperPaths).Assembly
