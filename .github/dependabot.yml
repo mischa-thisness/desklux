@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # NuGet packages of the Windows app and its tests. Keeps System.Management and the test
+  # stack on a supported line; a .NET end of support also shows up here as stale packages.
+  - package-ecosystem: "nuget"
+    directories:
+      - "/windows/DeskLuxWin"
+      - "/windows/DeskLuxWin.Tests"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

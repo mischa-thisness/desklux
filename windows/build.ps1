@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Build and publish DeskLuxWin (.NET 8 WPF single-file) into windows/DeskLuxWin/publish.
+    Build and publish DeskLuxWin (.NET 10 WPF single-file) into windows/DeskLuxWin/publish.
     The publish folder is a complete app folder: DeskLuxWin.exe plus the helpers it resolves
     from its own directory (desk-off.py, desk-off.cmd, desk-brightness.cmd and, with
     -BuildDisplayOff, display-off.exe). To install it for daily use (per-user Programs folder,

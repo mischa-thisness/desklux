@@ -779,6 +779,23 @@ def _no_hardware() -> bool:
     return os.environ.get("DESKLUX_NO_HARDWARE", "").strip() == "1"
 
 
+def _dev_build_exes(release_dir: Path) -> List[Path]:
+    """DeskLuxWin.exe under bin/Release/net<N>-windows*, newest target framework first.
+
+    Globbing keeps the lookup working when the project is retargeted (net10.0-windows today),
+    instead of baking one framework name into the path.
+    """
+    def tfm_version(p: Path) -> Tuple[int, ...]:
+        m = re.match(r"net(\d+)\.(\d+)-windows", p.parent.name)
+        return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+    try:
+        found = list(release_dir.glob("net*-windows*/DeskLuxWin.exe"))
+    except OSError:
+        return []
+    return sorted(found, key=tfm_version, reverse=True)
+
+
 def _find_local_cli() -> Optional[Path]:
     if _no_hardware():
         return None
@@ -789,7 +806,7 @@ def _find_local_cli() -> Optional[Path]:
             # Install folder written by windows/install.ps1.
             *([Path(local_app_data) / "Programs" / "DeskLux" / "DeskLuxWin.exe"] if local_app_data else []),
             REPO_ROOT / "windows" / "DeskLuxWin" / "publish" / "DeskLuxWin.exe",
-            REPO_ROOT / "windows" / "DeskLuxWin" / "bin" / "Release" / "net8.0-windows" / "DeskLuxWin.exe",
+            *_dev_build_exes(REPO_ROOT / "windows" / "DeskLuxWin" / "bin" / "Release"),
             Path.home() / ".local" / "bin" / "DeskLuxWin.exe",
         ]
         for c in candidates:

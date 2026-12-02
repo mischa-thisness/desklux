@@ -34,7 +34,7 @@ Licensed under the [MIT License](LICENSE).
 ## Highlights
 
 - **AI-Native / Full MCP Controllability (Zero Dependencies):**
-  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18432/mcp`):** Built directly into both `DeskLux.app` (Swift POSIX loopback server) and `DeskLuxWin.exe` (C# .NET 8 TCP server) — connect Antigravity, Claude Code, Cursor, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node runtime required.
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18432/mcp`):** Built directly into both `DeskLux.app` (Swift POSIX loopback server) and `DeskLuxWin.exe` (C# .NET 10 TCP server) — connect Antigravity, Claude Code, Cursor, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node runtime required.
   - **Universal Stdio & Standalone HTTP MCP:** Zero-dependency Python 3.9+ stdlib server (`mcp/desklux_mcp.py`, macOS/Windows/Linux, fast-path live proxy + full standalone fallback + `--http` mode + isolated `--self-test`) plus native zero-Python `DeskLuxWin.exe --mcp` on Windows.
   - **10 Intent-Shaped Read & Write Tools + 4 Live Resources + 3 Prompts:** Full control over calibrated nits/percent luminance, smooth brightness ramps, 1-call lighting presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, custom), keep-awake display power (`displays_off_awake`, `displays_wake`, `desk_off`), calibration curves & trims, peer workstation routes, cross-peer sync, circadian schedules, configuration, and hardware diagnostics.
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt), [AGENTS.md](AGENTS.md), and portable [skills/desklux/SKILL.md](skills/desklux/SKILL.md).
@@ -174,7 +174,7 @@ desklux/
 │   ├── raycast/              # 9 macOS Raycast Script Commands
 │   └── install.sh            # Build + install: helpers in DeskLux.app, ~/.local/bin links, LaunchAgent
 ├── windows/
-│   ├── DeskLuxWin/           # Native .NET 8 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.0)
+│   ├── DeskLuxWin/           # Native .NET 10 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.0)
 │   ├── DeskLuxWin.Tests/     # xUnit tests (curve vectors, CLI/argv contracts, config, REST router)
 │   ├── display-off/          # Native C# Windows display-off helper (DisplayOff.cs -> display-off.exe)
 │   ├── bin/                  # desk-brightness.cmd, desk-off.cmd, desk-off.py
@@ -194,7 +194,7 @@ desklux/
 │   ├── golden/               # curve_vectors.json: expected curve math for every implementation
 │   └── contracts/            # desk-off-argv.json: command lines the apps pass to desk-off
 ├── tests/                    # pytest suite (vectors, argv contracts, MCP core); hermetic, no hardware
-├── .github/workflows/ci.yml  # CI: .NET 8 build + xUnit, pytest, MCP self-test, display-off-kbd self-test & zero-PII hygiene gate
+├── .github/workflows/ci.yml  # CI: .NET 10 build + xUnit, pytest, MCP self-test, display-off-kbd self-test & zero-PII hygiene gate
 ├── llms.txt                  # Machine-readable AI discovery index
 ├── AGENTS.md                 # Developer / coding-agent quick context
 ├── SECURITY.md               # Security architecture & vulnerability disclosure policy
@@ -211,7 +211,7 @@ desklux/
 | Platform | Required | Optional (for extra features) |
 |---|---|---|
 | **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), [BetterDisplay Pro](https://github.com/waydabber/BetterDisplay) with Local HTTP server enabled on `:55777` | Hammerspoon (global hotkeys), Raycast, Python 3.9+, Tailscale peer mesh (`:8443`) |
-| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build from source) | Raycast, Python 3.9+ (for `desk-off.py` / `mcp/desklux_mcp.py`), Tailscale peer mesh (`:8443`) |
+| **Windows 11** | Windows 11 (x64), [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or .NET 10 SDK to build from source; pinned by `windows/global.json`) | Raycast, Python 3.9+ (for `desk-off.py` / `mcp/desklux_mcp.py`), Tailscale peer mesh (`:8443`) |
 | **Linux / Headless** | Python 3.9+ | Runs `mcp/desklux_mcp.py` in stdio or `--http` mode |
 
 ### 2. Build & Run
@@ -231,7 +231,7 @@ cd desklux\windows
 | `desk-off.py`, `desk-off.cmd` | display power across both machines and Sonos mute (needs Python 3.9+ from python.org) |
 | `desk-brightness.cmd` | `DeskLuxWin.exe` shim for shells and scripts |
 
-The app looks for its helpers in its own folder, so moving or cleaning the git checkout does not affect the installed copy. Helpers hand-copied to `~\.local\bin` by older setups are only used when the installed copy is missing; `install.ps1` lists them so they can be deleted. For development, `.\build.ps1 -BuildDisplayOff` publishes the same layout to `windows\DeskLuxWin\publish`, and `dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release` only compiles.
+The app looks for its helpers in its own folder, so moving or cleaning the git checkout does not affect the installed copy. Helpers hand-copied to `~\.local\bin` by older setups are only used when the installed copy is missing; `install.ps1` lists them so they can be deleted. For development, `.\build.ps1 -BuildDisplayOff` publishes the same layout to `windows\DeskLuxWin\publish`, and `dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release` only compiles. The app targets .NET 10 (LTS) and is published framework-dependent, so an install made with the earlier .NET 8 build needs the .NET 10 Desktop Runtime before `install.ps1` is run again; the .NET 8 runtime can be removed afterwards.
 
 #### macOS
 ```bash

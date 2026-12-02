@@ -91,14 +91,15 @@ jobs:
           PY
 
   windows-dotnet-build:
-    name: Windows DeskLuxWin (.NET 8 Release)
+    name: Windows DeskLuxWin (.NET 10 Release)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          # SDK pinned by windows/global.json (10.0.x, rollForward latestFeature).
+          global-json-file: windows/global.json
 
       - name: Build DeskLuxWin
         run: dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release --nologo
@@ -110,8 +111,9 @@ jobs:
         shell: pwsh
         run: |
           python -c '
-          import json, subprocess
-          r = subprocess.run(["windows/DeskLuxWin/bin/Release/net8.0-windows/DeskLuxWin.exe", "--mcp-config", "http"], capture_output=True, text=True, check=True)
+          import glob, json, subprocess
+          exe, = glob.glob("windows/DeskLuxWin/bin/Release/net*-windows/DeskLuxWin.exe")
+          r = subprocess.run([exe, "--mcp-config", "http"], capture_output=True, text=True, check=True)
           cfg = json.loads(r.stdout)
           assert cfg["mcpServers"]["desklux"]["url"].endswith("/mcp")
           print("DeskLuxWin --mcp-config verified:", cfg["mcpServers"]["desklux"]["url"])
@@ -121,8 +123,9 @@ jobs:
         shell: pwsh
         run: |
           python -c '
-          import subprocess, sys
-          r = subprocess.run(["windows/DeskLuxWin/bin/Release/net8.0-windows/DeskLuxWin.exe", "--print-default-config"], capture_output=True, check=True)
+          import glob, subprocess, sys
+          exe, = glob.glob("windows/DeskLuxWin/bin/Release/net*-windows/DeskLuxWin.exe")
+          r = subprocess.run([exe, "--print-default-config"], capture_output=True, check=True)
           sys.exit(subprocess.run([sys.executable, "config/validate_config.py", "--defaults", "-"], input=r.stdout).returncode)
           '
 

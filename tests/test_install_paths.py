@@ -88,3 +88,13 @@ def test_windows_desk_off_runs_bundled_mac_desk_off_first(win_desk_off):
     assert cmd.startswith("D=/Applications/DeskLux.app/Contents/Resources/bin/desk-off; ")
     assert '"$HOME/.local/bin/desk-off"' in cmd
     assert cmd.endswith('"$D"')
+
+
+def test_dev_build_lookup_is_framework_agnostic(mcp, tmp_path):
+    release = tmp_path / "bin" / "Release"
+    assert mcp._dev_build_exes(release) == []
+    old = _touch(release / "net8.0-windows" / "DeskLuxWin.exe")
+    new = _touch(release / "net10.0-windows" / "DeskLuxWin.exe")
+    _touch(release / "net10.0-windows" / "other.exe")
+    # Newest target framework first (numeric, not string order: net10 > net8).
+    assert mcp._dev_build_exes(release) == [new, old]

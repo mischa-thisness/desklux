@@ -5,7 +5,7 @@ Thank you for your interest in contributing to **DeskLux**!
 ## Development Setup
 
 ### Windows 11 (`windows/DeskLuxWin`)
-Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows 11 (x64):
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (LTS) on Windows 11 (x64); `windows/global.json` pins SDK 10.0.x for commands run from inside `windows`:
 ```powershell
 dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release
 # Optional full publish + display-off helper build:
