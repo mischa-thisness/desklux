@@ -152,6 +152,16 @@ def test_fallback_reports_macos_lock_as_unsupported(mcp, monkeypatch):
     assert not ok and res["error"] == "lock_unsupported_on_macos"
 
 
+def test_macos_lock_dry_run_reports_unsupported(mcp, monkeypatch):
+    """A dry run must not claim success for a request the real call rejects."""
+    monkeypatch.setattr(mcp, "host_os_key", lambda: "macos")
+    core = mcp.DeskLuxAgentCore(port=0)
+    ok, res = core._exec_display_power({"action": "desk_off", "lock": True, "dry_run": True})
+    assert not ok and res["error"] == "lock_unsupported_on_macos"
+    ok, res = core._exec_display_power({"action": "displays_wake", "lock": True, "dry_run": True})
+    assert ok and res["dry_run"] is True
+
+
 NATIVE_CONTRACT = json.loads(
     (Path(__file__).resolve().parent.parent / "spec" / "contracts" / "desk-off-argv.json").read_text(encoding="utf-8")
 )

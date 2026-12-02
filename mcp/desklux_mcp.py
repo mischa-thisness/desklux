@@ -1718,6 +1718,10 @@ class DeskLuxAgentCore:
         if scope not in DISPLAY_POWER_SCOPES:
             return False, {"ok": False, "error": "invalid_scope", "scope": scope, "allowed": list(DISPLAY_POWER_SCOPES)}
 
+        if lock_ws and action != "displays_wake" and host_os_key() == "macos":
+            # Checked before the dry-run return so a dry run reports what the real call would.
+            return False, {"ok": False, "action": action, "scope": scope, "error": "lock_unsupported_on_macos"}
+
         keep_awake = action == "displays_off_awake" or bool(args.get("keep_awake", False))
         mute_sonos = bool(args.get("mute_sonos", action == "desk_off"))
         if dry_run or _no_hardware():
