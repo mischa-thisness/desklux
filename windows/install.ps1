@@ -100,6 +100,14 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Copy-Item -Path (Join-Path $publishDir '*') -Destination $installDir -Recurse -Force
 
 $taskRegistered = $false
+$existingTask = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName -ErrorAction SilentlyContinue
+if ($existingTask -and $existingTask.Principal.RunLevel -eq 'Highest') {
+    # An elevated tray would run user-writable helpers with high integrity; replace or remove it.
+    Write-Warning "The existing \$taskName task runs with highest privileges; it is replaced by a least-privilege task."
+}
+if ($NoAutostart -and $existingTask) {
+    Write-Warning "-NoAutostart: the existing \$taskName task was left as it is ($($existingTask.Actions[0].Execute))."
+}
 if (-not $NoAutostart) {
     Write-Host "==> Registering logon task \$taskName (user $userId, RunLevel Limited) ..."
     $action    = New-ScheduledTaskAction -Execute $exe -Argument '--tray' -WorkingDirectory $installDir
@@ -110,6 +118,11 @@ if (-not $NoAutostart) {
     try {
         Register-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Action $action -Trigger $trigger `
             -Principal $principal -Settings $settings -Force | Out-Null
+        $registered = Get-ScheduledTask -TaskPath $taskPath -TaskName $taskName
+        if ($registered.Principal.RunLevel -ne 'Limited') {
+            Unregister-ScheduledTask -TaskPath $taskPath -TaskName $taskName -Confirm:$false
+            throw "\$taskName was registered with RunLevel $($registered.Principal.RunLevel); removed it."
+        }
         $taskRegistered = $true
     } catch {
         Write-Warning ("Could not register \$taskName ($($_.Exception.Message)). An older task with the same " +

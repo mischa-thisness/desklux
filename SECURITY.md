@@ -29,6 +29,12 @@ DeskLux is designed to operate with **zero cloud dependencies**. All display lum
    - A peer whose origin is not on that list is still stored and can be pinged, but the ping is a plain health probe without an `Authorization` header and sync to it is refused with "Peer URL origin is not trusted for the mesh token". `desklux_peers` and `desklux_status` report this as `mesh_token_trusted: false`.
    - `http://` peer URLs, URLs with embedded credentials, a query or a fragment are rejected by `desklux_peers upsert`; an `http://` URL already present in a hand-edited config is never contacted. Peer requests do not follow HTTP redirects.
    - If the agent API was ever reachable by software you do not trust while running a version before this change, rotate the mesh token on both machines.
+7. **Installed Binaries, Helpers and Autostart Run Without Elevation:**
+   - `windows/install.ps1` installs to `%LOCALAPPDATA%\Programs\DeskLux` (outside the git checkout) and registers the `\DeskLuxWin-Tray` logon task for the current user with `RunLevel Limited`; it checks the registered task and stops if it would run elevated. The tray app therefore runs at the same integrity level as the user, so code planted in a user-writable folder never gains elevation through it. Never re-create the task with "Run with highest privileges".
+   - `DeskLuxWin.exe` and `display-off.exe` load their system DLLs (`dxva2`, `shcore`, `user32`, ...) from System32 only (`DefaultDllImportSearchPaths`), not from the application folder.
+   - Helpers (`display-off.exe`, `desk-off.py`) are resolved from the app's own folder, with `~/.local/bin` only as a fallback for older installs; a git checkout at a fixed path is never used. Python for `desk-off.py` is taken from the standard python.org install folders only, never from a bare `python` on `PATH`.
+   - On macOS, `macos/install.sh` builds `display-off-kbd` into `DeskLux.app/Contents/Helpers` and signs it with the bundle, and links the CLI helpers from `~/.local/bin`. The app is ad-hoc signed without hardened runtime; distributing signed releases (Authenticode on Windows, Developer ID with `--options runtime` on macOS) is not set up yet.
+   - If an older setup created `\DeskLuxWin-Tray` with highest privileges or runs the app from a checkout's `publish` folder, delete that task from an elevated prompt (`schtasks /Delete /TN \DeskLuxWin-Tray /F`) and run `windows\install.ps1` from a normal prompt.
 
 ## Reporting a Vulnerability
 

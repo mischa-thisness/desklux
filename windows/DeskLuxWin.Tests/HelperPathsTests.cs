@@ -69,6 +69,17 @@ public sealed class HelperPathsTests : IDisposable
         if (py is { } found) Assert.True(Path.IsPathFullyQualified(found.Exe), found.Exe);
     }
 
+    [Fact]
+    public void PInvokesLoadOnlyFromSystem32()
+    {
+        var attr = typeof(HelperPaths).Assembly
+            .GetCustomAttributes(typeof(System.Runtime.InteropServices.DefaultDllImportSearchPathsAttribute), false)
+            .Cast<System.Runtime.InteropServices.DefaultDllImportSearchPathsAttribute>()
+            .SingleOrDefault();
+        Assert.NotNull(attr);
+        Assert.Equal(System.Runtime.InteropServices.DllImportSearchPath.System32, attr!.Paths);
+    }
+
     // Mirrors sleep_legion_displays in windows/bin/desk-off.py, which the local-only fallback replaces.
     [Theory]
     [InlineData(false, false, 220, false, "--delay 220")]

@@ -5,6 +5,9 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 
+// All P/Invokes target system DLLs; never load them from the exe's folder or PATH.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 internal static class Program
 {
     private const uint WM_SYSCOMMAND = 0x0112;
