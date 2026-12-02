@@ -171,14 +171,16 @@ desklux/
 │   ├── display-off-kbd/      # Native Objective-C keyboard-wake display-off helper (main.m)
 │   ├── hammerspoon/          # Desk Off (⌃⌥⌘0) & DeskLux (⌃⌥⌘ - / = / L) Lua bindings
 │   ├── launchagents/         # us.thisness.desklux.plist LaunchAgent template
-│   └── raycast/              # 9 macOS Raycast Script Commands
+│   ├── raycast/              # 9 macOS Raycast Script Commands
+│   └── install.sh            # Build + install: helpers in DeskLux.app, ~/.local/bin links, LaunchAgent
 ├── windows/
 │   ├── DeskLuxWin/           # Native .NET 8 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.0)
 │   ├── DeskLuxWin.Tests/     # xUnit tests (curve vectors, CLI/argv contracts, config, REST router)
 │   ├── display-off/          # Native C# Windows display-off helper (DisplayOff.cs -> display-off.exe)
 │   ├── bin/                  # desk-brightness.cmd, desk-off.cmd, desk-off.py
 │   ├── raycast/              # 9 Windows Raycast Script Commands
-│   └── build.ps1             # Single-command publish (-RestartTray, -BuildDisplayOff, -ExportIcon)
+│   ├── build.ps1             # Publish app + helpers to DeskLuxWin/publish (-BuildDisplayOff, -RestartTray, -ExportIcon)
+│   └── install.ps1           # Build + install to %LOCALAPPDATA%\Programs\DeskLux, logon task, start
 ├── mcp/
 │   ├── desklux_mcp.py        # Universal zero-dependency Python 3.9+ stdlib stdio & --http MCP server
 │   └── README.md             # MCP client configs, REST/SSE examples & safety guardrails
@@ -218,17 +220,31 @@ desklux/
 ```powershell
 git clone https://github.com/mischa-thisness/desklux.git
 cd desklux\windows
-.\build.ps1 -RestartTray -BuildDisplayOff
+.\install.ps1            # add -AddToPath to use desk-brightness / desk-off from any shell
 ```
-*(Or build without publishing/restarting via `dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release`.)*
+`install.ps1` builds the app (`build.ps1 -BuildDisplayOff`), copies it and its helpers to `%LOCALAPPDATA%\Programs\DeskLux`, registers the `\DeskLuxWin-Tray` logon task for the current user with least privilege (`RunLevel Limited`, never elevated), starts the tray app and prints what it installed. Run it from a normal (not elevated) prompt; run it again after pulling to update, or with `-Uninstall` to remove the app, task and PATH entry. `-NoAutostart`, `-NoStart` and `-SkipBuild` skip those steps.
+
+| Installed to `%LOCALAPPDATA%\Programs\DeskLux` | Used by |
+|---|---|
+| `DeskLuxWin.exe` | tray app, CLI, MCP; the Mac peer runs it from here |
+| `display-off.exe` | display power (the app calls it directly for local-only display off/wake) |
+| `desk-off.py`, `desk-off.cmd` | display power across both machines and Sonos mute (needs Python 3.9+ from python.org) |
+| `desk-brightness.cmd` | `DeskLuxWin.exe` shim for shells and scripts |
+
+The app looks for its helpers in its own folder, so moving or cleaning the git checkout does not affect the installed copy. Helpers hand-copied to `~\.local\bin` by older setups are only used when the installed copy is missing; `install.ps1` lists them so they can be deleted. For development, `.\build.ps1 -BuildDisplayOff` publishes the same layout to `windows\DeskLuxWin\publish`, and `dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release` only compiles.
 
 #### macOS
 ```bash
 git clone https://github.com/mischa-thisness/desklux.git
-cd desklux/macos/DeskLux
-./build.sh --with-display-off --restart
+cd desklux/macos
+./install.sh
 ```
-To launch automatically at login, copy `macos/launchagents/us.thisness.desklux.plist` to `~/Library/LaunchAgents/` and bootstrap it with `launchctl`.
+`install.sh` builds `/Applications/DeskLux.app` (`DeskLux/build.sh --with-display-off`), which carries its helpers (`Contents/Resources/bin/desk-off` and `desk-brightness`, signed `Contents/Helpers/display-off-kbd`), links them from `~/.local/bin` for Raycast, Hammerspoon, your shell and the Windows peer, installs and loads the LaunchAgent `us.thisness.desklux` so the app starts at login, and prints what it installed. Options: `--no-autostart`, `--no-build`, `--bin-dir DIR`, `--uninstall` (removes the links and the LaunchAgent). An older hand-copied helper in `~/.local/bin` is kept as `<name>.pre-install`. Allow Accessibility and Input Monitoring when macOS asks, and add `~/.local/bin` to `PATH` if the script says it is missing.
+
+BetterDisplay must show the Mac displays under the names in `displays.<name>.macName` (defaults `Retina` for the built-in panel and `Swift` for the external monitor); rename them in BetterDisplay or change `macName` in `config.json`.
+
+#### Two machines (peer sync, cross-machine display power)
+Run the install script on both machines, then list both in `peers` (see [Configuration](#configuration-configdesk-brightnessconfigjson)). Machines reach each other through a Tailscale peer-mesh service on `:8443` that runs commands for a bearer token (`~/.config/antigravity-mesh/token`); it is not part of this repository. The Mac runs `%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe` and `display-off.exe` on the PC, and the PC runs `desk-off` from `DeskLux.app` (or `~/.local/bin`) on the Mac, so both machines need the installed layout above. Without the mesh each machine works on its own.
 
 #### Universal Python MCP Server (Any OS)
 ```bash

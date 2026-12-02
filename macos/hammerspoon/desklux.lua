@@ -31,8 +31,14 @@ function deskOffAllDisplaysAndMute(dryRun)
   clearDeskOffTimers()
 
   local home = os.getenv("HOME")
-  local deskOffBin = home .. "/.local/bin/desk-off"
-  local displayOffKbdBin = home .. "/.local/bin/display-off-kbd"
+  -- Helpers ship inside DeskLux.app (macos/install.sh); ~/.local/bin is the fallback for older installs.
+  local appContents = "/Applications/DeskLux.app/Contents"
+  local function bundledOr(bundled, legacy)
+    if hs.fs.attributes(bundled) then return bundled end
+    return legacy
+  end
+  local deskOffBin = bundledOr(appContents .. "/Resources/bin/desk-off", home .. "/.local/bin/desk-off")
+  local displayOffKbdBin = bundledOr(appContents .. "/Helpers/display-off-kbd", home .. "/.local/bin/display-off-kbd")
 
   if not dryRun then
     SonosBeamCtrl.muted = true

@@ -120,6 +120,14 @@ SWIFT
 iconutil -c icns "$ICONSET" -o "${BUILD_OUT}/AppIcon.icns"
 rm -rf "$ICON_TMP"
 
+if [ "$WITH_DISPLAY_OFF" -eq 1 ]; then
+  echo "==> 2b. Compiling native display-off-kbd (bundled into Contents/Helpers)..."
+  clang -fobjc-arc -O2 -Wall -Wextra -Werror \
+    -framework Cocoa -framework IOKit -framework CoreGraphics -framework ApplicationServices \
+    "${PROJECT_DIR}/../display-off-kbd/main.m" \
+    -o "${BUILD_OUT}/display-off-kbd"
+fi
+
 echo "==> 3. Packaging & ad-hoc signing ${APP_BUNDLE}..."
 pkill -x "$APP_NAME" 2>/dev/null || true
 sleep 0.25
@@ -130,18 +138,23 @@ cp "${PROJECT_DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 cp "${BUILD_OUT}/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 
-codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
-ls -lh "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+# CLI helpers ship inside the bundle; macos/install.sh links them from ~/.local/bin.
+mkdir -p "${APP_BUNDLE}/Contents/Resources/bin"
+for tool in desk-off desk-brightness; do
+  cp "${PROJECT_DIR}/../cli/${tool}" "${APP_BUNDLE}/Contents/Resources/bin/${tool}"
+  chmod +x "${APP_BUNDLE}/Contents/Resources/bin/${tool}"
+done
 
 if [ "$WITH_DISPLAY_OFF" -eq 1 ]; then
-  echo "==> 4. Compiling native display-off-kbd -> ~/.local/bin/display-off-kbd..."
-  mkdir -p "${HOME}/.local/bin"
-  clang -fobjc-arc -O2 -Wall -Wextra -Werror \
-    -framework Cocoa -framework IOKit -framework CoreGraphics -framework ApplicationServices \
-    "${PROJECT_DIR}/../display-off-kbd/main.m" \
-    -o "${HOME}/.local/bin/display-off-kbd"
-  ls -lh "${HOME}/.local/bin/display-off-kbd"
+  mkdir -p "${APP_BUNDLE}/Contents/Helpers"
+  cp "${BUILD_OUT}/display-off-kbd" "${APP_BUNDLE}/Contents/Helpers/display-off-kbd"
+  chmod +x "${APP_BUNDLE}/Contents/Helpers/display-off-kbd"
+  codesign --force --sign - --identifier "${BUNDLE_ID}.display-off-kbd" "${APP_BUNDLE}/Contents/Helpers/display-off-kbd"
 fi
+
+# Nested code (Contents/Helpers) is signed above; signing the bundle seals it and the scripts.
+codesign --force --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+ls -lh "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 
 if [ "$RESTART" -eq 1 ]; then
   PLIST="${HOME}/Library/LaunchAgents/${BUNDLE_ID}.plist"

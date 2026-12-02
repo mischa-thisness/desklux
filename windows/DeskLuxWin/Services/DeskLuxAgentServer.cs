@@ -1652,8 +1652,11 @@ public sealed class DeskLuxAgentServer : IDisposable
 
         var localSnap = await Task.Run(() => _coord.LocalEngine.QuerySnapshot(cfg, includeDdcForSdr: true)).ConfigureAwait(false);
         int? wmi = _coord.LocalEngine.GetWmiBrightness();
-        bool displayOffExists = File.Exists(Path.Combine(home, ".local", "bin", "display-off.exe"));
-        bool deskOffExists = File.Exists(DeskLuxCoordinator.ResolveDeskOffScriptPath());
+        string? displayOffPath = HelperPaths.Find(HelperPaths.DisplayOffExe);
+        string? deskOffPath = HelperPaths.Find(HelperPaths.DeskOffScript);
+        var python = HelperPaths.FindPython();
+        bool displayOffExists = displayOffPath != null;
+        bool deskOffExists = deskOffPath != null;
         bool meshPeersExists = File.Exists(Path.Combine(home, ".config", "antigravity-mesh", "peers.json"));
         bool meshTokenExists = File.Exists(Path.Combine(home, ".config", "antigravity-mesh", "token"));
         bool sonosCfgExists = File.Exists(Path.Combine(home, ".config", "sonos-beam", "config.json"));
@@ -1670,7 +1673,9 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (!wmi.HasValue) issues.Add("WMI internal laptop brightness interface unavailable (normal on desktop PCs without internal eDP panel).");
         if (_coord.MacBridge.TokenWithheld) issues.Add("Peer URL origin is not trusted for the mesh token, so peer sync is off. " + MeshTokenGuard.UntrustedHint);
         else if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
-        if (!displayOffExists) issues.Add("display-off.exe not installed at ~/.local/bin/display-off.exe (run windows/build.ps1 -BuildDisplayOff).");
+        if (!displayOffExists) issues.Add($"display-off.exe not found next to DeskLuxWin.exe ({HelperPaths.AppDirectory}); run windows/install.ps1.");
+        if (!deskOffExists) issues.Add("desk-off.py not found next to DeskLuxWin.exe; peer display power and Sonos mute are unavailable (run windows/install.ps1).");
+        if (python == null) issues.Add("Python 3 not found in its standard install folders; peer display power and Sonos mute need it, local display power uses display-off.exe directly.");
         if (cfg.IsNewerSchema)
             issues.Add($"config.json has schema version {cfg.Version}, newer than this program understands ({DeskLuxConfig.CurrentSchemaVersion}); unknown settings are kept but ignored. Update DeskLux.");
         var cfgStatus = DeskLuxConfig.LastLoadStatus;
@@ -1700,7 +1705,16 @@ public sealed class DeskLuxAgentServer : IDisposable
                 legion_detected = localSnap.Legion != null,
                 wmi_brightness = wmi
             },
-            power_helpers = new { display_off_exe = displayOffExists, desk_off_py = deskOffExists, sonos_config_present = sonosCfgExists },
+            power_helpers = new
+            {
+                display_off_exe = displayOffExists,
+                desk_off_py = deskOffExists,
+                python_found = python != null,
+                app_dir = HelperPaths.AppDirectory,
+                display_off_path = displayOffPath,
+                desk_off_path = deskOffPath,
+                sonos_config_present = sonosCfgExists
+            },
             peer_mesh = new { peers_json_present = meshPeersExists, token_present = meshTokenExists, live_check = peerCheck },
             issues
         });

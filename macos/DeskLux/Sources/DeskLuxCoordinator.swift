@@ -1,5 +1,36 @@
 import Foundation
 
+/// Locates the helpers that ship inside DeskLux.app (macos/install.sh and build.sh put them there):
+/// the bundle copy is preferred, the hand-copied ~/.local/bin location of older installs is the
+/// fallback. A git checkout at a fixed path is never searched.
+enum DeskLuxHelpers {
+    static var legacyBinDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
+    }
+
+    /// Contents/Resources/<relativePath> of the running bundle, or nil when not running from a bundle.
+    static func bundledResource(_ relativePath: String) -> String? {
+        guard Bundle.main.bundleURL.pathExtension == "app", let res = Bundle.main.resourceURL else { return nil }
+        return res.appendingPathComponent(relativePath).path
+    }
+
+    /// Contents/Helpers/<name> of the running bundle, or nil when not running from a bundle.
+    static func bundledHelper(_ name: String) -> String? {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
+        return Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/\(name)").path
+    }
+
+    /// First executable of the bundled path and ~/.local/bin/<legacyName>; the bundled path
+    /// (or the legacy one outside a bundle) when neither exists, for error messages.
+    static func resolve(bundled: String?, legacyName: String) -> String {
+        let legacy = legacyBinDirectory.appendingPathComponent(legacyName).path
+        for candidate in [bundled, legacy].compactMap({ $0 }) where FileManager.default.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return bundled ?? legacy
+    }
+}
+
 struct DeskStatusReport: Codable, Sendable {
     var localHost: String
     var peerHost: String
@@ -301,8 +332,7 @@ final class DeskLuxCoordinator: Sendable {
     }
 
     func getDisplayPowerStatus() async -> (ok: Bool, rawJson: String) {
-        let bin = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/bin/display-off-kbd").path
+        let bin = Self.resolveDisplayOffKbdPath()
         guard FileManager.default.isExecutableFile(atPath: bin) else {
             return (false, "{\"keep_awake_guard_running\":false,\"helper_installed\":false}")
         }
@@ -332,13 +362,16 @@ final class DeskLuxCoordinator: Sendable {
         return args
     }
 
+    /// desk-off ships inside the running app bundle (Contents/Resources/bin, see macos/install.sh);
+    /// the hand-copied ~/.local/bin location of older installs is the fallback.
     static func resolveDeskOffScriptPath() -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let installed = home.appendingPathComponent(".local/bin/desk-off").path
-        if FileManager.default.isExecutableFile(atPath: installed) { return installed }
-        let repoFallback = home.appendingPathComponent("Projects/desklux/macos/cli/desk-off").path
-        if FileManager.default.isExecutableFile(atPath: repoFallback) { return repoFallback }
-        return installed
+        DeskLuxHelpers.resolve(bundled: DeskLuxHelpers.bundledResource("bin/desk-off"), legacyName: "desk-off")
+    }
+
+    /// display-off-kbd ships signed inside the running app bundle (Contents/Helpers, built by
+    /// `build.sh --with-display-off`); the hand-copied ~/.local/bin location is the fallback.
+    static func resolveDisplayOffKbdPath() -> String {
+        DeskLuxHelpers.resolve(bundled: DeskLuxHelpers.bundledHelper("display-off-kbd"), legacyName: "display-off-kbd")
     }
 
     /// Runs a subprocess while draining stdout/stderr concurrently (avoiding pipe deadlocks) with a hard timeout.

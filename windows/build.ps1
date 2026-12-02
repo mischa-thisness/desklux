@@ -2,8 +2,12 @@
 <#
 .SYNOPSIS
     Build and publish DeskLuxWin (.NET 8 WPF single-file) into windows/DeskLuxWin/publish.
-    Supports live hot-redeploy via publish_stage (-RestartTray), compiling display-off.exe
-    (-BuildDisplayOff), and refreshing the multi-size app icon (-ExportIcon).
+    The publish folder is a complete app folder: DeskLuxWin.exe plus the helpers it resolves
+    from its own directory (desk-off.py, desk-off.cmd, desk-brightness.cmd and, with
+    -BuildDisplayOff, display-off.exe). To install it for daily use (per-user Programs folder,
+    autostart task, helpers) run windows/install.ps1, which calls this script.
+    -RestartTray restarts the \DeskLuxWin-Tray task (or starts the published exe when no task
+    exists); -ExportIcon refreshes the multi-size app icon.
 #>
 param(
     [switch]$RestartTray,
@@ -31,9 +35,13 @@ Write-Host "==> Publishing DeskLuxWin to $stageDir ..."
     -o $stageDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
+$trayTask = $null
 if ($RestartTray) {
-    Write-Host "==> Stopping \DeskLuxWin-Tray ..."
-    schtasks /End /TN "\DeskLuxWin-Tray" 2>$null | Out-Null
+    $trayTask = Get-ScheduledTask -TaskPath '\' -TaskName 'DeskLuxWin-Tray' -ErrorAction SilentlyContinue
+    if ($trayTask) {
+        Write-Host "==> Stopping \DeskLuxWin-Tray ..."
+        Stop-ScheduledTask -InputObject $trayTask -ErrorAction SilentlyContinue
+    }
     Get-Process DeskLuxWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
 }
@@ -47,9 +55,8 @@ Write-Host "==> Published: $(Join-Path $publishDir 'DeskLuxWin.exe')"
 if ($BuildDisplayOff) {
     $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
-    $binDir = Join-Path $env:USERPROFILE '.local\bin'
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-    $outExe = Join-Path $binDir 'display-off.exe'
+    # Next to DeskLuxWin.exe, where the app, desk-off.py and install.ps1 look for it.
+    $outExe = Join-Path $publishDir 'display-off.exe'
     $srcCs  = Join-Path $PSScriptRoot 'display-off\DisplayOff.cs'
     Write-Host "==> Compiling native display-off.exe -> $outExe ..."
     & $csc /nologo /optimize+ /target:winexe /out:$outExe $srcCs
@@ -58,8 +65,20 @@ if ($BuildDisplayOff) {
 }
 
 if ($RestartTray) {
-    Write-Host "==> Restarting \DeskLuxWin-Tray ..."
-    schtasks /Run /TN "\DeskLuxWin-Tray" | Out-Null
+    $publishedExe = Join-Path $publishDir 'DeskLuxWin.exe'
+    if ($trayTask) {
+        $taskExe = [Environment]::ExpandEnvironmentVariables(($trayTask.Actions | Select-Object -First 1).Execute).Trim('"')
+        Write-Host "==> Restarting \DeskLuxWin-Tray ($taskExe) ..."
+        Start-ScheduledTask -InputObject $trayTask
+        if ($taskExe -and -not [string]::Equals([IO.Path]::GetFullPath($taskExe), $publishedExe, [StringComparison]::OrdinalIgnoreCase)) {
+            Write-Warning "The task runs $taskExe, not this build. Run windows\install.ps1 to deploy it there."
+        }
+    } else {
+        Write-Warning "No \DeskLuxWin-Tray task is registered (windows\install.ps1 creates it); starting $publishedExe directly."
+        Start-Process -FilePath $publishedExe -ArgumentList '--tray'
+    }
     Start-Sleep -Milliseconds 900
-    Get-Process DeskLuxWin -ErrorAction SilentlyContinue | Select-Object Name, Id, Path
+    $running = Get-Process DeskLuxWin -ErrorAction SilentlyContinue
+    if (-not $running) { throw 'DeskLuxWin did not start.' }
+    $running | Select-Object Name, Id, Path
 }

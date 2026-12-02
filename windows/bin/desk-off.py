@@ -7,7 +7,7 @@ on both machines while displays sleep) and optional Sonos Beam mute.
 Execution order prevents external monitor Auto-Input-Switch wake races:
   1. Immediately (in parallel):
      - Optionally mute Sonos Beam over local UPnP/SOAP (:1400) if configured
-     - Sleep macOS peer displays via Tailscale Peer Mesh (:8443/v1/exec -> ~/.local/bin/desk-off --no-legion --no-mute [--keep-awake])
+     - Sleep macOS peer displays via Tailscale Peer Mesh (:8443/v1/exec -> DeskLux.app's desk-off --no-legion --no-mute [--keep-awake])
        (fast-skips if Tailscale reports peer is offline/asleep)
   2. Immediately after the macOS peer finishes (or skips/times out):
      - Turn off local Windows display(s) via display-off.exe [--keep-awake] [--now|--delay] [--lock]
@@ -36,11 +36,37 @@ DESKLUX_CFG = Path(os.environ.get("DESKLUX_CONFIG_PATH") or (HOME / ".config" / 
 SONOS_CFG = HOME / ".config" / "sonos-beam" / "config.json"
 MESH_PEERS = HOME / ".config" / "antigravity-mesh" / "peers.json"
 MESH_TOKEN = HOME / ".config" / "antigravity-mesh" / "token"
-DISPLAY_OFF_EXE = HOME / ".local" / "bin" / "display-off.exe"
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def find_display_off_exe(script_dir: Path = SCRIPT_DIR, home: Path = HOME) -> Path:
+    """display-off.exe ships next to this script (windows/install.ps1 copies both into the
+    install folder; build.ps1 stages both in the publish folder). The hand-copied ~/.local/bin
+    location of older installs is still honoured. Returns the preferred path when none exists."""
+    candidates = [
+        script_dir / "display-off.exe",
+        script_dir.parent / "DeskLuxWin" / "publish" / "display-off.exe",
+        home / ".local" / "bin" / "display-off.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+DISPLAY_OFF_EXE = find_display_off_exe()
 TAILSCALE_EXE = Path(r"C:\Program Files\Tailscale\tailscale.exe")
 LOG_FILE = Path(os.environ.get("TEMP", str(HOME))) / "desk-off.log"
 
-MAC_DESK_OFF_BASE = '"$HOME/.local/bin/desk-off" --no-legion --no-mute --delay 250 --json'
+# On the Mac peer, macos/install.sh puts desk-off inside DeskLux.app and links it from
+# ~/.local/bin, which is also where older hand-made installs keep it.
+MAC_DESK_OFF = (
+    'D=/Applications/DeskLux.app/Contents/Resources/bin/desk-off; '
+    '[ -x "$D" ] || D="$HOME/.local/bin/desk-off"; "$D"'
+)
+MAC_DESK_OFF_FLAGS = "--no-legion --no-mute --delay 250 --json"
+MAC_DESK_OFF_BASE = f"{MAC_DESK_OFF} {MAC_DESK_OFF_FLAGS}"
+MAC_DESK_WAKE_FLAGS = "--wake --no-legion --json"
 
 
 def log(msg: str) -> None:
@@ -321,7 +347,7 @@ def sleep_mac_displays(dry_run: bool = False, timeout: float = 3.5, keep_awake: 
 
 
 def wake_mac_displays(timeout: float = 3.5) -> dict[str, Any]:
-    return _exec_on_mac('"$HOME/.local/bin/desk-off" --wake --no-legion --json', timeout=timeout)
+    return _exec_on_mac(f"{MAC_DESK_OFF} {MAC_DESK_WAKE_FLAGS}", timeout=timeout)
 
 
 def sleep_legion_displays(

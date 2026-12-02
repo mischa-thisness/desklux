@@ -366,13 +366,28 @@ public sealed class DeskLuxCoordinator : IDisposable
 
         bool includeLocal = normScope is "all" or "local";
         bool syncRemote = normScope is "all" or "peer" && (normScope == "peer" || Config.SyncPeer);
-        string script = ResolveDeskOffScriptPath();
-        string pyExe = ResolvePythonExecutable();
+        string? script = HelperPaths.Find(HelperPaths.DeskOffScript);
+        var python = HelperPaths.FindPython();
 
-        var argList = new List<string> { "-X", "utf8", $"\"{script}\"" };
-        argList.AddRange(BuildDeskOffArgs(includeLocal, syncRemote, keepAwake, muteSonos, lockWorkstation, delayMs, dryRun));
-
-        var (ok, stdout, stderr) = await RunSubprocessAsync(pyExe, string.Join(" ", argList), timeoutMs: 12000, ct);
+        bool ok;
+        string stdout, stderr;
+        if (script != null && python is { } py)
+        {
+            var argList = new List<string>(py.PrefixArgs) { "-X", "utf8", $"\"{script}\"" };
+            argList.AddRange(BuildDeskOffArgs(includeLocal, syncRemote, keepAwake, muteSonos, lockWorkstation, delayMs, dryRun));
+            (ok, stdout, stderr) = await RunSubprocessAsync(py.Exe, string.Join(" ", argList), timeoutMs: 12000, ct);
+        }
+        else if (includeLocal && !syncRemote && !muteSonos && HelperPaths.Find(HelperPaths.DisplayOffExe) is string displayOff)
+        {
+            // Local-only display power needs no Python: call display-off.exe as desk-off.py would.
+            var exeArgs = BuildDisplayOffExeArgs(keepAwake, lockWorkstation, delayMs, dryRun);
+            (ok, stdout, stderr) = await RunSubprocessAsync(
+                displayOff, string.Join(" ", exeArgs), timeoutMs: Math.Clamp(delayMs, 0, 30000) + 8000, ct);
+        }
+        else
+        {
+            (ok, stdout, stderr) = (false, "", MissingDeskOffHelperMessage(script, python != null));
+        }
         sw.Stop();
         string localHost = LocalHostName;
         string peerHost = PeerHostName;
@@ -423,6 +438,39 @@ public sealed class DeskLuxCoordinator : IDisposable
         return args;
     }
 
+    /// <summary>
+    /// Arguments for display-off.exe when local-only display power runs without desk-off.py.
+    /// Mirrors sleep_legion_displays in windows/bin/desk-off.py.
+    /// </summary>
+    internal static List<string> BuildDisplayOffExeArgs(bool keepAwake, bool lockWorkstation, int delayMs, bool dryRun)
+    {
+        var args = new List<string>();
+        if (keepAwake) args.Add("--keep-awake");
+        if (lockWorkstation) args.Add("--lock");
+        int delay = Math.Clamp(delayMs, 0, 30000);
+        if (delay > 0)
+        {
+            args.Add("--delay");
+            args.Add(delay.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            args.Add("--now");
+        }
+        if (dryRun) args.Add("--dry-run");
+        return args;
+    }
+
+    internal static string MissingDeskOffHelperMessage(string? script, bool pythonFound)
+    {
+        if (script == null)
+            return $"desk-off.py not found next to DeskLuxWin.exe ({HelperPaths.AppDirectory}); run windows/install.ps1.";
+        if (!pythonFound)
+            return "Python 3 not found in its standard install folders; install Python 3.9+ from python.org " +
+                   "(peer display power and Sonos mute need it).";
+        return "desk-off helpers unavailable";
+    }
+
     /// <summary>Arguments for <c>desk-off.py --wake</c>; see <see cref="BuildDeskOffArgs"/>.</summary>
     internal static List<string> BuildDeskWakeArgs(bool includeLocal, bool includePeer)
     {
@@ -440,11 +488,24 @@ public sealed class DeskLuxCoordinator : IDisposable
         string normScope = (scope ?? "all").Trim().ToLowerInvariant();
         bool includeLocal = normScope != "peer";
         bool syncRemote = (normScope == "peer" || (includePeer && Config.SyncPeer)) && normScope != "local";
-        string pyExe = ResolvePythonExecutable();
-        string script = ResolveDeskOffScriptPath();
-        var args = new List<string> { "-X", "utf8", $"\"{script}\"" };
-        args.AddRange(BuildDeskWakeArgs(includeLocal, syncRemote));
-        var (ok, stdout, stderr) = await RunSubprocessAsync(pyExe, string.Join(" ", args), timeoutMs: 8000, ct);
+        string? script = HelperPaths.Find(HelperPaths.DeskOffScript);
+        var python = HelperPaths.FindPython();
+        bool ok;
+        string stdout, stderr;
+        if (script != null && python is { } py)
+        {
+            var args = new List<string>(py.PrefixArgs) { "-X", "utf8", $"\"{script}\"" };
+            args.AddRange(BuildDeskWakeArgs(includeLocal, syncRemote));
+            (ok, stdout, stderr) = await RunSubprocessAsync(py.Exe, string.Join(" ", args), timeoutMs: 8000, ct);
+        }
+        else if (includeLocal && !syncRemote && HelperPaths.Find(HelperPaths.DisplayOffExe) is string displayOff)
+        {
+            (ok, stdout, stderr) = await RunSubprocessAsync(displayOff, "--wake", timeoutMs: 5000, ct);
+        }
+        else
+        {
+            (ok, stdout, stderr) = (false, "", MissingDeskOffHelperMessage(script, python != null));
+        }
         string detail = ok
             ? (syncRemote && includeLocal ? "Mesh displays woken" : (includeLocal ? "Local displays woken" : $"{PeerHostName} displays woken"))
             : (string.IsNullOrWhiteSpace(stderr) ? "wake failed" : stderr.Trim());
@@ -453,39 +514,11 @@ public sealed class DeskLuxCoordinator : IDisposable
 
     public async Task<(bool Ok, string RawJson)> GetDisplayPowerStatusAsync(CancellationToken ct = default)
     {
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string exe = Path.Combine(home, ".local", "bin", "display-off.exe");
-        if (!File.Exists(exe))
+        string? exe = HelperPaths.Find(HelperPaths.DisplayOffExe);
+        if (exe == null)
             return (false, "{\"keep_awake_guard_running\":false,\"display_state\":\"unknown\",\"helper_installed\":false}");
         var (ok, stdout, _) = await RunSubprocessAsync(exe, "--status", timeoutMs: 3000, ct);
         return (ok, string.IsNullOrWhiteSpace(stdout) ? "{\"keep_awake_guard_running\":false,\"display_state\":\"awake\"}" : stdout);
-    }
-
-    public static string ResolveDeskOffScriptPath()
-    {
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string installed = Path.Combine(home, ".local", "bin", "desk-off.py");
-        if (File.Exists(installed)) return installed;
-        string repoFallback = Path.Combine(home, "Projects", "desklux", "windows", "bin", "desk-off.py");
-        if (File.Exists(repoFallback)) return repoFallback;
-        return installed;
-    }
-
-    private static string ResolvePythonExecutable()
-    {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string[] candidates =
-        {
-            Path.Combine(localAppData, "Programs", "Python", "Python313", "python.exe"),
-            Path.Combine(localAppData, "Programs", "Python", "Python314", "python.exe"),
-            Path.Combine(localAppData, "Programs", "Python", "Python312", "python.exe"),
-            Path.Combine(localAppData, "Programs", "Python", "Python311", "python.exe")
-        };
-        foreach (string c in candidates)
-        {
-            if (File.Exists(c)) return c;
-        }
-        return "python";
     }
 
     private static async Task<(bool Ok, string Stdout, string Stderr)> RunSubprocessAsync(

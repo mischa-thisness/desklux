@@ -9,5 +9,5 @@
 # @raycast.argument1 { "type": "text", "placeholder": "nits (15-500), +20/-20, or preset (night/dim/desk/match/bright/max)" }
 
 param([string]$Level)
-$exe = Join-Path $env:USERPROFILE "Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"
+$exe = Join-Path $env:LOCALAPPDATA "Programs\DeskLux\DeskLuxWin.exe"  # installed by windows/install.ps1
 & $exe set $Level --osd

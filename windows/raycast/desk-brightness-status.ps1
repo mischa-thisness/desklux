@@ -7,5 +7,5 @@
 # @raycast.icon 🔆
 # @raycast.packageName Desk Control
 
-$exe = Join-Path $env:USERPROFILE "Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"
+$exe = Join-Path $env:LOCALAPPDATA "Programs\DeskLux\DeskLuxWin.exe"  # installed by windows/install.ps1
 & $exe status

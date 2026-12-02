@@ -784,7 +784,10 @@ def _find_local_cli() -> Optional[Path]:
         return None
     sys_os = host_os_key()
     if sys_os == "windows":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         candidates = [
+            # Install folder written by windows/install.ps1.
+            *([Path(local_app_data) / "Programs" / "DeskLux" / "DeskLuxWin.exe"] if local_app_data else []),
             REPO_ROOT / "windows" / "DeskLuxWin" / "publish" / "DeskLuxWin.exe",
             REPO_ROOT / "windows" / "DeskLuxWin" / "bin" / "Release" / "net8.0-windows" / "DeskLuxWin.exe",
             Path.home() / ".local" / "bin" / "DeskLuxWin.exe",

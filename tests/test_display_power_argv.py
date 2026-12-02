@@ -183,7 +183,10 @@ def test_windows_script_peer_desk_off_command_parses_on_macos(win_desk_off, mac_
     """desk-off.py sleeps the Mac by running the Mac's desk-off with a fixed flag string."""
     import shlex
 
-    base = shlex.split(win_desk_off.MAC_DESK_OFF_BASE)[1:]
+    assert win_desk_off.MAC_DESK_OFF_BASE.endswith(" " + win_desk_off.MAC_DESK_OFF_FLAGS)
+    base = shlex.split(win_desk_off.MAC_DESK_OFF_FLAGS)
     for extra in ([], ["--keep-awake"], ["--dry-run"], ["--keep-awake", "--dry-run"]):
         ns = _parse(mac_desk_off.build_parser(), base + extra)
         assert ns.no_legion is True and ns.no_mute is True
+    wake = _parse(mac_desk_off.build_parser(), shlex.split(win_desk_off.MAC_DESK_WAKE_FLAGS))
+    assert wake.wake is True and wake.no_legion is True

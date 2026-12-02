@@ -28,7 +28,15 @@ MESH_PEERS = HOME / ".config" / "antigravity-mesh" / "peers.json"
 MESH_TOKEN = HOME / ".config" / "antigravity-mesh" / "token"
 TAILSCALE_BIN = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
 BD_HTTP = "http://127.0.0.1:55777"
-PEER_WIN_EXE = r'"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"'
+# DeskLuxWin.exe on the Windows peer: the install folder written by windows/install.ps1, else the
+# publish folder of a checkout at the old default location (deprecated; run install.ps1 there).
+PEER_WIN_EXE = r"%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe"
+PEER_WIN_EXE_LEGACY = r"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"
+
+
+def peer_win_command(args_str: str) -> str:
+    exe, legacy = PEER_WIN_EXE, PEER_WIN_EXE_LEGACY
+    return f'if exist "{exe}" ("{exe}" {args_str}) else ("{legacy}" {args_str})'
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
@@ -525,7 +533,7 @@ def call_peer(cfg: dict[str, Any], args_str: str, timeout: float = 2.6) -> dict[
     except Exception as exc:
         return {"ok": False, "peer": peer_name, "error": f"mesh config error: {exc}"}
 
-    payload = json.dumps({"command": f"{PEER_WIN_EXE} {args_str}", "shell": "cmd", "timeout": 5}).encode("utf-8")
+    payload = json.dumps({"command": peer_win_command(args_str), "shell": "cmd", "timeout": 5}).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,

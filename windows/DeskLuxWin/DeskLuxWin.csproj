@@ -22,4 +22,13 @@
   <ItemGroup>
     <InternalsVisibleTo Include="DeskLuxWin.Tests" />
   </ItemGroup>
+
+  <!-- Display-power helpers ship next to DeskLuxWin.exe (resolved through HelperPaths), not in the single-file bundle. -->
+  <ItemGroup>
+    <None Include="..\bin\desk-off.py;..\bin\desk-off.cmd;..\bin\desk-brightness.cmd"
+          Link="%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest"
+          ExcludeFromSingleFile="true" />
+  </ItemGroup>
 </Project>

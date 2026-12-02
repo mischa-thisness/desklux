@@ -390,7 +390,15 @@ final class PeerNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 /// The mesh token is only held and sent when the resolved peer URL is a trusted https origin
 /// (see MeshTokenGuard); a peer URL set through the agent API alone never receives it.
 final class PeerLegionBridge: Sendable {
-    private static let legionExe = #""%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe""#
+    /// DeskLuxWin.exe on the Windows peer: the install folder written by windows/install.ps1, else the
+    /// publish folder of a checkout at the old default location (deprecated; run install.ps1 there).
+    private static let legionExe = #"%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe"#
+    private static let legionExeLegacy = #"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"#
+
+    /// cmd.exe command line that runs DeskLuxWin.exe with `args` from whichever location exists.
+    static func legionCommand(_ args: String) -> String {
+        "if exist \"\(legionExe)\" (\"\(legionExe)\" \(args)) else (\"\(legionExeLegacy)\" \(args))"
+    }
     private static let validDisplays: Set<String> = ["swift", "retina", "legion"]
     private static let validPatchModes: Set<String> = ["split", "white", "gray", "ui", "off"]
 
@@ -499,7 +507,7 @@ final class PeerLegionBridge: Sendable {
             return .offline("Offline (cooldown)")
         }
         let t0 = Date()
-        let res = await execOnLegion(command: "\(Self.legionExe) status --local --json", shell: "cmd", timeoutSec: 5)
+        let res = await execOnLegion(command: Self.legionCommand("status --local --json"), shell: "cmd", timeoutSec: 5)
         let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
 
         guard res.ok else {
@@ -539,11 +547,11 @@ final class PeerLegionBridge: Sendable {
         }
         let t0 = Date()
         let intNits = Int(nits.rounded())
-        var cmd = "\(Self.legionExe) set \(intNits) --local --json"
+        var setArgs = "set \(intNits) --local --json"
         if let disp = Self.sanitizeDisplay(onlyDisplay) {
-            cmd += " --display \(disp)"
+            setArgs += " --display \(disp)"
         }
-        let res = await execOnLegion(command: cmd, shell: "cmd", timeoutSec: 5)
+        let res = await execOnLegion(command: Self.legionCommand(setArgs), shell: "cmd", timeoutSec: 5)
         let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
         if res.ok {
             clearOfflineCooldown()
@@ -561,7 +569,7 @@ final class PeerLegionBridge: Sendable {
         let clamped = min(max(wmiPercent, 0), 100)
         let t0 = Date()
         let rawRes = await execOnLegion(
-            command: "\(Self.legionExe) set \(clamped) --display legion --raw --local --json",
+            command: Self.legionCommand("set \(clamped) --display legion --raw --local --json"),
             shell: "cmd",
             timeoutSec: 5
         )
@@ -598,7 +606,7 @@ final class PeerLegionBridge: Sendable {
         let label = isHdr ? "\(clampedVal) nits" : "\(clampedVal)%"
         let t0 = Date()
         let rawRes = await execOnLegion(
-            command: "\(Self.legionExe) set \(clampedVal) --display swift --raw --local --json",
+            command: Self.legionCommand("set \(clampedVal) --display swift --raw --local --json"),
             shell: "cmd",
             timeoutSec: 5
         )
@@ -639,14 +647,14 @@ final class PeerLegionBridge: Sendable {
     }
 
     func toggleLegionCalibrationUI() async -> (ok: Bool, detail: String) {
-        let res = await execOnLegion(command: "\(Self.legionExe) calibrate-ui", shell: "cmd", timeoutSec: 5)
+        let res = await execOnLegion(command: Self.legionCommand("calibrate-ui"), shell: "cmd", timeoutSec: 5)
         return (res.ok, res.ok ? "Peer calibration patches toggled" : res.error)
     }
 
     func setLegionCalibrationOverlay(mode: String) async -> (ok: Bool, detail: String) {
         let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let safeMode = Self.validPatchModes.contains(clean) ? clean : "split"
-        let res = await execOnLegion(command: "\(Self.legionExe) patch \(safeMode)", shell: "cmd", timeoutSec: 4)
+        let res = await execOnLegion(command: Self.legionCommand("patch \(safeMode)"), shell: "cmd", timeoutSec: 4)
         return (res.ok, res.ok ? "Peer patch → \(safeMode)" : res.error)
     }
 

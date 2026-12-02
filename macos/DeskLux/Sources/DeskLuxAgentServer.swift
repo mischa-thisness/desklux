@@ -1298,7 +1298,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         let checkPeer = Self.boolArg(args, "check_peer") ?? true
         let mac = await coordinator.betterDisplay.getState(config: cfg)
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let displayOffKbd = FileManager.default.isExecutableFile(atPath: home.appendingPathComponent(".local/bin/display-off-kbd").path)
+        let displayOffKbdPath = DeskLuxCoordinator.resolveDisplayOffKbdPath()
+        let displayOffKbd = FileManager.default.isExecutableFile(atPath: displayOffKbdPath)
         let deskOff = FileManager.default.isExecutableFile(atPath: DeskLuxCoordinator.resolveDeskOffScriptPath())
         let peersJson = FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/antigravity-mesh/peers.json").path)
         let tokenPresent = FileManager.default.fileExists(atPath: home.appendingPathComponent(".config/antigravity-mesh/token").path)
@@ -1316,7 +1317,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         } else if !coordinator.legionBridge.isConfigured {
             issues.append("Windows peer mesh endpoint or token not configured (local-only mode).")
         }
-        if !displayOffKbd { issues.append("display-off-kbd helper not installed at ~/.local/bin/display-off-kbd.") }
+        if !displayOffKbd { issues.append("display-off-kbd helper not found at \(displayOffKbdPath); run macos/install.sh.") }
+        if !deskOff { issues.append("desk-off helper not found inside DeskLux.app or ~/.local/bin; run macos/install.sh.") }
         if cfg.isNewerSchema {
             issues.append("config.json has schema version \(cfg.version), newer than this program understands (\(DeskLuxConfig.currentSchemaVersion)); unknown settings are kept but ignored. Update DeskLux.")
         }

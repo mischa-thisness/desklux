@@ -39,14 +39,42 @@ DESKLUX_CFG = Path(os.environ.get("DESKLUX_CONFIG_PATH") or (HOME / ".config" / 
 SONOS_CFG = HOME / ".config" / "sonos-beam" / "config.json"
 MESH_PEERS = HOME / ".config" / "antigravity-mesh" / "peers.json"
 MESH_TOKEN = HOME / ".config" / "antigravity-mesh" / "token"
-DISPLAY_OFF_KBD = HOME / ".local" / "bin" / "display-off-kbd"
+APP_HELPERS = Path("/Applications/DeskLux.app/Contents/Helpers")
+
+
+def find_display_off_kbd(script_path: Path = Path(__file__).resolve(), home: Path = HOME) -> Path:
+    """display-off-kbd ships signed inside DeskLux.app (Contents/Helpers, see macos/install.sh).
+    When this script runs from the bundle (directly or through its ~/.local/bin link) that bundle's
+    copy wins; then /Applications/DeskLux.app; then the hand-copied ~/.local/bin location of older
+    installs. Returns the preferred path when none exists, for error messages."""
+    candidates: list[Path] = []
+    parents = script_path.parents
+    # .../DeskLux.app/Contents/Resources/bin/desk-off -> .../DeskLux.app/Contents/Helpers
+    if len(parents) >= 3 and parents[1].name == "Resources" and parents[2].name == "Contents":
+        candidates.append(parents[2] / "Helpers" / "display-off-kbd")
+    candidates += [APP_HELPERS / "display-off-kbd", home / ".local" / "bin" / "display-off-kbd"]
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return candidates[0]
+
+
+DISPLAY_OFF_KBD = find_display_off_kbd()
 WARPKM_BIN = HOME / ".local" / "bin" / "warpkm"
 HS_BIN = Path("/opt/homebrew/bin/hs")
 TAILSCALE_BIN = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
 SWITCH_AUDIO = Path("/opt/homebrew/bin/SwitchAudioSource")
 LOG_FILE = Path("/tmp/desk-off.log")
 
-WIN_DISPLAY_OFF_CMD = r"%USERPROFILE%\.local\bin\display-off.exe --now"
+# display-off.exe on the Windows peer: the install folder written by windows/install.ps1, else the
+# hand-copied ~/.local/bin location older installs used. Run through the mesh with shell "cmd".
+WIN_DISPLAY_OFF_EXE = r"%LOCALAPPDATA%\Programs\DeskLux\display-off.exe"
+WIN_DISPLAY_OFF_EXE_LEGACY = r"%USERPROFILE%\.local\bin\display-off.exe"
+
+
+def win_display_off_cmd(args: str) -> str:
+    exe, legacy = WIN_DISPLAY_OFF_EXE, WIN_DISPLAY_OFF_EXE_LEGACY
+    return f'if exist "{exe}" ("{exe}" {args}) else ("{legacy}" {args})'
 
 
 def log(msg: str) -> None:
@@ -401,9 +429,10 @@ def sleep_peer_displays(dry_run: bool = False, timeout: float = 2.5, keep_awake:
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    cmd = WIN_DISPLAY_OFF_CMD + (" --keep-awake" if keep_awake else "")
+    win_args = "--now" + (" --keep-awake" if keep_awake else "")
+    cmd = win_display_off_cmd(win_args)
     if dry_run:
-        cmd_dry = cmd + " --dry-run"
+        cmd_dry = win_display_off_cmd(win_args + " --dry-run")
         try:
             token = read_mesh_token(peer_url.rstrip("/") + "/v1/exec")
             url = peer_url.rstrip("/") + "/v1/exec"
@@ -503,7 +532,7 @@ def wake_peer_displays(timeout: float = 2.5) -> dict[str, Any]:
         token = read_mesh_token(peer_url.rstrip("/") + "/v1/exec")
         url = peer_url.rstrip("/") + "/v1/exec"
         payload = json.dumps(
-            {"command": r"%USERPROFILE%\.local\bin\display-off.exe --wake", "shell": "cmd", "timeout": 5}
+            {"command": win_display_off_cmd("--wake"), "shell": "cmd", "timeout": 5}
         ).encode("utf-8")
         req = urllib.request.Request(
             url,
