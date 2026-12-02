@@ -12,6 +12,8 @@
     <RootNamespace>DeskLuxWin</RootNamespace>
     <ApplicationIcon Condition="Exists('Assets\desklux.ico')">Assets\desklux.ico</ApplicationIcon>
     <Version>1.3.0</Version>
+    <!-- Pin direct and transitive packages; packages.lock.json is committed and CI restores in locked mode. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <Product>DeskLuxWin — 3-Display Nits Brightness &amp; AI-Native MCP Suite</Product>
   </PropertyGroup>
 

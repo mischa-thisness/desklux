@@ -8,6 +8,8 @@ Thank you for your interest in contributing to **DeskLux**!
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (LTS) on Windows 11 (x64); `windows/global.json` pins SDK 10.0.x for commands run from inside `windows`:
 ```powershell
 dotnet build windows\DeskLuxWin\DeskLuxWin.csproj -c Release
+# After changing a PackageReference, refresh and commit packages.lock.json (CI restores in locked mode):
+dotnet restore windows\DeskLuxWin.Tests\DeskLuxWin.Tests.csproj --force-evaluate
 # Optional full publish + display-off helper build:
 cd windows
 .\build.ps1 -BuildDisplayOff

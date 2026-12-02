@@ -101,11 +101,37 @@ jobs:
           # SDK pinned by windows/global.json (10.0.x, rollForward latestFeature).
           global-json-file: windows/global.json
 
+      - name: Restore NuGet packages (locked mode once packages.lock.json is committed)
+        shell: pwsh
+        run: |
+          $locks = @('windows/DeskLuxWin/packages.lock.json', 'windows/DeskLuxWin.Tests/packages.lock.json')
+          $present = @($locks | Where-Object { Test-Path $_ })
+          if ($present.Count -gt 0) {
+            # Fails if a lock file is missing or no longer matches the project's package references.
+            dotnet restore windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj --locked-mode
+          } else {
+            Write-Output "::warning::No packages.lock.json committed yet; restoring unlocked. Run 'dotnet restore windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj' with SDK 10 and commit both lock files."
+            dotnet restore windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj
+          }
+          exit $LASTEXITCODE
+
+      - name: Fail on known-vulnerable NuGet packages (direct and transitive)
+        shell: pwsh
+        run: |
+          $found = $false
+          foreach ($proj in 'windows/DeskLuxWin/DeskLuxWin.csproj', 'windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj') {
+            $out = dotnet list $proj package --vulnerable --include-transitive 2>&1 | Out-String
+            Write-Output $out
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($out -match 'has the following vulnerable packages') { $found = $true }
+          }
+          if ($found) { Write-Output '::error::Vulnerable NuGet packages found; update them (Dependabot opens PRs for NuGet).'; exit 1 }
+
       - name: Build DeskLuxWin
-        run: dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release --nologo
+        run: dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release --nologo --no-restore
 
       - name: Run DeskLuxWin.Tests (xUnit; temp config, no hardware, no listener)
-        run: dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release --nologo
+        run: dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release --nologo --no-restore
 
       - name: Verify DeskLuxWin --mcp-config output
         shell: pwsh
