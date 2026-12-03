@@ -1951,6 +1951,13 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 return (false, ["ok": false, "error": "missing_name_or_url"])
             }
             guard Self.isSafeName(name) else { return (false, Self.invalidName("name")) }
+            guard ["macos", "windows", "linux"].contains(os) else {
+                return (false, ["ok": false, "error": "invalid_os", "allowed": ["macos", "windows", "linux"]])
+            }
+            let ipChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF.:")
+            guard tsIp.isEmpty || (tsIp.unicodeScalars.count <= 45 && tsIp.unicodeScalars.allSatisfy { ipChars.contains($0) }) else {
+                return (false, ["ok": false, "error": "invalid_tailscale_ip", "hint": "tailscale_ip must be an IP address (or empty)."])
+            }
             if let urlError = MeshTokenGuard.validatePeerURL(url) {
                 return (false, ["ok": false, "error": urlError, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."])
             }
@@ -2180,6 +2187,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
         if let v = Self.strArg(updates, "local_name")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !Self.isSafeName(v) {
             return (false, Self.invalidName("local_name"))
+        }
+        let primarySources = ["auto", "local", "swift", "retina", "legion", "peer"]
+        if let v = Self.strArg(updates, "primary_source"), !v.isEmpty, !primarySources.contains(v.lowercased()) {
+            return (false, ["ok": false, "error": "invalid_source", "source": "primary_source", "allowed": primarySources])
         }
         if let v = Self.strArg(updates, "sonos_ip")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !Self.isAllowedSonosIp(v) {
             return (false, ["ok": false, "error": "invalid_sonos_ip", "hint": "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear)."])

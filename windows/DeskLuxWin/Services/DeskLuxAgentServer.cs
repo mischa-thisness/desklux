@@ -2043,6 +2043,10 @@ public sealed class DeskLuxAgentServer : IDisposable
                 return (false, new { ok = false, error = "missing_name_or_url" });
             if (!IsSafeName(name))
                 return (false, InvalidName("name"));
+            if (os is not ("macos" or "windows" or "linux"))
+                return (false, new { ok = false, error = "invalid_os", allowed = new[] { "macos", "windows", "linux" } });
+            if (tsIp.Length > 0 && !Regex.IsMatch(tsIp, @"^[0-9A-Fa-f.:]{1,45}\z"))
+                return (false, new { ok = false, error = "invalid_tailscale_ip", hint = "tailscale_ip must be an IP address (or empty)." });
             string? urlError = MeshTokenGuard.ValidatePeerUrl(url);
             if (urlError != null)
                 return (false, new { ok = false, error = urlError, hint = "Peer URLs must be https://host[:port] without credentials, query or fragment." });
@@ -2334,6 +2338,9 @@ public sealed class DeskLuxAgentServer : IDisposable
             }
             if (GetString(updates, "local_name") is string lnCheck && lnCheck.Trim().Length > 0 && !IsSafeName(lnCheck.Trim()))
                 return (false, InvalidName("local_name"));
+            if (GetString(updates, "primary_source") is string psCheck && psCheck.Trim().Length > 0 &&
+                psCheck.Trim().ToLowerInvariant() is not ("auto" or "local" or "swift" or "retina" or "legion" or "peer"))
+                return (false, new { ok = false, error = "invalid_source", source = "primary_source", allowed = new[] { "auto", "local", "swift", "retina", "legion", "peer" } });
             if (GetString(updates, "sonos_ip") is string sipCheck && sipCheck.Trim().Length > 0 && !IsAllowedSonosIp(sipCheck.Trim()))
                 return (false, new { ok = false, error = "invalid_sonos_ip", hint = "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear)." });
             if (GetString(updates, "sonos_interface") is string sifCheck && sifCheck.Trim().Length > 0 && !IsValidSonosInterface(sifCheck.Trim()))

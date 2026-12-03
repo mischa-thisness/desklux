@@ -969,6 +969,12 @@ SAFE_NAME_RE = re.compile(r"[A-Za-z0-9 _.-]{1,40}")
 SAFE_NAME_HINT = "Names and labels must be 1-40 characters of letters, digits, space, '_', '.' or '-'."
 
 
+# Other stored strings an agent can set are limited to their known values for the same reason.
+PRIMARY_SOURCES = ("auto", "local", "swift", "retina", "legion", "peer")
+PEER_OS_VALUES = ("macos", "windows", "linux")
+PEER_IP_RE = re.compile(r"[0-9A-Fa-f.:]{1,45}")
+
+
 def is_safe_name(value: Any) -> bool:
     return isinstance(value, str) and SAFE_NAME_RE.fullmatch(value) is not None
 
@@ -2580,6 +2586,10 @@ class DeskLuxAgentCore:
                 return False, {"ok": False, "error": "missing_name_or_url"}
             if not is_safe_name(name):
                 return False, invalid_name("name")
+            if os_val not in PEER_OS_VALUES:
+                return False, {"ok": False, "error": "invalid_os", "allowed": list(PEER_OS_VALUES)}
+            if ts_ip and not PEER_IP_RE.fullmatch(ts_ip):
+                return False, {"ok": False, "error": "invalid_tailscale_ip", "hint": "tailscale_ip must be an IP address (or empty)."}
             url_error = validate_peer_url(url)
             if url_error:
                 return False, {"ok": False, "error": url_error, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."}
@@ -2788,6 +2798,9 @@ class DeskLuxAgentCore:
             local_name = updates.get("local_name")
             if local_name is not None and str(local_name).strip() and not is_safe_name(str(local_name).strip()):
                 return False, invalid_name("local_name")
+            primary = updates.get("primary_source")
+            if primary is not None and str(primary).strip() and str(primary).strip().lower() not in PRIMARY_SOURCES:
+                return False, {"ok": False, "error": "invalid_source", "source": "primary_source", "allowed": list(PRIMARY_SOURCES)}
             changed: List[str] = []
             bool_map = {
                 "lock_to_swift_max": "lockToSwiftMax",
