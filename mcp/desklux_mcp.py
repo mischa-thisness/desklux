@@ -191,6 +191,48 @@ def get_config_path() -> Path:
     return Path.home() / ".config" / "desk-brightness" / "config.json"
 
 
+# config.json holds the API tokens, so on POSIX it and its .bak / .corrupt-* copies are written
+# owner-only (0600) and the default config folder is kept at 0700. Windows relies on the profile ACL.
+PRIVATE_FILE_MODE = 0o600
+PRIVATE_DIR_MODE = 0o700
+
+
+def _ensure_config_dir(path: Path) -> None:
+    """Create the config folder owner-only; tighten the default ~/.config/desk-brightness if needed."""
+    path.parent.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+    if os.name != "posix" or os.environ.get("DESKLUX_CONFIG_PATH", "").strip():
+        return
+    try:
+        if path.parent.stat().st_mode & 0o077:
+            os.chmod(path.parent, PRIVATE_DIR_MODE)
+    except OSError:
+        pass
+
+
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    """Write a file that only the owner can read (0600 on POSIX), created with that mode from the start."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), PRIVATE_FILE_MODE)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+    if os.name == "posix":
+        os.chmod(str(path), PRIVATE_FILE_MODE)
+
+
+def _tighten_private_file(path: Path) -> None:
+    """Upgrade path: a config.json written by an older build with group/other access becomes 0600."""
+    if os.name != "posix":
+        return
+    try:
+        if path.stat().st_mode & 0o077:
+            os.chmod(str(path), PRIVATE_FILE_MODE)
+    except OSError:
+        pass
+
+
 def _deep_merge(defaults: Dict[str, Any], loaded: Dict[str, Any]) -> Dict[str, Any]:
     out = copy.deepcopy(defaults)
     for k, v in loaded.items():
@@ -350,7 +392,7 @@ def _quarantine_corrupt_config(path: Path, blob: bytes) -> Optional[Path]:
         while dest.exists():
             n += 1
             dest = path.parent / f"{path.name}.corrupt-{stamp}-{n}"
-        dest.write_bytes(blob)
+        _write_private_bytes(dest, blob)
         for stale in existing[: max(0, len(existing) + 1 - MAX_CORRUPT_COPIES)]:
             try:
                 stale.unlink()
@@ -386,6 +428,7 @@ def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
     path = get_config_path()
     state, cfg, blob, error = _read_config_file(path)
     if state == "ok" and cfg is not None:
+        _tighten_private_file(path)
         with _CONFIG_STATE_LOCK:
             _LAST_GOOD_CONFIG = copy.deepcopy(cfg)
             _CONFIG_LOAD_ERROR = None
@@ -445,7 +488,7 @@ def agent_disabled_payload(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def save_config(cfg: Dict[str, Any]) -> None:
     global _LAST_GOOD_CONFIG, _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
     path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_config_dir(path)
     clean = ensure_valid_config(cfg)
     with _CONFIG_STATE_LOCK:
         state, _, blob, error = _read_config_file(path)
@@ -456,13 +499,13 @@ def save_config(cfg: Dict[str, Any]) -> None:
             # One-deep backup of the last readable file before it is replaced.
             try:
                 bak_tmp = path.parent / f"{path.name}.bak.{os.getpid()}.{threading.get_ident()}.tmp"
-                bak_tmp.write_bytes(blob)
+                _write_private_bytes(bak_tmp, blob)
                 bak_tmp.replace(path.parent / f"{path.name}.bak")
             except OSError:
                 pass
         tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+            _write_private_bytes(tmp, (json.dumps(clean, indent=2) + "\n").encode("utf-8"))
             tmp.replace(path)
         except Exception:
             try:
@@ -487,20 +530,40 @@ def _config_unreadable_payload(detail: str = "") -> Dict[str, Any]:
     }
 
 
+REDACTED = "***REDACTED***"
+_SECRET_KEY_PARTS = ("token", "secret", "password")
+_URL_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*://)([^/?#]*@)")
+
+
+def _is_secret_key(key: str) -> bool:
+    low = key.lower()
+    return any(part in low for part in _SECRET_KEY_PARTS)
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "agentTokens" and isinstance(item, list):
+                # Labels and scopes are shown; every token value is redacted.
+                out[key] = [_redact_value(t) if isinstance(t, dict) else REDACTED for t in item]
+            elif _is_secret_key(str(key)):
+                has_value = item.strip() if isinstance(item, str) else item
+                out[key] = REDACTED if has_value else item
+            else:
+                out[key] = _redact_value(item)
+        return out
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, str):
+        # Credentials embedded in a URL (https://user:pass@host) are never shown.
+        return _URL_USERINFO_RE.sub(lambda m: m.group(1) + REDACTED + "@", value)
+    return value
+
+
 def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    out = copy.deepcopy(cfg)
-    if out.get("agentRemoteToken"):
-        out["agentRemoteToken"] = "***REDACTED***"
-    if isinstance(out.get("agentTokens"), list):
-        # Labels and scopes are shown; every token value (and other secret-like key) is redacted.
-        out["agentTokens"] = [sanitize_config(t) if isinstance(t, dict) else "***REDACTED***" for t in out["agentTokens"]]
-    for key in list(out.keys()):
-        if key == "agentTokens" and isinstance(out[key], list):
-            continue
-        if "token" in key.lower() or "secret" in key.lower() or "password" in key.lower():
-            if out[key]:
-                out[key] = "***REDACTED***"
-    return out
+    """Config for API output: every token / secret / password value at any depth and URL userinfo redacted."""
+    return _redact_value(copy.deepcopy(cfg))
 
 
 def effective_mcp_port(cfg: Dict[str, Any]) -> int:

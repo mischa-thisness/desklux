@@ -75,24 +75,6 @@ enum ConfigExtras {
             try c.encode(value, forKey: ConfigExtraKey(name))
         }
     }
-
-    /// Replaces the values of secret-looking keys (token / secret / password) for API output.
-    static func redactingSecrets(_ extras: [String: JSONValue]) -> [String: JSONValue] {
-        var out = extras
-        for (name, value) in extras {
-            let low = name.lowercased()
-            guard low.contains("token") || low.contains("secret") || low.contains("password") else { continue }
-            switch value {
-            case .null:
-                continue
-            case .string(let s) where s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-                continue
-            default:
-                out[name] = .string("***REDACTED***")
-            }
-        }
-        return out
-    }
 }
 
 struct SwiftDisplayConfig: Codable, Sendable {
@@ -915,7 +897,7 @@ struct DeskLuxConfig: Codable, Sendable {
             n += 1
         }
         do {
-            try data.write(to: dest, options: .atomic)
+            try writePrivateFile(data, to: dest)
         } catch {
             return nil
         }
@@ -947,6 +929,7 @@ struct DeskLuxConfig: Codable, Sendable {
         let url = configURL
         let result = readFile(url)
         if result.state == .ok, let cfg = result.config {
+            tightenPrivateFile(url)
             ConfigFileState.shared.recordSuccess(result.data)
             return cfg
         }
@@ -1133,27 +1116,135 @@ struct DeskLuxConfig: Codable, Sendable {
         return String(data: out, encoding: .utf8)
     }
 
-    /// Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.
+    /// Config for API output plus the derived effectiveMaxNits. Every value under a token / secret /
+    /// password key, at any depth and in unknown keys too, and the userinfo of any URL are redacted.
     func toSanitizedJSONString() -> String {
-        var copy = self
-        if !copy.agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            copy.agentRemoteToken = "***REDACTED***"
+        guard let data = try? JSONEncoder().encode(self),
+              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "{}" }
+        root = (Self.redactSecrets(root) as? [String: Any]) ?? [:]
+        root["effectiveMaxNits"] = effectiveMaxNits
+        guard let out = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              let text = String(data: out, encoding: .utf8) else { return "{}" }
+        return text
+    }
+
+    static let redacted = "***REDACTED***"
+
+    private static func isSecretKey(_ key: String) -> Bool {
+        let low = key.lowercased()
+        return low.contains("token") || low.contains("secret") || low.contains("password")
+    }
+
+    /// scheme://user:pass@host -> scheme://***REDACTED***@host
+    static func redactURLUserInfo(_ value: String) -> String {
+        guard let schemeEnd = value.range(of: "://"),
+              let first = value.unicodeScalars.first, CharacterSet.letters.contains(first) else { return value }
+        let scheme = value[value.startIndex..<schemeEnd.lowerBound]
+        let schemeChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "+.-"))
+        guard scheme.unicodeScalars.allSatisfy({ schemeChars.contains($0) }) else { return value }
+        let rest = value[schemeEnd.upperBound...]
+        let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+        guard let at = rest[rest.startIndex..<authorityEnd].lastIndex(of: "@") else { return value }
+        return String(value[value.startIndex..<schemeEnd.upperBound]) + redacted + String(rest[at...])
+    }
+
+    /// Recursively redacts a JSONSerialization tree (see toSanitizedJSONString).
+    static func redactSecrets(_ node: Any) -> Any {
+        if let obj = node as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (key, value) in obj {
+                if key == "agentTokens", let entries = value as? [Any] {
+                    // Named tokens keep their labels and scopes; each token value is redacted.
+                    out[key] = entries.map { entry -> Any in
+                        if entry is [String: Any] { return redactSecrets(entry) }
+                        if entry is NSNull { return entry }
+                        return redacted
+                    }
+                } else if isSecretKey(key) {
+                    let hasValue: Bool
+                    if value is NSNull {
+                        hasValue = false
+                    } else if let s = value as? String {
+                        hasValue = !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    } else if let a = value as? [Any] {
+                        hasValue = !a.isEmpty
+                    } else if let o = value as? [String: Any] {
+                        hasValue = !o.isEmpty
+                    } else if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+                        hasValue = n.boolValue
+                    } else {
+                        hasValue = true
+                    }
+                    out[key] = hasValue ? redacted : value
+                } else {
+                    out[key] = redactSecrets(value)
+                }
+            }
+            return out
         }
-        copy.extras = ConfigExtras.redactingSecrets(copy.extras)
-        // Named tokens keep their labels and scopes; each token value is redacted.
-        copy.agentTokens = copy.agentTokens.map { entry -> AgentTokenConfig in
-            var redacted = entry
-            if !redacted.token.isEmpty { redacted.token = "***REDACTED***" }
-            redacted.extras = ConfigExtras.redactingSecrets(entry.extras)
-            return redacted
+        if let arr = node as? [Any] { return arr.map { redactSecrets($0) } }
+        if let s = node as? String { return redactURLUserInfo(s) }
+        return node
+    }
+
+    // config.json holds the API tokens: it and its .bak / .corrupt-* copies are owner-only (0600),
+    // created with that mode, and the default config folder is kept at 0700.
+    static let privateFileMode: mode_t = 0o600
+    static let privateDirMode: mode_t = 0o700
+
+    /// Writes `data` to `url` through a 0600 temp file in the same folder and an atomic rename.
+    static func writePrivateFile(_ data: Data, to url: URL) throws {
+        let tmpPath = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).\(getpid()).\(UUID().uuidString).tmp", isDirectory: false).path
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, privateFileMode)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var failure: Int32 = 0
+        data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            guard let base = buf.baseAddress else { return }
+            var offset = 0
+            while offset < buf.count {
+                let n = Darwin.write(fd, base + offset, buf.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    failure = errno
+                    return
+                }
+                offset += n
+            }
         }
-        copy.peers = copy.peers.map { peer -> PeerEntryConfig in
-            var redacted = peer
-            redacted.extras = ConfigExtras.redactingSecrets(peer.extras)
-            return redacted
+        if failure == 0 && fsync(fd) != 0 { failure = errno }
+        Darwin.close(fd)
+        if failure == 0 && Darwin.rename(tmpPath, url.path) != 0 { failure = errno }
+        if failure != 0 {
+            unlink(tmpPath)
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
         }
-        copy.extras["effectiveMaxNits"] = .double(effectiveMaxNits)
-        return copy.toJSONString() ?? "{}"
+    }
+
+    /// Upgrade path: a file written by an older build with group/other access becomes 0600.
+    static func tightenPrivateFile(_ url: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mode = (attrs[.posixPermissions] as? NSNumber)?.uint16Value,
+              mode & 0o077 != 0 else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: privateFileMode)], ofItemAtPath: url.path)
+    }
+
+    /// Creates the config folder owner-only; the default ~/.config/desk-brightness is tightened to 0700.
+    static func ensurePrivateConfigDir(_ dir: URL) throws {
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: privateDirMode)]
+        )
+        let custom = ProcessInfo.processInfo.environment["DESKLUX_CONFIG_PATH"] ?? ""
+        guard custom.isEmpty else { return }
+        tightenDir(dir)
+    }
+
+    private static func tightenDir(_ dir: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: dir.path),
+              let mode = (attrs[.posixPermissions] as? NSNumber)?.uint16Value,
+              mode & 0o077 != 0 else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: privateDirMode)], ofItemAtPath: dir.path)
     }
 
     /// Atomically writes this config. Returns false, leaving the file untouched, when the write fails,
@@ -1171,7 +1262,7 @@ struct DeskLuxConfig: Codable, Sendable {
         do {
             let url = Self.configURL
             let dir = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Self.ensurePrivateConfigDir(dir)
 
             let existing = Self.readFile(url)
             if existing.state == .invalid || existing.state == .ioError {
@@ -1181,13 +1272,13 @@ struct DeskLuxConfig: Codable, Sendable {
             }
             if existing.state == .ok, let previous = existing.data {
                 // One-deep backup of the last readable file before it is replaced.
-                try? previous.write(to: url.appendingPathExtension("bak"), options: .atomic)
+                try? Self.writePrivateFile(previous, to: url.appendingPathExtension("bak"))
             }
 
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(self)
-            try data.write(to: url, options: .atomic)
+            try Self.writePrivateFile(data, to: url)
             state.recordSuccess(data)
             return true
         } catch {

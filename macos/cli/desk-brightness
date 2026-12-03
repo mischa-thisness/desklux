@@ -172,6 +172,18 @@ def _read_config_file(path: Path) -> tuple[str, dict[str, Any] | None, bytes | N
     return state, None, blob, error
 
 
+def _write_private_bytes(path: Path, data: bytes) -> None:
+    """config.json holds the API tokens: write it (and its copies) owner-only, 0600 from creation."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+    os.chmod(str(path), 0o600)
+
+
 def _quarantine_corrupt_config(path: Path, blob: bytes) -> Path | None:
     try:
         existing = sorted(path.parent.glob(path.name + ".corrupt-*"), key=lambda p: p.name)
@@ -187,7 +199,7 @@ def _quarantine_corrupt_config(path: Path, blob: bytes) -> Path | None:
         while dest.exists():
             n += 1
             dest = path.parent / f"{path.name}.corrupt-{stamp}-{n}"
-        dest.write_bytes(blob)
+        _write_private_bytes(dest, blob)
         for stale in existing[: max(0, len(existing) + 1 - MAX_CORRUPT_COPIES)]:
             try:
                 stale.unlink()
@@ -232,7 +244,7 @@ def save_config(cfg: dict[str, Any]) -> bool:
     """Atomically write the config. Refuses (returns False) while the file on disk is unreadable."""
     if _CONFIG_ERROR is not None:
         return False
-    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CFG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     state, _, blob, error = _read_config_file(CFG_PATH)
     if state in ("invalid", "io_error"):
         _note_config_failure(state, blob, error)
@@ -241,14 +253,14 @@ def save_config(cfg: dict[str, Any]) -> bool:
         # One-deep backup of the last readable file before it is replaced.
         try:
             bak_tmp = CFG_PATH.parent / f"{CFG_PATH.name}.bak.{os.getpid()}.tmp"
-            bak_tmp.write_bytes(blob)
+            _write_private_bytes(bak_tmp, blob)
             bak_tmp.replace(CFG_PATH.parent / f"{CFG_PATH.name}.bak")
         except OSError:
             pass
     tmp = CFG_PATH.parent / f"{CFG_PATH.name}.{os.getpid()}.tmp"
     cfg.pop("effectiveMaxNits", None)  # derived value older builds wrote into the file
     try:
-        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        _write_private_bytes(tmp, (json.dumps(cfg, indent=2) + "\n").encode("utf-8"))
         tmp.replace(CFG_PATH)
     except OSError:
         try:

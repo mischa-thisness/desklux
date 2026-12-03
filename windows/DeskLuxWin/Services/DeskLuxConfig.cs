@@ -715,48 +715,81 @@ public sealed class DeskLuxConfig
         return subset.ToJsonString();
     }
 
-    /// <summary>Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.</summary>
+    /// <summary>
+    /// Config for API output plus the derived effectiveMaxNits. Every value under a token / secret /
+    /// password key, at any depth and in unknown keys too, and the userinfo of any URL are redacted.
+    /// </summary>
     public string ToSanitizedJson()
     {
         var node = JsonNode.Parse(ToJson()) as JsonObject ?? new JsonObject();
-        // Named tokens keep their labels and scopes; each token value is redacted.
-        var agentTokens = node["agentTokens"] as JsonArray;
-        node.Remove("agentTokens");
         RedactSecrets(node);
-        if (agentTokens != null)
-        {
-            foreach (var entry in agentTokens)
-                if (entry is JsonObject entryObj) RedactSecrets(entryObj);
-            node["agentTokens"] = agentTokens;
-        }
-        if (node["peers"] is JsonArray peers)
-        {
-            foreach (var peer in peers)
-                if (peer is JsonObject peerObj) RedactSecrets(peerObj);
-        }
         node["effectiveMaxNits"] = EffectiveMaxNits;
         return node.ToJsonString(JsonOpts);
     }
 
-    private static void RedactSecrets(JsonObject obj)
+    internal const string Redacted = "***REDACTED***";
+
+    // scheme://user:pass@host -> scheme://***REDACTED***@host
+    private static readonly System.Text.RegularExpressions.Regex UrlUserInfo =
+        new(@"^([A-Za-z][A-Za-z0-9+.\-]*://)([^/?#]*@)", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static bool IsSecretKey(string key) =>
+        key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+        key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+        key.Contains("password", StringComparison.OrdinalIgnoreCase);
+
+    private static void RedactSecrets(JsonNode? node)
     {
-        foreach (string key in obj.Select(kv => kv.Key).ToList())
+        switch (node)
         {
-            bool secretLike = key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
-                              key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
-                              key.Contains("password", StringComparison.OrdinalIgnoreCase);
-            if (!secretLike) continue;
-            JsonNode? value = obj[key];
-            bool hasValue = value switch
-            {
-                null => false,
-                JsonValue v when v.TryGetValue<string>(out string? s) => !string.IsNullOrWhiteSpace(s),
-                JsonArray a => a.Count > 0,
-                _ => true
-            };
-            if (hasValue) obj[key] = "***REDACTED***";
+            case JsonObject obj:
+                foreach (string key in obj.Select(kv => kv.Key).ToList())
+                {
+                    JsonNode? value = obj[key];
+                    if (key == "agentTokens" && value is JsonArray entries)
+                    {
+                        // Named tokens keep their labels and scopes; each token value is redacted.
+                        for (int i = 0; i < entries.Count; i++)
+                        {
+                            if (entries[i] is JsonObject) RedactSecrets(entries[i]);
+                            else if (entries[i] != null) entries[i] = Redacted;
+                        }
+                        continue;
+                    }
+                    if (!IsSecretKey(key))
+                    {
+                        if (value is JsonValue v && v.TryGetValue<string>(out string? text))
+                            obj[key] = RedactUrlUserInfo(text);
+                        else
+                            RedactSecrets(value);
+                        continue;
+                    }
+                    bool hasValue = value switch
+                    {
+                        null => false,
+                        JsonValue v when v.TryGetValue<string>(out string? s) => !string.IsNullOrWhiteSpace(s),
+                        JsonValue v when v.TryGetValue<bool>(out bool b) => b,
+                        JsonArray a => a.Count > 0,
+                        JsonObject o => o.Count > 0,
+                        _ => true
+                    };
+                    if (hasValue) obj[key] = Redacted;
+                }
+                break;
+            case JsonArray arr:
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    if (arr[i] is JsonValue v && v.TryGetValue<string>(out string? text))
+                        arr[i] = RedactUrlUserInfo(text);
+                    else
+                        RedactSecrets(arr[i]);
+                }
+                break;
         }
     }
+
+    internal static string RedactUrlUserInfo(string value) =>
+        UrlUserInfo.Replace(value, m => m.Groups[1].Value + Redacted + "@");
 
     /// <summary>The built-in defaults as config.json text (CLI: --print-default-config; checked in CI against the schema).</summary>
     public static string DefaultConfigJson()

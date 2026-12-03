@@ -382,7 +382,8 @@ public sealed class PeerMacBridge
     {
         string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(pushJson));
         string script = MacConfigMergeScript.Replace("__KEYS__", JsonSerializer.Serialize(DeskLuxConfig.PeerPushKeys), StringComparison.Ordinal);
-        return "mkdir -p ~/.config/desk-brightness && " +
+        // umask 077: a config.json (and folder) created or rewritten here is owner-only, like the apps write it.
+        return "umask 077 && mkdir -p ~/.config/desk-brightness && " +
                PeerShellCommand.Join("/usr/bin/osascript", "-l", "JavaScript", "-e", script) +
                $" ~/.config/desk-brightness/config.json {PeerShellCommand.Arg(b64)} >/dev/null && echo SYNCED";
     }

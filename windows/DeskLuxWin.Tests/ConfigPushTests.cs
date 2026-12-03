@@ -58,6 +58,7 @@ public sealed class ConfigPushTests
         string cmd = PeerMacBridge.BuildConfigPushCommand(cfg.ToPeerPushJson());
 
         PeerShellCommand.Validate(cmd);
+        Assert.StartsWith("umask 077 && ", cmd);
         Assert.DoesNotContain(OwnerToken, cmd);
         Assert.DoesNotContain(NamedToken, cmd);
         string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(cfg.ToJson()));
