@@ -14,6 +14,62 @@ private final class AsyncResultBox<T>: @unchecked Sendable {
     var value: T?
 }
 
+/// Per-source back-off after repeated wrong API tokens (same rules as AuthThrottle in DeskLuxWin and
+/// desklux_mcp.py). Only requests that present a token that does not match are counted. After
+/// `freeFailures` misses a source is refused for 1, 2, 4 ... up to `maxBlockSeconds` seconds, even with
+/// the right token; a successful request clears its record.
+final class AuthThrottle: @unchecked Sendable {
+    static let freeFailures = 5
+    static let maxBlockSeconds = 60.0
+    static let forgetAfterSeconds = 900.0
+    private static let maxTracked = 4096
+
+    private struct Entry {
+        var failures = 0
+        var blockedUntil = Date.distantPast
+        var lastFailure = Date.distantPast
+    }
+
+    private let clock: () -> Date
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    init(clock: @escaping () -> Date = { Date() }) {
+        self.clock = clock
+    }
+
+    /// Whole seconds the source must still wait (0 when it may try).
+    func retryAfter(_ source: String) -> Int {
+        let now = clock()
+        return lock.withLock {
+            guard let e = entries[source], e.blockedUntil > now else { return 0 }
+            return max(1, Int(e.blockedUntil.timeIntervalSince(now).rounded(.up)))
+        }
+    }
+
+    func recordFailure(_ source: String) {
+        let now = clock()
+        lock.withLock {
+            var e = entries[source] ?? Entry()
+            if now.timeIntervalSince(e.lastFailure) > Self.forgetAfterSeconds { e = Entry() }
+            e.failures += 1
+            e.lastFailure = now
+            let over = e.failures - Self.freeFailures
+            if over >= 0 {
+                e.blockedUntil = now.addingTimeInterval(min(Self.maxBlockSeconds, pow(2.0, Double(min(over, 16)))))
+            }
+            entries[source] = e
+            if entries.count > Self.maxTracked {
+                entries = entries.filter { $0.key == source || $0.value.blockedUntil > now }
+            }
+        }
+    }
+
+    func recordSuccess(_ source: String) {
+        lock.withLock { _ = entries.removeValue(forKey: source) }
+    }
+}
+
 final class DeskLuxAgentServer: @unchecked Sendable {
     static let serverVersion = "1.3.0"
     static let supportedProtocols: Set<String> = [
@@ -30,6 +86,28 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private(set) var port: UInt16 = 18432
     private var sseClients: [Int32] = []
     private var lastSseFingerprint: String = ""
+    private let authThrottle = AuthThrottle()
+    static let minRemoteTokenLength = 32
+
+    /// Where to listen (IPv4 only on macOS). Remote mode (agentAllowRemote) needs an explicit IPv4
+    /// agentBindAddress (e.g. the Tailscale address; "0.0.0.0" only when chosen on purpose) and an API
+    /// token of at least `minRemoteTokenLength` characters; otherwise the listener stays on 127.0.0.1
+    /// and the reason is returned.
+    static func resolveBindAddress(_ cfg: DeskLuxConfig) -> (address: in_addr, problem: String?) {
+        let loopback = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+        guard cfg.agentAllowRemote else { return (loopback, nil) }
+        let bind = cfg.agentBindAddress.trimmingCharacters(in: .whitespaces)
+        guard !bind.isEmpty else { return (loopback, "remote_bind_address_missing") }
+        if bind.lowercased() == "localhost" { return (loopback, nil) }
+        var addr = in_addr()
+        let parsed = inet_pton(AF_INET, bind, &addr) == 1
+        if parsed && (UInt32(bigEndian: addr.s_addr) >> 24) == 127 { return (addr, nil) }
+        guard cfg.effectiveRemoteToken().count >= minRemoteTokenLength else {
+            return (loopback, "remote_token_too_short")
+        }
+        guard parsed else { return (loopback, "remote_bind_address_invalid") }
+        return (addr, nil)
+    }
 
     init(coordinator: DeskLuxCoordinator, onStateChanged: (@Sendable () -> Void)? = nil) {
         self.coordinator = coordinator
@@ -170,7 +248,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private func serveLoop() {
         let cfg = DeskLuxConfig.load()
         let targetPort = cfg.effectiveMcpPort()
-        let allowRemote = cfg.agentAllowRemote && !cfg.effectiveRemoteToken().isEmpty
+        let (bindAddr, bindProblem) = Self.resolveBindAddress(cfg)
+        if let bindProblem {
+            NSLog("DeskLux agent server: agentAllowRemote is set but remote mode stays off (%@); listening on 127.0.0.1 only.", bindProblem)
+        }
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
@@ -183,7 +264,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = targetPort.bigEndian
-        addr.sin_addr = in_addr(s_addr: allowRemote ? INADDR_ANY : UInt32(0x7F000001).bigEndian)
+        addr.sin_addr = bindAddr
 
         let bres = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -222,7 +303,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             let isLoopback = (remoteIP == "127.0.0.1")
 
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(cfd, isLoopback: isLoopback)
+                self?.handleClient(cfd, isLoopback: isLoopback, remoteIP: remoteIP)
             }
         }
     }
@@ -258,6 +339,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 429: reason = "Too Many Requests"
         case 503: reason = "Service Unavailable"
         default: reason = "OK"
         }
@@ -334,7 +416,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return Self.encodeJSONString(payload, pretty: false)
     }
 
-    private func handleClient(_ fd: Int32, isLoopback: Bool) {
+    private func handleClient(_ fd: Int32, isLoopback: Bool, remoteIP: String) {
         var keepOpenForSSE = false
         defer {
             if !keepOpenForSSE {
@@ -430,8 +512,18 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
 
         let cfg = DeskLuxConfig.load()
+        let wait = authThrottle.retryAfter(remoteIP)
+        if wait > 0 {
+            sendHTTP(fd, status: 429, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"too_many_auth_failures\",\"retry_after\":\(wait)}".utf8),
+                     extraHeaders: ["Retry-After": String(wait)],
+                     headOnly: method == "HEAD")
+            return
+        }
         let auth = Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg)
+        if auth.tokenValid { authThrottle.recordSuccess(remoteIP) }
         guard auth.allowed else {
+            if authHeaderPresent { authThrottle.recordFailure(remoteIP) }
             sendHTTP(fd, status: 401, contentType: "application/json",
                      body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8),
                      extraHeaders: ["WWW-Authenticate": "Bearer"],
@@ -1566,6 +1658,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "browser_origin_rejected": true,
                 "bearer_token_configured": !cfg.effectiveRemoteToken().isEmpty,
                 "token_required_on_loopback": cfg.isTokenAuthRequired(),
+                "remote_bind_problem": Self.resolveBindAddress(cfg).problem.map { $0 as Any } ?? NSNull(),
                 "mcp_enabled": cfg.agentMcpEnabled,
                 "agent_min_nits": cfg.agentMinNits,
                 "agent_max_nits": cfg.agentMaxNits,

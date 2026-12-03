@@ -57,8 +57,38 @@ public sealed class DeskLuxAgentServer : IDisposable
     private long _sseIdSeq;
     private string _lastSseFingerprint = "";
 
+    public const int MinRemoteTokenLength = 32;
+
+    private readonly AuthThrottle _authThrottle = new();
+
     public int Port { get; private set; }
     public bool IsRunning => _listener != null;
+
+    /// <summary>Why remote mode was requested but the listener stayed on loopback (null when not applicable).</summary>
+    public string? RemoteBindProblem { get; private set; }
+
+    /// <summary>
+    /// Where to listen. Remote mode (agentAllowRemote) needs an explicit IP-literal agentBindAddress
+    /// (e.g. the Tailscale address; "0.0.0.0" only when chosen on purpose) and an API token of at
+    /// least <see cref="MinRemoteTokenLength"/> characters; otherwise the listener stays on 127.0.0.1
+    /// and the reason is returned.
+    /// </summary>
+    internal static (IPAddress Address, string? Problem) ResolveBindAddress(DeskLuxConfig cfg)
+    {
+        if (!cfg.AgentAllowRemote) return (IPAddress.Loopback, null);
+        string bind = (cfg.AgentBindAddress ?? "").Trim().Trim('[', ']');
+        if (bind.Length == 0) return (IPAddress.Loopback, "remote_bind_address_missing");
+        if (bind.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return (IPAddress.Loopback, null);
+        bool parsed = IPAddress.TryParse(bind, out var addr) && IsCanonicalIpLiteral(bind, addr!);
+        if (parsed && IPAddress.IsLoopback(addr!)) return (addr!, null);
+        if (cfg.GetEffectiveRemoteToken().Length < MinRemoteTokenLength)
+            return (IPAddress.Loopback, "remote_token_too_short");
+        if (!parsed) return (IPAddress.Loopback, "remote_bind_address_invalid");
+        return (addr!, null);
+    }
+
+    private static string SourceKey(IPAddress? ip) =>
+        ip == null ? "" : (ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip).ToString();
 
     public DeskLuxAgentServer(DeskLuxCoordinator coordinator, DeskLuxViewModel? vm = null, Action? onStateChanged = null)
     {
@@ -78,8 +108,8 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (apiToken.Length > 0 && cfg.GetEffectiveRemoteToken().Length == 0)
             cfg.AgentRemoteToken = apiToken;
         Port = cfg.GetEffectiveMcpPort();
-        bool allowRemote = cfg.AgentAllowRemote && !string.IsNullOrEmpty(cfg.GetEffectiveRemoteToken());
-        IPAddress bindAddr = allowRemote ? IPAddress.Any : IPAddress.Loopback;
+        var (bindAddr, problem) = ResolveBindAddress(cfg);
+        RemoteBindProblem = problem;
 
         _cts = new CancellationTokenSource();
         try
@@ -420,9 +450,22 @@ public sealed class DeskLuxAgentServer : IDisposable
 
                 var cfg = DeskLuxConfig.Load();
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                string source = SourceKey(remoteIp);
+                int wait = _authThrottle.RetryAfter(source);
+                if (wait > 0)
+                {
+                    await WriteHttpResponseAsync(
+                        stream, 429, "application/json",
+                        Encoding.UTF8.GetBytes($"{{\"ok\":false,\"error\":\"too_many_auth_failures\",\"retry_after\":{wait}}}"),
+                        new Dictionary<string, string> { ["Retry-After"] = wait.ToString(CultureInfo.InvariantCulture) },
+                        method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
                 var (allowed, tokenValid) = AuthorizeRequest(remoteIp, token, authHeaderPresent, cfg);
+                if (tokenValid) _authThrottle.RecordSuccess(source);
                 if (!allowed)
                 {
+                    if (authHeaderPresent) _authThrottle.RecordFailure(source);
                     await WriteHttpResponseAsync(
                         stream, 401, "application/json",
                         Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}"),
@@ -527,6 +570,7 @@ public sealed class DeskLuxAgentServer : IDisposable
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "OK"
     };
@@ -2229,6 +2273,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             browser_origin_rejected = true,
             bearer_token_configured = !string.IsNullOrEmpty(cfg.GetEffectiveRemoteToken()),
             token_required_on_loopback = cfg.IsTokenAuthRequired(),
+            remote_bind_problem = ResolveBindAddress(cfg).Problem,
             mcp_enabled = cfg.AgentMcpEnabled,
             agent_min_nits = cfg.AgentMinNits,
             agent_max_nits = cfg.AgentMaxNits,

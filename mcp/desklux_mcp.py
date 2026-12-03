@@ -100,6 +100,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agentRemoteToken": "",
     "agentRequireAuth": True,
     "agentAllowRemote": False,
+    "agentBindAddress": "",
     "agentMinNits": 15,
     "agentMaxNits": 450,
     "agentAllowDisplayPower": True,
@@ -537,6 +538,88 @@ def ensure_api_token(cfg: Optional[Dict[str, Any]] = None) -> str:
     except Exception:
         return ""
     return fresh["agentRemoteToken"]
+
+
+MIN_REMOTE_TOKEN_LENGTH = 32
+
+
+def remote_bind_problem(cfg: Dict[str, Any], host: str) -> Optional[str]:
+    """Why a non-loopback listener on `host` must not start, or None when it may.
+
+    Remote mode needs a token of at least MIN_REMOTE_TOKEN_LENGTH characters and an explicit
+    IP-literal bind address (agentBindAddress or --host); "0.0.0.0" / "::" must be chosen on purpose.
+    """
+    if _is_loopback_ip(host):
+        return None
+    if len(effective_remote_token(cfg)) < MIN_REMOTE_TOKEN_LENGTH:
+        return "remote_token_too_short"
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return "remote_bind_address_invalid"
+    return None
+
+
+def configured_listen_host(cfg: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """(host, problem): where the HTTP server listens per config. Falls back to 127.0.0.1 with a reason
+    when agentAllowRemote is set but agentBindAddress or the token does not qualify."""
+    if not cfg.get("agentAllowRemote", False):
+        return "127.0.0.1", None
+    bind = str(cfg.get("agentBindAddress") or "").strip()
+    if not bind:
+        return "127.0.0.1", "remote_bind_address_missing"
+    problem = remote_bind_problem(cfg, bind)
+    if problem:
+        return "127.0.0.1", problem
+    return bind, None
+
+
+class AuthThrottle:
+    """Per-source back-off after repeated wrong tokens.
+
+    Only requests that present a token which does not match are counted (a client without
+    credentials is not guessing). After FREE_FAILURES misses a source is refused for 1, 2, 4 ...
+    up to MAX_BLOCK_SECONDS, even with the right token; a successful request clears its record.
+    """
+
+    FREE_FAILURES = 5
+    MAX_BLOCK_SECONDS = 60.0
+    FORGET_AFTER_SECONDS = 900.0
+    MAX_TRACKED = 4096
+
+    def __init__(self, clock: Any = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: Dict[str, List[float]] = {}  # ip -> [failures, blocked_until, last_failure]
+
+    def retry_after(self, ip: str) -> int:
+        """Seconds the source must still wait (0 when it may try)."""
+        now = self._clock()
+        with self._lock:
+            e = self._entries.get(ip)
+            if not e or e[1] <= now:
+                return 0
+            return max(1, int(e[1] - now + 0.999))
+
+    def record_failure(self, ip: str) -> None:
+        now = self._clock()
+        with self._lock:
+            e = self._entries.get(ip)
+            if e is None or now - e[2] > self.FORGET_AFTER_SECONDS:
+                e = [0.0, 0.0, now]
+            e[0] += 1
+            e[2] = now
+            over = int(e[0]) - self.FREE_FAILURES
+            if over >= 0:
+                e[1] = now + min(self.MAX_BLOCK_SECONDS, float(2 ** min(over, 16)))
+            self._entries[ip] = e
+            if len(self._entries) > self.MAX_TRACKED:
+                for k in [k for k, v in self._entries.items() if v[1] <= now and k != ip]:
+                    del self._entries[k]
+
+    def record_success(self, ip: str) -> None:
+        with self._lock:
+            self._entries.pop(ip, None)
 
 
 def host_os_key() -> str:
@@ -1449,6 +1532,7 @@ class DeskLuxAgentCore:
                 "browser_origin_rejected": True,
                 "bearer_token_configured": bool(effective_remote_token(cfg)),
                 "token_required_on_loopback": token_auth_required(cfg),
+                "remote_bind_problem": configured_listen_host(cfg)[1],
                 "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
                 "agent_min_nits": cfg["agentMinNits"],
                 "agent_max_nits": cfg["agentMaxNits"],
@@ -2423,6 +2507,8 @@ def _is_host_allowed(host_header: Optional[str], token_valid: bool) -> bool:
 
 
 def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.server.ThreadingHTTPServer:
+    throttle = AuthThrottle()
+
     class DeskLuxHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -2455,10 +2541,19 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 return None
             cfg = load_config()
             remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            wait = throttle.retry_after(remote_ip)
+            if wait:
+                self._send_json(429, {"ok": False, "error": "too_many_auth_failures", "retry_after": wait},
+                                {"Retry-After": str(wait)}, head_only=head_only)
+                return None
             allowed, token_valid = _authorize(remote_ip, self.headers, cfg)
             if not allowed:
+                if _presented_token(self.headers)[0]:
+                    throttle.record_failure(remote_ip)
                 self._send_json(401, {"ok": False, "error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}, head_only=head_only)
                 return None
+            if token_valid:
+                throttle.record_success(remote_ip)
             if not _is_host_allowed(self.headers.get("Host"), token_valid):
                 self._send_json(403, {"ok": False, "error": "host_not_allowed"}, head_only=head_only)
                 return None
@@ -2637,8 +2732,10 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
     class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
     srv = ReusableThreadingHTTPServer((host, port), DeskLuxHandler)
+    srv.auth_throttle = throttle  # type: ignore[attr-defined]
     core.port = srv.server_address[1]
     return srv
 
@@ -3084,10 +3181,50 @@ def run_self_test() -> int:
                 r = conn.getresponse()
                 r.read()
                 assert r.status == 503, f"Expected 503 when disabled, got {r.status}"
+
+                # Failed-auth back-off: repeated wrong tokens lock the source out, even with the right token
+                for _ in range(AuthThrottle.FREE_FAILURES):
+                    conn.request("GET", "/openapi.json", headers={"Authorization": "Bearer wrong-token"})
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 401
+                conn.request("GET", "/openapi.json", headers=auth)
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 429 and int(r.getheader("Retry-After") or "0") >= 1, f"No back-off after wrong tokens: {r.status}"
                 conn.close()
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+            # 5a. Back-off timing (fake clock) and remote-mode requirements
+            fake_now = [1000.0]
+            thr = AuthThrottle(clock=lambda: fake_now[0])
+            for _ in range(AuthThrottle.FREE_FAILURES - 1):
+                thr.record_failure("192.0.2.7")
+            assert thr.retry_after("192.0.2.7") == 0, "Blocked before FREE_FAILURES misses"
+            waits = []
+            for _ in range(10):
+                thr.record_failure("192.0.2.7")
+                waits.append(thr.retry_after("192.0.2.7"))
+                fake_now[0] += waits[-1] + 0.5
+            assert waits[:4] == [1, 2, 4, 8] and max(waits) == int(AuthThrottle.MAX_BLOCK_SECONDS), f"Back-off {waits}"
+            assert thr.retry_after("192.0.2.8") == 0, "Back-off leaked to another source"
+            thr.record_success("192.0.2.7")
+            assert thr.retry_after("192.0.2.7") == 0
+            long_token = "test-" + "x" * (MIN_REMOTE_TOKEN_LENGTH - 5)
+            remote_cfg = ensure_valid_config({"agentAllowRemote": True, "agentRemoteToken": "test-short-token"})
+            assert configured_listen_host(dict(remote_cfg, agentAllowRemote=False)) == ("127.0.0.1", None)
+            assert configured_listen_host(remote_cfg) == ("127.0.0.1", "remote_bind_address_missing")
+            remote_cfg["agentBindAddress"] = "100.64.0.10"
+            assert configured_listen_host(remote_cfg) == ("127.0.0.1", "remote_token_too_short")
+            remote_cfg["agentRemoteToken"] = long_token
+            assert configured_listen_host(remote_cfg) == ("100.64.0.10", None)
+            remote_cfg["agentBindAddress"] = "desk-pc.example.ts.net"
+            assert configured_listen_host(remote_cfg) == ("127.0.0.1", "remote_bind_address_invalid")
+            assert remote_bind_problem(remote_cfg, "0.0.0.0") is None
+            assert remote_bind_problem(dict(remote_cfg, agentRemoteToken="test-short-token"), "0.0.0.0") == "remote_token_too_short"
+            assert remote_bind_problem(dict(remote_cfg, agentRemoteToken=""), "127.0.0.1") is None
 
             # 5b. A token is generated and saved on first use; HTTP client configs carry it
             cfg = load_config()
@@ -3156,7 +3293,8 @@ def run_self_test() -> int:
                 "prompts": 3,
                 "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401",
                                 "loopback_token_required_401", "loopback_auth_opt_out", "dns_host_403",
-                                "sec_fetch_site_cross_site_403", "kill_switch_503"],
+                                "sec_fetch_site_cross_site_403", "kill_switch_503", "auth_backoff_429"],
+                "remote_checks": ["backoff_schedule", "bind_address_required", "min_token_length", "ip_literal_bind"],
                 "token_checks": ["generated_and_saved", "stable", "client_config_headers", "no_token_on_opt_out"],
                 "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup",
                                   "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
@@ -3174,7 +3312,9 @@ def run_self_test() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="DeskLux universal zero-dependency MCP & REST/SSE server")
     parser.add_argument("--http", action="store_true", help="Run loopback HTTP MCP + REST v1 + OpenAPI 3.1 + SSE server")
-    parser.add_argument("--host", default="127.0.0.1", help="Bind host for --http mode (default: 127.0.0.1)")
+    parser.add_argument("--host", default=None,
+                        help="Bind address for --http mode (default: 127.0.0.1, or agentBindAddress when agentAllowRemote is true). "
+                             "A non-loopback address needs an API token of at least 32 characters.")
     parser.add_argument("--port", type=int, default=0, help="Bind port for --http mode (default: config or 18432)")
     parser.add_argument("--print-config", nargs="?", const="http", metavar="CLIENT",
                         help="Print MCP client config JSON (http|stdio|claude|cursor|antigravity|codex|vscode)")
@@ -3197,13 +3337,23 @@ def main() -> int:
     if args.http:
         cfg = load_config()
         port = args.port if args.port > 0 else effective_mcp_port(cfg)
-        host = args.host
-        if not _is_loopback_ip(host) and not effective_remote_token(cfg):
-            print("Refusing non-loopback bind without DESKLUX_MCP_TOKEN or agentRemoteToken configured.", file=sys.stderr)
-            return 2
         if token_auth_required(cfg) and not ensure_api_token(cfg):
             print("No API token is configured and none could be saved to config.json; every request will get 401 "
                   "until agentRemoteToken is set.", file=sys.stderr)
+        cfg = load_config()
+        if args.host:
+            host = args.host.strip().strip("[]")
+            problem = remote_bind_problem(cfg, host)
+            if problem:
+                print(f"Refusing to listen on {host}: {problem}. A non-loopback address must be an IP literal and needs "
+                      f"DESKLUX_MCP_TOKEN or agentRemoteToken of at least {MIN_REMOTE_TOKEN_LENGTH} characters.", file=sys.stderr)
+                return 2
+        else:
+            host, problem = configured_listen_host(cfg)
+            if problem:
+                print(f"agentAllowRemote is set but remote mode stays off ({problem}): set agentBindAddress to an IP "
+                      f"address and use a token of at least {MIN_REMOTE_TOKEN_LENGTH} characters. Listening on 127.0.0.1 only.",
+                      file=sys.stderr)
         core = DeskLuxAgentCore(port=port)
         srv = make_http_server(host, port, core)
         print(f"DeskLux MCP/REST/SSE listening on http://{host}:{srv.server_address[1]} (/mcp, /openapi.json, /.well-known/agent.json, /api/v1/events)", file=sys.stderr, flush=True)

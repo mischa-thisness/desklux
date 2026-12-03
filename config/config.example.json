@@ -55,6 +55,7 @@
   "agentRemoteToken": "",
   "agentRequireAuth": true,
   "agentAllowRemote": false,
+  "agentBindAddress": "",
   "agentMinNits": 15,
   "agentMaxNits": 450,
   "agentAllowDisplayPower": true,

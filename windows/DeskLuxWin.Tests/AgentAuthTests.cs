@@ -125,6 +125,52 @@ public sealed class AgentAuthTests : IDisposable
     }
 
     [Fact]
+    public void WrongTokensBackOffPerSource()
+    {
+        var now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var throttle = new AuthThrottle(() => now);
+        for (int i = 0; i < AuthThrottle.FreeFailures - 1; i++) throttle.RecordFailure("192.0.2.7");
+        Assert.Equal(0, throttle.RetryAfter("192.0.2.7"));
+
+        var waits = new List<int>();
+        for (int i = 0; i < 10; i++)
+        {
+            throttle.RecordFailure("192.0.2.7");
+            waits.Add(throttle.RetryAfter("192.0.2.7"));
+            now = now.AddSeconds(waits[^1] + 0.5);
+        }
+        Assert.Equal(new[] { 1, 2, 4, 8 }, waits.Take(4));
+        Assert.Equal((int)AuthThrottle.MaxBlockSeconds, waits.Max());
+        Assert.Equal(0, throttle.RetryAfter("192.0.2.8"));
+
+        throttle.RecordSuccess("192.0.2.7");
+        Assert.Equal(0, throttle.RetryAfter("192.0.2.7"));
+    }
+
+    [Theory]
+    [InlineData(false, "100.64.0.10", true, "127.0.0.1", null)]
+    [InlineData(true, "", true, "127.0.0.1", "remote_bind_address_missing")]
+    [InlineData(true, "100.64.0.10", false, "127.0.0.1", "remote_token_too_short")]
+    [InlineData(true, "100.64.0.10", true, "100.64.0.10", null)]
+    [InlineData(true, "0.0.0.0", true, "0.0.0.0", null)]
+    [InlineData(true, "[fd7a:115c:a1e0::1]", true, "fd7a:115c:a1e0::1", null)]
+    [InlineData(true, "desk-pc.example.ts.net", true, "127.0.0.1", "remote_bind_address_invalid")]
+    [InlineData(true, "127.0.0.1", false, "127.0.0.1", null)]
+    public void RemoteModeNeedsBindAddressAndLongToken(bool allowRemote, string bind, bool longToken, string expectAddr, string? expectProblem)
+    {
+        var cfg = new DeskLuxConfig
+        {
+            AgentAllowRemote = allowRemote,
+            AgentBindAddress = bind,
+            AgentRemoteToken = longToken ? TestToken : "test-short-token"
+        };
+        Assert.True(TestToken.Length >= DeskLuxAgentServer.MinRemoteTokenLength);
+        var (addr, problem) = DeskLuxAgentServer.ResolveBindAddress(cfg);
+        Assert.Equal(System.Net.IPAddress.Parse(expectAddr), addr);
+        Assert.Equal(expectProblem, problem);
+    }
+
+    [Fact]
     public void HttpClientConfigsCarryTheToken()
     {
         string token = DeskLuxConfig.EnsureApiToken();

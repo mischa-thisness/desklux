@@ -556,6 +556,7 @@ struct DeskLuxConfig: Codable, Sendable {
     var agentRemoteToken: String
     var agentRequireAuth: Bool
     var agentAllowRemote: Bool
+    var agentBindAddress: String
     var agentMinNits: Double
     var agentMaxNits: Double
     var agentAllowDisplayPower: Bool
@@ -592,7 +593,7 @@ struct DeskLuxConfig: Codable, Sendable {
     enum CodingKeys: String, CodingKey, CaseIterable {
         case version, targetNits, lockToSwiftMax, followLaptopKeys, syncPeer
         case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
-        case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentRequireAuth, agentAllowRemote
+        case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentRequireAuth, agentAllowRemote, agentBindAddress
         case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock
         case nitsSteps, presets, displays
     }
@@ -619,6 +620,7 @@ struct DeskLuxConfig: Codable, Sendable {
         agentRemoteToken: String = "",
         agentRequireAuth: Bool = true,
         agentAllowRemote: Bool = false,
+        agentBindAddress: String = "",
         agentMinNits: Double = 15,
         agentMaxNits: Double = 450,
         agentAllowDisplayPower: Bool = true,
@@ -645,6 +647,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentRemoteToken = agentRemoteToken
         self.agentRequireAuth = agentRequireAuth
         self.agentAllowRemote = agentAllowRemote
+        self.agentBindAddress = agentBindAddress
         self.agentMinNits = min(max(agentMinNits, 15.0), 500.0)
         self.agentMaxNits = min(max(agentMaxNits, self.agentMinNits), 500.0)
         self.agentAllowDisplayPower = agentAllowDisplayPower
@@ -678,6 +681,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentRemoteToken = try c.decodeIfPresent(String.self, forKey: .agentRemoteToken) ?? ""
         self.agentRequireAuth = try c.contains(.agentRequireAuth) ? c.decode(Bool.self, forKey: .agentRequireAuth) : true
         self.agentAllowRemote = try c.decodeIfPresent(Bool.self, forKey: .agentAllowRemote) ?? false
+        self.agentBindAddress = try c.decodeIfPresent(String.self, forKey: .agentBindAddress) ?? ""
         let minN = try c.decodeIfPresent(Double.self, forKey: .agentMinNits) ?? 15.0
         let maxN = try c.decodeIfPresent(Double.self, forKey: .agentMaxNits) ?? 450.0
         self.agentMinNits = min(max(minN, 15.0), 500.0)
@@ -716,6 +720,7 @@ struct DeskLuxConfig: Codable, Sendable {
         try c.encode(agentRemoteToken, forKey: .agentRemoteToken)
         try c.encode(agentRequireAuth, forKey: .agentRequireAuth)
         try c.encode(agentAllowRemote, forKey: .agentAllowRemote)
+        try c.encode(agentBindAddress, forKey: .agentBindAddress)
         try c.encode(agentMinNits, forKey: .agentMinNits)
         try c.encode(agentMaxNits, forKey: .agentMaxNits)
         try c.encode(agentAllowDisplayPower, forKey: .agentAllowDisplayPower)

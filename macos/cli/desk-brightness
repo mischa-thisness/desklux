@@ -66,6 +66,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agentRemoteToken": "",
     "agentRequireAuth": True,
     "agentAllowRemote": False,
+    "agentBindAddress": "",
     "agentMinNits": 15,
     "agentMaxNits": 450,
     "agentAllowDisplayPower": True,

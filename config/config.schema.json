@@ -129,8 +129,14 @@
       "default": true
     },
     "agentAllowRemote": {
+      "description": "Listen beyond loopback. Takes effect only with agentBindAddress set and an API token of at least 32 characters; otherwise the server stays on 127.0.0.1.",
       "type": "boolean",
       "default": false
+    },
+    "agentBindAddress": {
+      "description": "IP address to listen on when agentAllowRemote is true, for example this machine's Tailscale address. \"0.0.0.0\" (every interface) must be chosen explicitly. Empty keeps the server on loopback.",
+      "type": "string",
+      "default": ""
     },
     "agentMinNits": {
       "type": "number",

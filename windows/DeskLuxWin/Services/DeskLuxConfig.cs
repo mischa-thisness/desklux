@@ -155,6 +155,7 @@ public sealed class DeskLuxConfig
     public string AgentRemoteToken { get; set; } = "";
     public bool AgentRequireAuth { get; set; } = true;
     public bool AgentAllowRemote { get; set; } = false;
+    public string AgentBindAddress { get; set; } = "";
     public double AgentMinNits { get; set; } = 15;
     public double AgentMaxNits { get; set; } = 450;
     public bool AgentAllowDisplayPower { get; set; } = true;
