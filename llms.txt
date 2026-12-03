@@ -18,7 +18,7 @@
 - `desklux_preset`: Apply 1-call presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`) or `list`/`save`/`delete` custom presets
 - `desklux_display_power`: `status`, `displays_off_awake`, `displays_wake`, or `desk_off` (with optional Sonos mute and opt-in workstation lock) across `local`, `peer`, or `all`
 - `desklux_calibration`: `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, or `push_to_peer` for per-display nits curves and Retina/Swift/Legion trims
-- `desklux_peers`: `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations and mesh sync routes
+- `desklux_peers`: `list`, live `ping` (RTT, configured and trusted peers only), `upsert`, or `remove` peer workstations and mesh sync routes
 - `desklux_sync`: `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config`
 - `desklux_schedule`: `get`, `set`, `enable`, `disable`, `apply_now`, or `clear` time-of-day/circadian brightness schedules
 - `desklux_config`: `get` (tokens redacted) or `set` whitelisted preferences (agent guardrails are read-only; `agent*` keys are refused)

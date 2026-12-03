@@ -726,6 +726,32 @@ def https_origin(url: Any) -> str:
     return f"https://{parts.hostname.lower().rstrip('.')}:{port or 443}"
 
 
+# Sonos targets (desk-off's SOAP mute on port 1400) must be IPv4 literals on a private LAN or link-local
+# network, so the agent API cannot point that request at loopback services or the internet.
+SONOS_ALLOWED_NETWORKS = tuple(
+    ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
+)
+SONOS_INTERFACE_RE = re.compile(r"[A-Za-z0-9]{1,15}")
+
+
+def is_allowed_sonos_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return any(addr in net for net in SONOS_ALLOWED_NETWORKS)
+
+
+def is_valid_sonos_interface(value: str) -> bool:
+    if SONOS_INTERFACE_RE.fullmatch(value):
+        return True
+    try:
+        ipaddress.IPv4Address(value)
+        return True
+    except ValueError:
+        return False
+
+
 def validate_peer_url(url: str) -> str:
     """Return '' when url is acceptable as a peer URL, else an error code."""
     if not str(url or "").lower().startswith("https://"):
@@ -1173,10 +1199,13 @@ def _ping_peer_mesh(url: str, timeout: float = 2.0) -> Tuple[bool, int, str]:
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
         with opener.open(req, timeout=timeout) as resp:
             ms = int((time.monotonic() - t0) * 1000)
-            return 200 <= resp.status < 300, ms, f"HTTP {resp.status}"
-    except Exception as exc:
-        ms = int((time.monotonic() - t0) * 1000)
-        return False, ms, str(exc)
+            online = 200 <= resp.status < 300
+            return online, ms, "online" if online else "http_error"
+    except urllib.error.HTTPError:
+        # Fixed codes only: status lines and exception text from an arbitrary host are not passed on.
+        return False, int((time.monotonic() - t0) * 1000), "http_error"
+    except Exception:
+        return False, int((time.monotonic() - t0) * 1000), "unreachable"
 
 
 def _query_local_hardware_state(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -1391,7 +1420,7 @@ TOOLS_LIST: List[Dict[str, Any]] = [
     _tool_def(
         "desklux_peers",
         "Manage Peer Workstations & Mesh Routes",
-        "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
+        "List configured peer workstations, live-ping a configured, trusted peer (RTT), upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
         {
             "action": {"type": "string", "enum": ["list", "ping", "upsert", "remove"]},
             "name": {"type": "string"},
@@ -2161,15 +2190,21 @@ class DeskLuxAgentCore:
             }
 
         if action == "ping":
+            # Only configured peers whose origin is trusted outside this API are contacted, and the
+            # answer is reachability plus latency: no status lines or error text from the far end.
             target_name = str(args.get("name") or "").strip()
             p_name, p_url = resolve_primary_peer(cfg)
             if target_name:
-                for p in cfg["peers"]:
-                    if isinstance(p, dict) and str(p.get("name", "")).lower() == target_name.lower():
-                        p_name, p_url = str(p["name"]), str(p.get("url") or "")
-                        break
-            online, rtt, detail = _ping_peer_mesh(p_url)
-            return True, {"ok": True, "peer": target_name or p_name, "online": online, "rtt_ms": rtt, "detail": detail}
+                match = next((p for p in cfg["peers"] if isinstance(p, dict) and str(p.get("name", "")).lower() == target_name.lower()), None)
+                if match is None:
+                    return False, {"ok": False, "error": "peer_not_found", "hint": "Ping accepts the name of a configured peer only."}
+                p_name, p_url = str(match.get("name") or target_name), str(match.get("url") or "")
+            if not p_url:
+                return True, {"ok": True, "peer": p_name, "online": False, "rtt_ms": 0, "detail": "peer_not_configured"}
+            if not is_mesh_trusted_url(p_url):
+                return True, {"ok": True, "peer": p_name, "online": False, "rtt_ms": 0, "detail": "peer_not_trusted", "hint": MESH_UNTRUSTED_HINT}
+            online, rtt, _ = _ping_peer_mesh(p_url)
+            return True, {"ok": True, "peer": p_name, "online": online, "rtt_ms": rtt, "detail": "online" if online else "offline"}
 
         if action == "upsert":
             name = str(args.get("name") or "").strip()
@@ -2351,6 +2386,20 @@ class DeskLuxAgentCore:
                     "error": "guardrail_not_agent_settable",
                     "keys": guarded,
                     "hint": "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json.",
+                }
+            sonos_ip = updates.get("sonos_ip")
+            if sonos_ip is not None and str(sonos_ip).strip() and not is_allowed_sonos_ip(str(sonos_ip).strip()):
+                return False, {
+                    "ok": False,
+                    "error": "invalid_sonos_ip",
+                    "hint": "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear).",
+                }
+            sonos_iface = updates.get("sonos_interface")
+            if sonos_iface is not None and str(sonos_iface).strip() and not is_valid_sonos_interface(str(sonos_iface).strip()):
+                return False, {
+                    "ok": False,
+                    "error": "invalid_sonos_interface",
+                    "hint": "sonos_interface must be an interface name (letters and digits, at most 15) or an IPv4 address.",
                 }
             changed: List[str] = []
             bool_map = {
@@ -3386,8 +3435,23 @@ def run_self_test() -> int:
             os.environ["DESKLUX_NO_HARDWARE"] = "0"
             try:
                 assert _ping_peer_mesh("http://attacker.example:8443") == (False, 0, "peer_url_not_https")
+                # Ping contacts configured, trusted peers only (studio-mac was set through the API)
+                ok, png = call_tool("desklux_peers", {"action": "ping", "name": "studio-mac"})
+                assert ok and png["online"] is False and png["detail"] == "peer_not_trusted"
+                ok, png = call_tool("desklux_peers", {"action": "ping", "name": "not-a-peer"})
+                assert (not ok) and png["error"] == "peer_not_found"
             finally:
                 os.environ["DESKLUX_NO_HARDWARE"] = "1"
+            # Sonos target: private or link-local IPv4 literal, or empty
+            for bad_sonos in ("127.0.0.1", "8.8.8.8", "sonos.local", "192.168.1.20:80/x", "192.168.001.20"):
+                ok, s_err = call_tool("desklux_config", {"action": "set", "updates": {"sonos_ip": bad_sonos}})
+                assert (not ok) and s_err["error"] == "invalid_sonos_ip", f"Sonos target {bad_sonos!r} accepted"
+            ok, s_err = call_tool("desklux_config", {"action": "set", "updates": {"sonos_interface": "en0 --data @x"}})
+            assert (not ok) and s_err["error"] == "invalid_sonos_interface"
+            ok, s_ok = call_tool("desklux_config", {"action": "set", "updates": {"sonos_ip": "192.168.0.50", "sonos_interface": "en0"}})
+            assert ok and load_config()["sonosIp"] == "192.168.0.50"
+            ok, _ = call_tool("desklux_config", {"action": "set", "updates": {"sonos_ip": "", "sonos_interface": ""}})
+            assert ok
             for bad_url, code in (
                 ("http://studio-mac.example.ts.net:8443", "invalid_url_scheme"),
                 ("ftp://studio-mac.example.ts.net", "invalid_url_scheme"),

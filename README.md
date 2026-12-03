@@ -97,7 +97,7 @@ For **VS Code** (`.vscode/mcp.json`), use `--print-config vscode`, which emits `
 | `desklux_preset` | No | 1-call presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`) + `list`/`save`/`delete` |
 | `desklux_display_power` | No | `status`, `displays_off_awake`, `displays_wake`, `desk_off` (optional Sonos mute, opt-in workstation lock, `dry_run`) |
 | `desklux_calibration` | No | `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, `push_to_peer` for per-display curves & trims |
-| `desklux_peers` | No | `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations & mesh routes |
+| `desklux_peers` | No | `list`, live `ping` (RTT, configured and trusted peers only), `upsert`, or `remove` peer workstations & mesh routes |
 | `desklux_sync` | No | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, `push_config` |
 | `desklux_schedule` | No | `get`, `set`, `enable`, `disable`, `apply_now`, `clear` circadian / time-of-day brightness schedules |
 | `desklux_config` | No | `get` (tokens redacted) or `set` whitelisted preferences (agent guardrails are read-only) |
@@ -281,7 +281,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
    Peer endpoints can also be auto-discovered from `~/.config/antigravity-mesh/peers.json` or overridden via `DESKLUX_PEER_URL`, `DESKLUX_PEER_NAME`, and `DESKLUX_LOCAL_NAME`.
 
    Peer URLs must be `https://`. The mesh token is only sent to origins listed in the mesh's `peers.json`, in `DESKLUX_PEER_URL` / `DESKLUX_MESH_TRUSTED_ORIGINS`, or in `~/.config/antigravity-mesh/desklux-trusted-origins.txt` (one `https://host:port` per line). If your peer URL lives only in DeskLux's `config.json`, add its origin to that file once on each machine, otherwise sync reports "Peer URL origin is not trusted for the mesh token". Details in [SECURITY.md](SECURITY.md).
-2. **Optional Sonos Mute on Desk-Off (`sonosIp`):** `desk-off` automatically resolves your Sonos speaker IP from `sonosIp` in `config.json`, `DESKLUX_SONOS_IP`, or `~/.config/sonos-beam/config.json`.
+2. **Optional Sonos Mute on Desk-Off (`sonosIp`):** `desk-off` automatically resolves your Sonos speaker IP from `sonosIp` in `config.json`, `DESKLUX_SONOS_IP`, or `~/.config/sonos-beam/config.json`. The value must be an IPv4 address on your LAN (10/8, 172.16/12, 192.168/16 or 169.254/16), for example `192.168.0.50`; a hostname such as `sonos.local` is skipped with `sonos_ip_invalid`, so give the speaker a DHCP reservation and use its address.
 3. **AI Agent & MCP Guardrails:**
    - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp`, `/api/v1/*` and the stdio MCP servers' standalone mode. If `config.json` cannot be read and the process has no earlier good copy, agent control is treated as disabled until the file is fixed.
    - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.

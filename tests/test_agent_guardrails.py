@@ -154,3 +154,72 @@ def test_large_finite_numbers_are_clamped_not_crashing(core):
     assert ok and res["delay_ms"] == 10000
     ok, res = call_tool(core, "desklux_brightness", {"action": "ramp", "nits": 200, "steps": -1e300, "duration_ms": 1e300})
     assert ok and res["steps"] == 2 and res["duration_ms"] == 5000
+
+
+# --- SEC-16: Sonos target and peer ping -----------------------------------------------------------
+
+@pytest.mark.parametrize("value", ["127.0.0.1", "8.8.8.8", "sonos.local", "192.168.1.20:80/x", "192.168.001.20", "::1", "10.0.0.1 "])
+def test_config_set_rejects_unsafe_sonos_ip(core, mcp, value):
+    ok, res = call_tool(core, "desklux_config", {"action": "set", "updates": {"sonos_ip": value, "sync_peer": False}})
+    if value == "10.0.0.1 ":
+        assert ok and mcp.load_config()["sonosIp"] == "10.0.0.1"
+        return
+    assert not ok and res["error"] == "invalid_sonos_ip"
+    assert mcp.load_config()["sonosIp"] == "" and mcp.load_config()["syncPeer"] is True
+
+
+@pytest.mark.parametrize("value", ["en0 --data @x", "eth0;id", "a" * 16])
+def test_config_set_rejects_unsafe_sonos_interface(core, mcp, value):
+    ok, res = call_tool(core, "desklux_config", {"action": "set", "updates": {"sonos_interface": value}})
+    assert not ok and res["error"] == "invalid_sonos_interface"
+
+
+def test_config_set_accepts_lan_sonos_target_and_clearing(core, mcp):
+    for ip in ("10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.0.50", "169.254.10.10"):
+        ok, _ = call_tool(core, "desklux_config", {"action": "set", "updates": {"sonos_ip": ip, "sonos_interface": "en0"}})
+        assert ok and mcp.load_config()["sonosIp"] == ip
+    ok, _ = call_tool(core, "desklux_config", {"action": "set", "updates": {"sonos_ip": "", "sonos_interface": ""}})
+    assert ok and mcp.load_config()["sonosIp"] == ""
+
+
+@pytest.mark.parametrize("module", ["win_desk_off", "mac_desk_off"])
+def test_desk_off_skips_unsafe_sonos_target(request, monkeypatch, module):
+    script = request.getfixturevalue(module)
+    target = ("127.0.0.1:8080/x", "beam") if module == "win_desk_off" else ("127.0.0.1:8080/x", "beam", "")
+    monkeypatch.setattr(script, "resolve_sonos_target", lambda: target)
+    res = script.mute_sonos_beam(dry_run=True)
+    assert res["skipped"] is True and res["reason"].startswith("sonos_ip_invalid")
+    assert script.parse_sonos_ip(" 192.168.0.50 ") == "192.168.0.50"
+    assert script.parse_sonos_ip("172.32.0.1") is None
+
+
+def test_mac_desk_off_skips_unsafe_interface(mac_desk_off, monkeypatch):
+    monkeypatch.setattr(mac_desk_off, "resolve_sonos_target", lambda: ("192.168.0.50", "beam", "en0 -o /tmp/x"))
+    res = mac_desk_off.mute_sonos_beam(dry_run=True)
+    assert res["skipped"] is True and res["reason"].startswith("sonos_interface_invalid")
+
+
+def test_ping_contacts_only_configured_trusted_peers(core, mcp, monkeypatch):
+    calls = []
+    monkeypatch.setattr(mcp, "_ping_peer_mesh", lambda url, timeout=2.0: calls.append(url) or (False, 7, "boom: secret text"))
+    ok, res = call_tool(core, "desklux_peers", {"action": "ping", "name": "nobody"})
+    assert not ok and res["error"] == "peer_not_found"
+    ok, _ = call_tool(core, "desklux_peers", {"action": "upsert", "name": "studio", "url": "https://studio.example.ts.net:8443"})
+    assert ok
+    ok, res = call_tool(core, "desklux_peers", {"action": "ping", "name": "studio"})
+    assert ok and res["online"] is False and res["detail"] == "peer_not_trusted"
+    assert calls == []
+    monkeypatch.setenv("DESKLUX_MESH_TRUSTED_ORIGINS", "https://studio.example.ts.net:8443")
+    ok, res = call_tool(core, "desklux_peers", {"action": "ping", "name": "studio"})
+    assert ok and res["detail"] == "offline" and res["rtt_ms"] == 7
+    assert calls == ["https://studio.example.ts.net:8443"]
+
+
+def test_ping_detail_is_a_fixed_code(mcp, monkeypatch):
+    monkeypatch.setenv("DESKLUX_NO_HARDWARE", "0")
+
+    def refuse(*_a, **_k):
+        raise OSError("connection refused by host-with-private-name")
+
+    monkeypatch.setattr(mcp.urllib.request.OpenerDirector, "open", refuse)
+    assert mcp._ping_peer_mesh("https://studio.example.ts.net:8443")[2] == "unreachable"

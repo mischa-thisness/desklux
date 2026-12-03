@@ -1510,10 +1510,27 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
 
         if action == "ping" {
-            let targetName = Self.strArg(args, "name")
-            let overrideURL = targetName.flatMap { n in cfg.peers.first(where: { $0.name.lowercased() == n.lowercased() })?.url }
-            let res = await coordinator.legionBridge.ping(overrideURL: overrideURL)
-            return (true, ["ok": true, "peer": targetName ?? coordinator.legionBridge.currentPeerName, "online": res.online, "rtt_ms": res.latencyMs, "detail": res.detail])
+            // Only configured peers whose origin is trusted outside this API are contacted, and the
+            // answer is reachability plus latency: no status lines or error text from the far end.
+            let targetName = (Self.strArg(args, "name") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = cfg.resolveWindowsPeerEndpoint()
+            var peerName = resolved.name
+            var peerURL = resolved.url ?? ""
+            if !targetName.isEmpty {
+                guard let found = cfg.peers.first(where: { $0.name.lowercased() == targetName.lowercased() }) else {
+                    return (false, ["ok": false, "error": "peer_not_found", "hint": "Ping accepts the name of a configured peer only."])
+                }
+                peerName = found.name
+                peerURL = found.url
+            }
+            if peerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (true, ["ok": true, "peer": peerName, "online": false, "rtt_ms": 0, "detail": "peer_not_configured"])
+            }
+            if !MeshTokenGuard.isTrusted(peerURL) {
+                return (true, ["ok": true, "peer": peerName, "online": false, "rtt_ms": 0, "detail": "peer_not_trusted", "hint": MeshTokenGuard.untrustedHint])
+            }
+            let res = await coordinator.legionBridge.ping(overrideURL: peerURL)
+            return (true, ["ok": true, "peer": peerName, "online": res.online, "rtt_ms": res.latencyMs, "detail": res.online ? "online" : "offline"])
         }
 
         if action == "upsert" {
@@ -1725,6 +1742,12 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "hint": "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json.",
             ])
         }
+        if let v = Self.strArg(updates, "sonos_ip")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !Self.isAllowedSonosIp(v) {
+            return (false, ["ok": false, "error": "invalid_sonos_ip", "hint": "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear)."])
+        }
+        if let v = Self.strArg(updates, "sonos_interface")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !Self.isValidSonosInterface(v) {
+            return (false, ["ok": false, "error": "invalid_sonos_interface", "hint": "sonos_interface must be an interface name (letters and digits, at most 15) or an IPv4 address."])
+        }
         var changed: [String] = []
         if let v = Self.boolArg(updates, "lock_to_swift_max") { cfg.lockToSwiftMax = v; changed.append("lock_to_swift_max") }
         if let v = Self.boolArg(updates, "follow_laptop_keys") { cfg.followLaptopKeys = v; changed.append("follow_laptop_keys") }
@@ -1738,6 +1761,36 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         coordinator.legionBridge.reloadCredentials(config: cfg)
         notifyMutated()
         return (true, ["ok": true, "action": "set", "changed": changed, "config": sanitizedConfigDict()])
+    }
+
+    /// Sonos targets (desk-off's SOAP mute on port 1400) must be dotted-quad IPv4 literals on a private LAN
+    /// or link-local network, so the agent API cannot point that request at loopback services or the internet.
+    static func isAllowedSonosIp(_ value: String) -> Bool {
+        guard let b = parseDottedQuad(value) else { return false }
+        return b[0] == 10
+            || (b[0] == 172 && (16...31).contains(b[1]))
+            || (b[0] == 192 && b[1] == 168)
+            || (b[0] == 169 && b[1] == 254)
+    }
+
+    /// An interface name (letters and digits, at most 15) or an IPv4 address, as curl --interface takes.
+    static func isValidSonosInterface(_ value: String) -> Bool {
+        if (1...15).contains(value.count), value.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII }) {
+            return true
+        }
+        return parseDottedQuad(value) != nil
+    }
+
+    private static func parseDottedQuad(_ value: String) -> [Int]? {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var out: [Int] = []
+        for p in parts {
+            guard (1...3).contains(p.count), p.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
+                  !(p.count > 1 && p.hasPrefix("0")), let v = Int(p), v <= 255 else { return nil }
+            out.append(v)
+        }
+        return out
     }
 
     private func executeDiagnostics(_ args: [String: Any]) async -> (Bool, [String: Any]) {
@@ -2087,7 +2140,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "push_to_peer": ["type": "boolean"],
                 ], required: ["action"]),
         toolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
-                "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
+                "List configured peer workstations, live-ping a configured, trusted peer (RTT), upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
                 [
                     "action": ["type": "string", "enum": ["list", "ping", "upsert", "remove"]],
                     "name": ["type": "string"],

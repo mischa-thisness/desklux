@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using DeskLuxWin.ViewModels;
 
 namespace DeskLuxWin.Services;
@@ -1828,21 +1829,30 @@ public sealed class DeskLuxAgentServer : IDisposable
 
         if (action == "ping")
         {
-            string? targetName = GetString(args, "name");
-            string? overrideUrl = null;
-            if (!string.IsNullOrWhiteSpace(targetName))
+            // Only configured peers whose origin is trusted outside this API are contacted, and the
+            // answer is reachability plus latency: no status lines or error text from the far end.
+            string? targetName = GetString(args, "name")?.Trim();
+            var (peerName, peerUrl) = _coord.Config.ResolveMacPeerEndpoint();
+            if (!string.IsNullOrEmpty(targetName))
             {
                 var found = _coord.Config.Peers.FirstOrDefault(p => p.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase));
-                overrideUrl = found?.Url;
+                if (found == null)
+                    return (false, new { ok = false, error = "peer_not_found", hint = "Ping accepts the name of a configured peer only." });
+                peerName = found.Name;
+                peerUrl = found.Url;
             }
-            var (online, ms, detail) = await _coord.MacBridge.PingAsync(overrideUrl).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(peerUrl))
+                return (true, new { ok = true, peer = peerName, online = false, rtt_ms = 0, detail = "peer_not_configured" });
+            if (!MeshTokenGuard.IsTrusted(peerUrl))
+                return (true, new { ok = true, peer = peerName, online = false, rtt_ms = 0, detail = "peer_not_trusted", hint = MeshTokenGuard.UntrustedHint });
+            var (online, ms, _) = await _coord.MacBridge.PingAsync(peerUrl).ConfigureAwait(false);
             return (true, new
             {
                 ok = true,
-                peer = targetName ?? _coord.PeerHostName,
+                peer = peerName,
                 online,
                 rtt_ms = ms,
-                detail
+                detail = online ? "online" : "offline"
             });
         }
 
@@ -2128,6 +2138,10 @@ public sealed class DeskLuxAgentServer : IDisposable
                     hint = "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json."
                 });
             }
+            if (GetString(updates, "sonos_ip") is string sipCheck && sipCheck.Trim().Length > 0 && !IsAllowedSonosIp(sipCheck.Trim()))
+                return (false, new { ok = false, error = "invalid_sonos_ip", hint = "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear)." });
+            if (GetString(updates, "sonos_interface") is string sifCheck && sifCheck.Trim().Length > 0 && !IsValidSonosInterface(sifCheck.Trim()))
+                return (false, new { ok = false, error = "invalid_sonos_interface", hint = "sonos_interface must be an interface name (letters and digits, at most 15) or an IPv4 address." });
             var changed = new List<string>();
             var cfg = _coord.Config;
 
@@ -2154,6 +2168,39 @@ public sealed class DeskLuxAgentServer : IDisposable
         }
 
         return (false, new { ok = false, error = "invalid_action", action });
+    }
+
+    /// <summary>
+    /// Sonos targets (desk-off's SOAP mute on port 1400) must be dotted-quad IPv4 literals on a private LAN
+    /// or link-local network, so the agent API cannot point that request at loopback services or the internet.
+    /// </summary>
+    internal static bool IsAllowedSonosIp(string value)
+    {
+        if (!TryParseDottedQuad(value, out var b)) return false;
+        return b[0] == 10
+            || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+            || (b[0] == 192 && b[1] == 168)
+            || (b[0] == 169 && b[1] == 254);
+    }
+
+    /// <summary>An interface name (letters and digits, at most 15) or an IPv4 address, as curl --interface takes.</summary>
+    internal static bool IsValidSonosInterface(string value) =>
+        Regex.IsMatch(value, @"^[A-Za-z0-9]{1,15}$") || TryParseDottedQuad(value, out _);
+
+    private static bool TryParseDottedQuad(string value, out byte[] bytes)
+    {
+        bytes = new byte[4];
+        var parts = value.Split('.');
+        if (parts.Length != 4) return false;
+        for (int i = 0; i < 4; i++)
+        {
+            string p = parts[i];
+            if (p.Length == 0 || p.Length > 3 || !p.All(char.IsAsciiDigit) || (p.Length > 1 && p[0] == '0')) return false;
+            int v = int.Parse(p, CultureInfo.InvariantCulture);
+            if (v > 255) return false;
+            bytes[i] = (byte)v;
+        }
+        return true;
     }
 
     private async Task<(bool, object)> ExecuteDiagnosticsAsync(JsonObject args)
@@ -2503,7 +2550,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }, required: new[] { "action" }),
 
         ToolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
-            "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
+            "List configured peer workstations, live-ping a configured, trusted peer (RTT), upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "ping", "upsert", "remove") },

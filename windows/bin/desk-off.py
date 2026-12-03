@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -233,10 +234,30 @@ def resolve_sonos_target() -> tuple[str, str]:
     return ip, room
 
 
+# The Sonos target must be an IPv4 literal on a private LAN or link-local network (10/8, 172.16/12,
+# 192.168/16, 169.254/16): config.json can be written through the agent API, and a free-form value
+# could otherwise point the SOAP request at loopback services or change host, port and path.
+SONOS_ALLOWED_NETWORKS = tuple(
+    ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
+)
+
+
+def parse_sonos_ip(value: str) -> str | None:
+    """The canonical address when value is an allowed Sonos IPv4 literal, else None."""
+    try:
+        addr = ipaddress.IPv4Address(value.strip())
+    except ValueError:
+        return None
+    return str(addr) if any(addr in net for net in SONOS_ALLOWED_NETWORKS) else None
+
+
 def mute_sonos_beam(dry_run: bool = False) -> dict[str, Any]:
-    ip, room = resolve_sonos_target()
-    if not ip:
+    raw_ip, room = resolve_sonos_target()
+    if not raw_ip:
         return {"ok": True, "skipped": True, "reason": "sonos_ip not configured"}
+    ip = parse_sonos_ip(raw_ip)
+    if ip is None:
+        return {"ok": True, "skipped": True, "reason": "sonos_ip_invalid: must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16"}
     if dry_run:
         return {"ok": True, "dry_run": True, "ip": ip, "room": room, "action": "would SetMute=1"}
 

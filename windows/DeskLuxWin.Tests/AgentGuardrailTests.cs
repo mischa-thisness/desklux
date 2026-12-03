@@ -147,6 +147,53 @@ public sealed class AgentGuardrailTests : IDisposable
         Assert.Equal(before, DeskLuxConfig.Load().ToJson());
     }
 
+    [Theory]
+    [InlineData("{\"sonos_ip\":\"127.0.0.1\"}", "invalid_sonos_ip")]
+    [InlineData("{\"sonos_ip\":\"8.8.8.8\"}", "invalid_sonos_ip")]
+    [InlineData("{\"sonos_ip\":\"sonos.local\"}", "invalid_sonos_ip")]
+    [InlineData("{\"sonos_ip\":\"192.168.1.20:80/x\"}", "invalid_sonos_ip")]
+    [InlineData("{\"sonos_ip\":\"192.168.001.20\"}", "invalid_sonos_ip")]
+    [InlineData("{\"sonos_ip\":\"192.168.0.50\",\"sonos_interface\":\"en0 --data @x\"}", "invalid_sonos_interface")]
+    public async Task ConfigSetRejectsUnsafeSonosTarget(string updates, string error)
+    {
+        string before = DeskLuxConfig.Load().ToJson();
+        var (status, body) = await SendRaw("api/v1/config", "{\"action\":\"set\",\"updates\":" + updates + "}");
+        Assert.Equal(400, status);
+        Assert.Equal(error, body!["error"]!.GetValue<string>());
+        Assert.Equal(before, DeskLuxConfig.Load().ToJson());
+    }
+
+    [Theory]
+    [InlineData("10.1.2.3", true)]
+    [InlineData("172.16.0.9", true)]
+    [InlineData("172.31.255.1", true)]
+    [InlineData("192.168.0.50", true)]
+    [InlineData("169.254.10.10", true)]
+    [InlineData("172.32.0.1", false)]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("0x0a.0.0.1", false)]
+    [InlineData("10.0.0", false)]
+    [InlineData("10.0.0.256", false)]
+    [InlineData("::ffff:10.0.0.1", false)]
+    public void SonosIpMustBePrivateIpv4(string value, bool allowed)
+    {
+        Assert.Equal(allowed, DeskLuxAgentServer.IsAllowedSonosIp(value));
+    }
+
+    [Fact]
+    public async Task PingContactsOnlyConfiguredTrustedPeers()
+    {
+        var (s1, missing) = await SendRaw("api/v1/peers", "{\"action\":\"ping\",\"name\":\"nobody\"}");
+        Assert.Equal(400, s1);
+        Assert.Equal("peer_not_found", missing!["error"]!.GetValue<string>());
+
+        Configure(c => c.Peers.Add(new PeerEntryConfig { Name = "studio", Os = "macos", Url = "https://studio.example.ts.net:8443" }));
+        var (s2, untrusted) = await SendRaw("api/v1/peers", "{\"action\":\"ping\",\"name\":\"studio\"}");
+        Assert.Equal(200, s2);
+        Assert.False(untrusted!["online"]!.GetValue<bool>());
+        Assert.Equal("peer_not_trusted", untrusted["detail"]!.GetValue<string>());
+    }
+
     [Fact]
     public void FiniteNumbersPassValidation()
     {

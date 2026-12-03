@@ -519,13 +519,14 @@ final class PeerLegionBridge: Sendable {
 
     func ping(overrideURL: String? = nil) async -> (online: Bool, latencyMs: Int, detail: String) {
         let t0 = Date()
-        let (pName, base, _, _) = snapshotCredentials()
+        let (_, base, _, _) = snapshotCredentials()
         let targetBase = overrideURL?.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t")) ?? base
+        // Detail is a fixed code: status lines and error text from another host are not passed on.
         guard let targetBase, !targetBase.isEmpty, let url = URL(string: "\(targetBase)/health") else {
-            return (false, 0, "\(pName) URL not configured")
+            return (false, 0, "peer_not_configured")
         }
         guard MeshTokenGuard.httpsOrigin(of: url) != nil else {
-            return (false, 0, "peer URL must be https")
+            return (false, 0, "peer_url_not_https")
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -536,10 +537,10 @@ final class PeerLegionBridge: Sendable {
             let (_, resp) = try await session.data(for: req)
             let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            return ((200..<300).contains(code), ms, (200..<300).contains(code) ? "online" : "HTTP \(code)")
+            return ((200..<300).contains(code), ms, (200..<300).contains(code) ? "online" : "http_error")
         } catch {
             let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
-            return (false, ms, error.localizedDescription)
+            return (false, ms, "unreachable")
         }
     }
 

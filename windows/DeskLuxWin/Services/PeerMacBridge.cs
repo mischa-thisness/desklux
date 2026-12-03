@@ -135,12 +135,13 @@ public sealed class PeerMacBridge
     public async Task<(bool Online, int LatencyMs, string Detail)> PingAsync(string? overrideUrl = null, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        var (name, url, _, _) = SnapshotCredentials();
+        var (_, url, _, _) = SnapshotCredentials();
         string? targetUrl = !string.IsNullOrWhiteSpace(overrideUrl) ? overrideUrl.Trim().TrimEnd('/') : url;
+        // Detail is a fixed code: status lines and exception text from another host are not passed on.
         if (string.IsNullOrWhiteSpace(targetUrl))
-            return (false, 0, $"{name} URL not configured");
+            return (false, 0, "peer_not_configured");
         if (MeshTokenGuard.HttpsOrigin(targetUrl) == null)
-            return (false, 0, "peer URL must be https");
+            return (false, 0, "peer_url_not_https");
 
         try
         {
@@ -154,12 +155,12 @@ public sealed class PeerMacBridge
             using var resp = await SharedHttp.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
             sw.Stop();
             bool ok = resp.IsSuccessStatusCode;
-            return (ok, Math.Max(1, (int)sw.ElapsedMilliseconds), ok ? "online" : $"HTTP {(int)resp.StatusCode}");
+            return (ok, Math.Max(1, (int)sw.ElapsedMilliseconds), ok ? "online" : "http_error");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             sw.Stop();
-            return (false, Math.Max(1, (int)sw.ElapsedMilliseconds), ex.Message);
+            return (false, Math.Max(1, (int)sw.ElapsedMilliseconds), "unreachable");
         }
     }
 
