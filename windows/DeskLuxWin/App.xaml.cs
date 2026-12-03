@@ -68,6 +68,9 @@ public partial class App : System.Windows.Application
         _agentServer = new DeskLuxAgentServer(_coord, _vm, onStateChanged: () =>
             Dispatcher.BeginInvoke(() => { if (_vm != null) _ = _vm.RefreshAsync(showStatus: false); }));
         _agentServer.ListenerStateChanged += () => Dispatcher.BeginInvoke(UpdateTrayVisuals);
+        // Peer changes, config push and lock from an agent wait for a click here (deny after 30 s).
+        _agentServer.ConfirmHandler = (request, ct) =>
+            Dispatcher.InvokeAsync(() => AgentConfirmWindow.AskAsync(request, ct)).Task.Unwrap();
         _agentServer.Start();
         _window = new DeskLuxWindow(_vm);
         _window.QuitRequested += () => Shutdown();
@@ -419,8 +422,23 @@ public partial class App : System.Windows.Application
         menu.Items.Add("Refresh All 3 Displays", null, (_, _) => { if (_vm != null) _ = _vm.RefreshAsync(showStatus: true); });
         menu.Items.Add($"Push Config → {_coord?.PeerHostName ?? "Peer"}", null, (_, _) => { if (_vm != null) _ = _vm.SyncConfigToMacAsync(); });
         menu.Items.Add(new WinForms.ToolStripSeparator());
+        menu.Items.Add("Recent Agent Activity…", null, (_, _) => ShowAgentActivity());
         menu.Items.Add("Quit DeskLux", null, (_, _) => Shutdown());
         return menu;
+    }
+
+    /// <summary>The newest entries of the agent audit log (agent-audit.jsonl next to config.json).</summary>
+    private static void ShowAgentActivity()
+    {
+        var entries = AgentAccess.ReadAuditEntries(20);
+        string text = entries.Count == 0
+            ? "No agent changes have been recorded yet."
+            : AgentAccess.FormatAuditEntries(entries);
+        System.Windows.MessageBox.Show(
+            text + "\nFull log: " + AgentAccess.AuditLogPath,
+            "DeskLux: recent agent activity",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
     }
 
     private string FormatPresetMenuLabel(string key, string displayName)

@@ -103,6 +103,7 @@ public sealed class AgentServerTests : IDisposable
         Assert.Equal(400, s1);
         Assert.Equal("invalid_url_scheme", rej!["error"]!.GetValue<string>());
 
+        _server.ConfirmHandler = (_, _) => Task.FromResult(true); // the user approves the peer changes
         var (s2, ok) = await Send("POST", "api/v1/peers", new { action = "upsert", name = "studio-mac", os = "macos", url = "https://studio-mac.example.ts.net:8443" });
         Assert.Equal(200, s2);
         Assert.False(ok!["mesh_token_trusted"]!.GetValue<bool>());

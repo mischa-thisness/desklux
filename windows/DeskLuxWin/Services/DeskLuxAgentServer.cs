@@ -238,15 +238,30 @@ public sealed class DeskLuxAgentServer : IDisposable
     /// </summary>
     internal static (bool Allowed, bool TokenValid) AuthorizeRequest(IPAddress? remoteIp, string? token, bool authHeaderPresent, DeskLuxConfig cfg)
     {
-        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
-        string expected = cfg.GetEffectiveRemoteToken();
-        bool valid = !string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(token) && ConstantTimeEquals(token.Trim(), expected);
+        var (allowed, valid, _, _) = AuthorizeCaller(remoteIp, token, authHeaderPresent, cfg);
+        return (allowed, valid);
+    }
 
-        if (!isLoopback || cfg.IsTokenAuthRequired()) return (valid, valid);
+    /// <summary>
+    /// Like <see cref="AuthorizeRequest"/>, plus who the caller is: the owner token (agentRemoteToken) is
+    /// "default" with full rights, a named agentTokens entry brings its label and scopes, and unauthenticated
+    /// loopback (only with the auth opt-out) is "loopback" with full rights.
+    /// </summary>
+    internal static (bool Allowed, bool TokenValid, string Label, IReadOnlySet<string> Scopes) AuthorizeCaller(
+        IPAddress? remoteIp, string? token, bool authHeaderPresent, DeskLuxConfig cfg)
+    {
+        bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+        var match = AgentAccess.MatchToken(token, cfg);
+        bool valid = match != null;
+        string label = match?.Label ?? "";
+        IReadOnlySet<string> scopes = match?.Scopes ?? new HashSet<string>();
+
+        if (!isLoopback || cfg.IsTokenAuthRequired()) return (valid, valid, label, scopes);
 
         // Opt-out: a caller that presents a token while one is configured is still checked strictly.
-        if (authHeaderPresent && !string.IsNullOrEmpty(expected)) return (valid, valid);
-        return (true, false);
+        if (authHeaderPresent && (cfg.GetEffectiveRemoteToken().Length > 0 || AgentAccess.NamedTokens(cfg).Count > 0))
+            return (valid, valid, label, scopes);
+        return (true, false, "loopback", AgentAccess.AdminScopes);
     }
 
     /// <summary>True for a browser request issued by another site (Sec-Fetch-Site other than none / same-origin).</summary>
@@ -714,7 +729,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                         method == "HEAD", ct).ConfigureAwait(false);
                     return;
                 }
-                var (allowed, tokenValid) = AuthorizeRequest(remoteIp, token, authHeaderPresent, cfg);
+                var (allowed, tokenValid, tokenLabel, tokenScopes) = AuthorizeCaller(remoteIp, token, authHeaderPresent, cfg);
                 if (tokenValid) _authThrottle.RecordSuccess(source);
                 if (!allowed)
                 {
@@ -779,7 +794,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                 (int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders) resp;
                 try
                 {
-                    resp = await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders, cfg).ConfigureAwait(false);
+                    var caller = new AgentCaller(routeKey == "mcp" ? "http" : "rest", source, tokenLabel, tokenScopes);
+                    resp = await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders, cfg, caller).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -916,7 +932,8 @@ public sealed class DeskLuxAgentServer : IDisposable
         string queryString,
         byte[] body,
         Dictionary<string, string> headers,
-        DeskLuxConfig? loadedCfg = null)
+        DeskLuxConfig? loadedCfg = null,
+        AgentCaller? caller = null)
     {
         var cfg = loadedCfg ?? DeskLuxConfig.Load();
 
@@ -959,7 +976,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             if (method != "POST")
                 return (405, "application/json", Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"method_not_allowed\"}"), extra);
 
-            return await HandleMcpRpcHttpAsync(body, extra).ConfigureAwait(false);
+            return await HandleMcpRpcHttpAsync(body, extra, caller).ConfigureAwait(false);
         }
 
         // REST API v1 GET routes
@@ -985,7 +1002,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }
             if (routeKey == "api/v1/diagnostics")
             {
-                var (_, diag) = await ExecuteDiagnosticsAsync(new JsonObject { ["check_peer"] = true }).ConfigureAwait(false);
+                var (_, diag) = await ExecuteToolAsync("desklux_diagnostics", new JsonObject { ["check_peer"] = true }, caller).ConfigureAwait(false);
                 return JsonResp(200, diag);
             }
         }
@@ -1022,7 +1039,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                     return JsonResp(400, new { ok = false, error = "invalid_json", detail = ex.Message });
                 }
 
-                var (ok, result) = await ExecuteToolAsync(mappedTool, args).ConfigureAwait(false);
+                var (ok, result) = await ExecuteToolAsync(mappedTool, args, caller).ConfigureAwait(false);
                 return JsonResp(ok ? 200 : 400, result);
             }
         }
@@ -1034,7 +1051,7 @@ public sealed class DeskLuxAgentServer : IDisposable
     // MCP JSON-RPC 2.0 Processor
     // -----------------------------------------------------------------------
 
-    private async Task<(int, string, byte[], Dictionary<string, string>?)> HandleMcpRpcHttpAsync(byte[] body, Dictionary<string, string> extra)
+    private async Task<(int, string, byte[], Dictionary<string, string>?)> HandleMcpRpcHttpAsync(byte[] body, Dictionary<string, string> extra, AgentCaller? caller)
     {
         if (body.Length == 0)
             return (400, "application/json", JsonRpcErrorBytes(null, -32700, "Empty JSON-RPC payload"), extra);
@@ -1052,14 +1069,14 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (parsed is not JsonObject req)
             return (400, "application/json", JsonRpcErrorBytes(null, -32600, "Invalid JSON-RPC request object"), extra);
 
-        var resp = await ProcessJsonRpcAsync(req).ConfigureAwait(false);
+        var resp = await ProcessJsonRpcAsync(req, caller).ConfigureAwait(false);
         if (resp == null)
             return (202, "", Array.Empty<byte>(), extra);
 
         return (200, "application/json", Encoding.UTF8.GetBytes(resp.ToJsonString(CompactJson)), extra);
     }
 
-    public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req)
+    public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req, AgentCaller? caller = null)
     {
         string method = req["method"]?.GetValue<string>() ?? "";
         bool hasId = req.ContainsKey("id");
@@ -1110,7 +1127,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 {
                     string toolName = paramObj["name"]?.GetValue<string>() ?? "";
                     var args = paramObj["arguments"] as JsonObject ?? new JsonObject();
-                    var (ok, payload) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
+                    var (ok, payload) = await ExecuteToolAsync(toolName, args, caller).ConfigureAwait(false);
                     var payloadNode = JsonSerializer.SerializeToNode(payload, CompactJson);
                     string textJson = payloadNode?.ToJsonString(PrettyJson) ?? "{}";
                     return JsonRpcResult(idNode, new JsonObject
@@ -1198,11 +1215,132 @@ public sealed class DeskLuxAgentServer : IDisposable
         };
     }
 
-    public async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args)
+    /// <summary>The caller of the tool call running on this async flow (for the confirmation prompt).</summary>
+    private static readonly AsyncLocal<(AgentCaller Caller, string Tool, string Action)?> CurrentCall = new();
+
+    /// <summary>
+    /// Asks the user to approve a sensitive agent action (set by the tray app). Returns true to allow; the
+    /// token is cancelled when the request times out. Null (no window, e.g. --mcp standalone) refuses every
+    /// such action while agentConfirmSensitive is on.
+    /// </summary>
+    public Func<AgentConfirmRequest, CancellationToken, Task<bool>>? ConfirmHandler { get; set; }
+
+    /// <summary>Seconds a confirmation may wait before it counts as denied (tests shorten it).</summary>
+    internal TimeSpan ConfirmTimeout { get; set; } = TimeSpan.FromSeconds(AgentAccess.ConfirmTimeoutSeconds);
+
+    private int _confirmPending;
+
+    /// <summary>Raised (on a worker thread) after a mutating tool call was written to the audit log.</summary>
+    public event Action<JsonObject>? AgentActivity;
+
+    /// <summary>
+    /// Runs one tool call for <paramref name="caller"/> (default: the local stdio client, full rights). Kill
+    /// switch, scope check, audit log and confirmation live here so stdio (--mcp), /mcp and REST all honour
+    /// them. Calls that only read are not logged.
+    /// </summary>
+    public async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args, AgentCaller? caller = null)
+    {
+        caller ??= AgentCaller.LocalStdio;
+        var (action, scope) = AgentAccess.ClassifyToolCall(name, args);
+        var result = await ExecuteScopedAsync(name, args, caller, action, scope).ConfigureAwait(false);
+        if (scope != "read")
+            Audit(caller, name, action, scope, result.Ok, result.Payload);
+        return result;
+    }
+
+    private void Audit(AgentCaller caller, string name, string action, string scope, bool ok, object payload)
+    {
+        string? error = null;
+        try
+        {
+            var node = payload as JsonNode ?? JsonSerializer.SerializeToNode(payload, CompactJson);
+            if (node is JsonObject obj && obj["error"] is JsonValue ev && ev.TryGetValue<string>(out var es)) error = es;
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+        {
+        }
+        bool denied = error is "insufficient_scope" or "agent_mcp_disabled" || (error?.StartsWith("confirmation_", StringComparison.Ordinal) ?? false);
+        var entry = new JsonObject
+        {
+            ["v"] = AgentAccess.AuditLogVersion,
+            ["ts"] = AgentAccess.AuditTimestamp(),
+            ["app"] = "windows",
+            ["transport"] = caller.Transport,
+            ["client"] = caller.Client,
+            ["token"] = caller.Label,
+            ["tool"] = name,
+            ["action"] = action,
+            ["scope"] = scope,
+            ["outcome"] = ok ? "ok" : denied ? "denied" : "error",
+            ["error"] = ok ? null : (error ?? "failed")
+        };
+        AgentAccess.AppendAuditEntry(entry);
+        string json = entry.ToJsonString(CompactJson);
+        BroadcastSseEvent("agent_activity", json);
+        try { AgentActivity?.Invoke(entry); } catch (Exception ex) { Trace.WriteLine($"DeskLux agent activity handler failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Null when the sensitive action may proceed, else the error payload. Asks the user through
+    /// <see cref="ConfirmHandler"/> when agentConfirmSensitive is on; no handler, a refusal, another pending
+    /// request or no answer within <see cref="ConfirmTimeout"/> denies.
+    /// </summary>
+    private async Task<object?> ConfirmSensitiveAsync(string reason, string summary)
+    {
+        if (!DeskLuxConfig.Load().AgentConfirmSensitive) return null;
+        var handler = ConfirmHandler;
+        if (handler == null) return AgentAccess.ConfirmationError("confirmation_unavailable", reason);
+        var call = CurrentCall.Value ?? (AgentCaller.LocalStdio, "", "");
+        var request = new AgentConfirmRequest(reason, summary, call.Tool, call.Action, call.Caller.Transport,
+            call.Caller.Client, call.Caller.Label, (int)Math.Ceiling(ConfirmTimeout.TotalSeconds));
+        if (Interlocked.CompareExchange(ref _confirmPending, 1, 0) != 0)
+            return AgentAccess.ConfirmationError("confirmation_busy", reason);
+        try
+        {
+            using var cts = new CancellationTokenSource(ConfirmTimeout);
+            Task<bool> ask;
+            try { ask = handler(request, cts.Token); }
+            catch (Exception) { return AgentAccess.ConfirmationError("confirmation_denied", reason); }
+            var finished = await Task.WhenAny(ask, Task.Delay(ConfirmTimeout)).ConfigureAwait(false);
+            if (finished != ask)
+            {
+                cts.Cancel();
+                _ = ask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                return AgentAccess.ConfirmationError("confirmation_timeout", reason);
+            }
+            bool allowed;
+            try { allowed = await ask.ConfigureAwait(false); }
+            catch (Exception) { allowed = false; }
+            return allowed ? null : AgentAccess.ConfirmationError("confirmation_denied", reason);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _confirmPending, 0);
+        }
+    }
+
+    private async Task<(bool Ok, object Payload)> ExecuteScopedAsync(string name, JsonObject args, AgentCaller caller, string action, string scope)
     {
         // Kill switch lives in the shared dispatcher so stdio (--mcp), /mcp and REST all honour it.
         if (AgentDisabledPayload(DeskLuxConfig.Load()) is { } disabledPayload)
             return (false, disabledPayload);
+
+        if (!AgentAccess.ScopeGranted(caller.Scopes, scope))
+        {
+            return (false, new
+            {
+                ok = false,
+                error = "insufficient_scope",
+                tool = name,
+                action,
+                required_scope = scope,
+                token = caller.Label,
+                token_scopes = caller.Scopes.OrderBy(s => s, StringComparer.Ordinal).ToArray(),
+                hint = "This API token does not allow this action. The user grants scopes in agentTokens in config.json."
+            });
+        }
+
+        CurrentCall.Value = (caller, name, action);
 
         if (FirstInvalidNumber(args) is string badField)
         {
@@ -1675,6 +1813,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                     hint = "The macOS peer cannot be locked. Call again without lock, or use scope local/all to lock this Windows workstation."
                 });
             }
+            if (lockWs && !dryRun && await ConfirmSensitiveAsync("lock", "Turn off the displays and lock this workstation").ConfigureAwait(false) is { } refused)
+                return (false, refused);
             bool keepAwake = action == "displays_off_awake" || GetBool(args, "keep_awake", false);
             bool muteSonos = GetBool(args, "mute_sonos", action == "desk_off");
             var res = await _coord.TurnOffDisplaysAsync(
@@ -1886,6 +2026,9 @@ public sealed class DeskLuxAgentServer : IDisposable
             string? urlError = MeshTokenGuard.ValidatePeerUrl(url);
             if (urlError != null)
                 return (false, new { ok = false, error = urlError, hint = "Peer URLs must be https://host[:port] without credentials, query or fragment." });
+            if (await ConfirmSensitiveAsync("peer_change", $"Set peer '{name}' to {url}").ConfigureAwait(false) is { } refused)
+                return (false, refused);
+            _coord.ReloadConfig(); // the user may have taken a while to answer
 
             var existing = _coord.Config.Peers.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
@@ -1929,6 +2072,11 @@ public sealed class DeskLuxAgentServer : IDisposable
             string name = (GetString(args, "name") ?? "").Trim();
             if (string.IsNullOrWhiteSpace(name))
                 return (false, new { ok = false, error = "missing_name" });
+            if (!_coord.Config.Peers.Any(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+                return (false, new { ok = false, action = "remove", name, removed = 0 });
+            if (await ConfirmSensitiveAsync("peer_change", $"Remove peer '{name}'").ConfigureAwait(false) is { } refused)
+                return (false, refused);
+            _coord.ReloadConfig();
             int removed = _coord.Config.Peers.RemoveAll(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (removed > 0)
             {
@@ -1978,6 +2126,9 @@ public sealed class DeskLuxAgentServer : IDisposable
 
         if (action == "push_config")
         {
+            if (await ConfirmSensitiveAsync("config_push", $"Push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refused)
+                return (false, refused);
+            _coord.ReloadConfig();
             var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config.ToJson()).ConfigureAwait(false);
             return (ok, new { ok, action, detail });
         }
