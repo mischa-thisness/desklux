@@ -10,6 +10,7 @@
 - **OpenAPI 3.1 Schema:** `http://127.0.0.1:18432/openapi.json`
 - **Live SSE State Stream:** `http://127.0.0.1:18432/api/v1/events`
 - **Agent Discovery Manifest:** `http://127.0.0.1:18432/.well-known/agent.json`
+- **Auth:** every HTTP request, loopback included, needs `Authorization: Bearer <agentRemoteToken>` (or `X-DeskLux-Token`); `python3 mcp/desklux_mcp.py --print-config http` emits a client config with it, and the stdio servers read it from `config.json` themselves. `401 unauthorized` means the token is missing or wrong.
 
 ## MCP Tools (10)
 - `desklux_status` (read-only): Unified live snapshot across all local & peer displays (nits & %), HDR/DDC/WMI/BetterDisplay link health, power state, peer RTT, sync mode, schedule, and safety bounds
