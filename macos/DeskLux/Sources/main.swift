@@ -295,7 +295,11 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         )
         btn.title = ""
         btn.attributedTitle = NSAttributedString(string: "")
-        btn.toolTip = model.menuBarTooltip
+        if let bindError = agentServer?.bindError {
+            btn.toolTip = "Agent API off: \(bindError)\n" + model.menuBarTooltip
+        } else {
+            btn.toolTip = model.menuBarTooltip
+        }
     }
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {

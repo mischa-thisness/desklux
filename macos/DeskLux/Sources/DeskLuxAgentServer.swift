@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -83,6 +84,12 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private let stateLock = NSLock()
     private var listenFD: Int32 = -1
     private var running = false
+    private var listenError: String?
+    static let bindRetrySeconds = 30.0
+
+    /// Why the listener could not be opened (nil while listening). serveLoop retries every
+    /// `bindRetrySeconds` and calls onStateChanged when this changes, so the menu bar can show it.
+    var bindError: String? { stateLock.withLock { listenError } }
     private(set) var port: UInt16 = 18432
     // SSE client sockets. The list is guarded by stateLock, but every send to and every close of an
     // SSE socket runs on sseQueue, and a socket is closed only by the sseQueue block that takes it out
@@ -224,6 +231,36 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return inet_pton(AF_INET, h, &v4) == 1 || inet_pton(AF_INET6, h, &v6) == 1
     }
 
+    // Server identity proof (GET /api/v1/server-proof?nonce=<hex>), answered without the token:
+    // HMAC-SHA256(token, context + nonce) lets a stdio proxy check that whatever answers on the port
+    // holds the same API token before it sends that token. Same format in DeskLuxWin and desklux_mcp.py.
+    static let serverProofRoute = "api/v1/server-proof"
+    static let serverProofContext = "desklux-server-proof-v1:"
+
+    static func serverProof(token: String, nonce: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data((serverProofContext + nonce).utf8),
+                                                  using: SymmetricKey(data: Data(token.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isValidProofNonce(_ nonce: String) -> Bool {
+        (32...128).contains(nonce.utf8.count) && nonce.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
+    }
+
+    static func serverProofResponse(query: String, cfg: DeskLuxConfig) -> (status: Int, body: [String: Any]) {
+        var nonce = ""
+        for part in query.split(separator: "&") where part.hasPrefix("nonce=") {
+            nonce = String(part.dropFirst("nonce=".count))
+            break
+        }
+        guard isValidProofNonce(nonce) else {
+            return (400, ["ok": false, "error": "invalid_nonce", "detail": "nonce must be 32-128 lowercase hex characters"])
+        }
+        let token = cfg.effectiveRemoteToken()
+        guard !token.isEmpty else { return (503, ["ok": false, "error": "no_api_token"]) }
+        return (200, ["ok": true, "alg": "hmac-sha256", "proof": serverProof(token: token, nonce: nonce)])
+    }
+
     static func formatMcpClientConfig(client: String = "http") -> String {
         let cfg = DeskLuxConfig.load()
         let p = cfg.effectiveMcpPort()
@@ -262,16 +299,21 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
     // MARK: - POSIX TCP Loop
 
-    private func serveLoop() {
+    /// Opens the listening socket, or returns why it cannot. SO_REUSEADDR on macOS only allows a quick
+    /// restart over TIME_WAIT; it does not let a second socket bind a port that is already listening.
+    private func openListener() -> (fd: Int32, port: UInt16, error: String?) {
         let cfg = DeskLuxConfig.load()
         let targetPort = cfg.effectiveMcpPort()
         let (bindAddr, bindProblem) = Self.resolveBindAddress(cfg)
         if let bindProblem {
             NSLog("DeskLux agent server: agentAllowRemote is set but remote mode stays off (%@); listening on 127.0.0.1 only.", bindProblem)
         }
+        var addrText = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var addrCopy = bindAddr
+        let shownAddr = inet_ntop(AF_INET, &addrCopy, &addrText, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? "?"
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return (-1, targetPort, "cannot create a socket (errno \(errno))") }
 
         var yes: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -289,13 +331,45 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             }
         }
         guard bres == 0, Darwin.listen(fd, 16) == 0 else {
+            let err = errno
             Darwin.close(fd)
-            return
+            if err == EADDRINUSE {
+                return (-1, targetPort, "port \(targetPort) on \(shownAddr) is in use by another program")
+            }
+            return (-1, targetPort, "cannot listen on \(shownAddr):\(targetPort) (\(String(cString: strerror(err))))")
         }
+        return (fd, targetPort, nil)
+    }
 
-        stateLock.withLock {
-            listenFD = fd
-            port = targetPort
+    private func serveLoop() {
+        var reported: String?
+        var fd: Int32 = -1
+        while fd < 0 {
+            guard stateLock.withLock({ running }) else { return }
+            let opened = openListener()
+            if let error = opened.error {
+                stateLock.withLock { listenError = error }
+                if error != reported {
+                    NSLog("DeskLux agent server: %@; retrying every %.0f s.", error, Self.bindRetrySeconds)
+                    reported = error
+                    onStateChanged?()
+                }
+                Thread.sleep(forTimeInterval: Self.bindRetrySeconds)
+                continue
+            }
+            fd = opened.fd
+            let stillRunning = stateLock.withLock { () -> Bool in
+                guard running else { return false }
+                listenFD = opened.fd
+                port = opened.port
+                listenError = nil
+                return true
+            }
+            guard stillRunning else {
+                Darwin.close(opened.fd)
+                return
+            }
+            if reported != nil { onStateChanged?() }
         }
 
         while stateLock.withLock({ running }) {
@@ -568,6 +642,17 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
 
         let cfg = DeskLuxConfig.load()
+
+        // Answered without the token: it is how a client checks this server before sending it.
+        if routeKey == Self.serverProofRoute && (method == "GET" || method == "HEAD") {
+            let query = rawPath.split(separator: "?", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+            let proof = Self.serverProofResponse(query: query, cfg: cfg)
+            sendHTTP(fd, status: proof.status, contentType: "application/json",
+                     body: Data(Self.encodeJSONString(proof.body, pretty: false).utf8),
+                     headOnly: method == "HEAD")
+            return
+        }
+
         let wait = authThrottle.retryAfter(remoteIP)
         if wait > 0 {
             sendHTTP(fd, status: 429, contentType: "application/json",
@@ -1510,6 +1595,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             if let copy = cfgStatus.corruptCopyPath { cfgInfo["corrupt_copy"] = copy }
             issues.append("Config file is unreadable (\(cfgStatus.error ?? "unknown error")); running on the last good settings and refusing to save until it is fixed.")
         }
+        let (listening, bindErr) = stateLock.withLock { (listenFD >= 0, listenError) }
+        if let bindErr {
+            issues.append("Agent API is not listening: \(bindErr). Retrying every \(Int(Self.bindRetrySeconds)) s.")
+        }
 
         return (true, [
             "ok": true,
@@ -1517,7 +1606,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "version": Self.serverVersion,
             "local_host": cfg.resolveLocalHostName(),
             "config": cfgInfo,
-            "agent_server": ["running": stateLock.withLock { running }, "port": Int(port), "mcp_enabled": cfg.agentMcpEnabled, "loopback_only": !cfg.agentAllowRemote],
+            "agent_server": ["running": listening, "port": Int(port), "bind_error": bindErr.map { $0 as Any } ?? NSNull(), "mcp_enabled": cfg.agentMcpEnabled, "loopback_only": !cfg.agentAllowRemote],
             "betterdisplay": ["reachable": mac.betterDisplayReachable, "latency_ms": mac.latencyMs, "retina_present": mac.retinaPresent, "swift_present": mac.swiftPresentOnMac],
             "power_helpers": ["display_off_kbd": displayOffKbd, "desk_off": deskOff],
             "peer_mesh": ["peers_json_present": peersJson, "token_present": tokenPresent, "live_check": peerCheck],

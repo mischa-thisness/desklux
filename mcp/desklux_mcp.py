@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime
+import hashlib
 import hmac
 import http.client
 import http.server
@@ -2506,6 +2507,85 @@ def _is_host_allowed(host_header: Optional[str], token_valid: bool) -> bool:
         return False
 
 
+# Server identity proof (GET /api/v1/server-proof?nonce=<hex>). It is answered without the token and
+# returns HMAC-SHA256(token, context + nonce), so a stdio proxy can check that whatever answers on the
+# port holds the same API token before it sends that token. Same format in DeskLuxWin and DeskLux.app.
+SERVER_PROOF_ROUTE = "api/v1/server-proof"
+SERVER_PROOF_CONTEXT = "desklux-server-proof-v1:"
+_PROOF_NONCE_RE = re.compile(r"^[0-9a-f]{32,128}$")
+
+
+def server_proof(token: str, nonce: str) -> str:
+    return hmac.new(token.encode("utf-8"), (SERVER_PROOF_CONTEXT + nonce).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def server_proof_response(query: str, cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    values = urllib.parse.parse_qs(query).get("nonce") or [""]
+    nonce = values[0]
+    if not _PROOF_NONCE_RE.match(nonce):
+        return 400, {"ok": False, "error": "invalid_nonce", "detail": "nonce must be 32-128 lowercase hex characters"}
+    token = effective_remote_token(cfg)
+    if not token:
+        return 503, {"ok": False, "error": "no_api_token"}
+    return 200, {"ok": True, "alg": "hmac-sha256", "proof": server_proof(token, nonce)}
+
+
+def _is_loopback_host(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    if host.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def token_transport_problem(base_url: str) -> Optional[str]:
+    """Why the API token must not be sent to base_url (None when it may).
+
+    Plain http is accepted only for loopback; anything else needs https unless
+    DESKLUX_ALLOW_HTTP_TOKEN=1 says the network path is already encrypted (for example a Tailscale IP).
+    """
+    parts = urllib.parse.urlsplit(base_url)
+    scheme = parts.scheme.lower()
+    if scheme == "https":
+        return None
+    if scheme == "http" and _is_loopback_host(parts.hostname):
+        return None
+    if scheme == "http" and os.environ.get("DESKLUX_ALLOW_HTTP_TOKEN", "").strip() == "1":
+        return None
+    return (f"refusing to send the DeskLux API token to {parts.scheme}://{parts.hostname or ''}: "
+            "use https (for example tailscale serve) or a loopback URL, or set DESKLUX_ALLOW_HTTP_TOKEN=1 "
+            "if the network path is already encrypted")
+
+
+def verify_live_server(base_url: str, token: str, timeout: float = 3.0) -> str:
+    """Checks that the server at base_url holds the API token, without sending the token.
+
+    Returns "ok", "unreachable" (nothing answered: the standalone fallback is safe) or "failed"
+    (something answered but could not prove it holds the token: do not send it anything).
+    """
+    nonce = secrets.token_hex(16)
+    url = f"{base_url.rstrip('/')}/{SERVER_PROOF_ROUTE}?nonce={nonce}"
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8"))
+    except urllib.error.HTTPError:
+        return "failed"
+    except urllib.error.URLError as exc:
+        return "failed" if isinstance(exc.reason, ssl.SSLError) else "unreachable"
+    except (ConnectionError, TimeoutError, socket.timeout):
+        return "unreachable"
+    except Exception:
+        return "failed"
+    proof = data.get("proof") if isinstance(data, dict) else None
+    if isinstance(proof, str) and hmac.compare_digest(proof.encode("utf-8"), server_proof(token, nonce).encode("utf-8")):
+        return "ok"
+    return "failed"
+
+
 def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.server.ThreadingHTTPServer:
     throttle = AuthThrottle()
 
@@ -2531,13 +2611,18 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             if not head_only and body:
                 self.wfile.write(body)
 
-        def _preflight(self, head_only: bool = False) -> Optional[Dict[str, Any]]:
+        def _reject_browser(self, head_only: bool = False) -> bool:
             if self.headers.get("Origin") is not None:
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"}, head_only=head_only)
-                return None
+                return True
             # Cross-site browser GETs (<img>, no-cors fetch) carry no Origin but do carry Sec-Fetch-Site.
             if _is_browser_cross_site(self.headers.get("Sec-Fetch-Site")):
                 self._send_json(403, {"ok": False, "error": "browser_request_forbidden"}, head_only=head_only)
+                return True
+            return False
+
+        def _preflight(self, head_only: bool = False) -> Optional[Dict[str, Any]]:
+            if self._reject_browser(head_only):
                 return None
             cfg = load_config()
             remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
@@ -2576,6 +2661,12 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             self._handle_get(head_only=False)
 
         def _handle_get(self, head_only: bool) -> None:
+            if self._route() == SERVER_PROOF_ROUTE:
+                # Answered without the token: it is how a client checks this server before sending it.
+                if not self._reject_browser(head_only):
+                    code, payload = server_proof_response(urllib.parse.urlsplit(self.path).query, load_config())
+                    self._send_json(code, payload, head_only=head_only)
+                return
             cfg = self._preflight(head_only=head_only)
             if cfg is None:
                 return
@@ -2729,12 +2820,20 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
 
             self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route})
 
-    class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
-        allow_reuse_address = True
+    class DeskLuxThreadingHTTPServer(http.server.ThreadingHTTPServer):
+        # On Windows SO_REUSEADDR lets a second socket bind a port that is already listening, so there
+        # the port is bound exclusively instead; elsewhere SO_REUSEADDR only allows quick restarts.
+        allow_reuse_address = sys.platform != "win32"
         daemon_threads = True
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
-    srv = ReusableThreadingHTTPServer((host, port), DeskLuxHandler)
+        def server_bind(self) -> None:
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if sys.platform == "win32" and exclusive is not None:
+                self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            super().server_bind()
+
+    srv = DeskLuxThreadingHTTPServer((host, port), DeskLuxHandler)
     srv.auth_throttle = throttle  # type: ignore[attr-defined]
     core.port = srv.server_address[1]
     return srv
@@ -2755,7 +2854,8 @@ def proxy_to_live_http(raw_line: str, base_url: str, token: str) -> Optional[Tup
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
+        # Never follow a redirect: it would replay the Authorization header to another URL.
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=8.0) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -2764,6 +2864,21 @@ def proxy_to_live_http(raw_line: str, base_url: str, token: str) -> Optional[Tup
         return None
     except Exception:
         return None
+
+
+def _write_stdio_error(raw_line: str, message: str) -> None:
+    """JSON-RPC error for one stdio request (nothing for a notification); the reason also goes to stderr."""
+    print(f"desklux_mcp: {message}", file=sys.stderr, flush=True)
+    try:
+        req = json.loads(raw_line)
+    except Exception:
+        req = None
+    if isinstance(req, dict) and "id" not in req:
+        return
+    req_id = req.get("id") if isinstance(req, dict) else None
+    err = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": message}}
+    sys.stdout.write(json.dumps(err, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
 
 
 def run_stdio_server() -> int:
@@ -2781,7 +2896,22 @@ def run_stdio_server() -> int:
         if not force_standalone:
             # Re-read per request: the running app may generate the API token after this proxy started.
             token = effective_remote_token(load_config(create_if_missing=False))
-            proxied = proxy_to_live_http(line, base_url, token)
+            proxied = None
+            if token:
+                # The token goes only to a server that proves it already holds it, and never in clear
+                # text off this machine; otherwise a program squatting on the port would receive it.
+                problem = token_transport_problem(base_url)
+                state = "failed" if problem else verify_live_server(base_url, token)
+                if state == "failed":
+                    detail = problem or (f"the server at {base_url} did not prove it holds the DeskLux API token "
+                                         "(another program may be using the port, or the DeskLux app is older than "
+                                         "this script); nothing was sent to it")
+                    _write_stdio_error(line, detail)
+                    continue
+                if state == "ok":
+                    proxied = proxy_to_live_http(line, base_url, token)
+            else:
+                proxied = proxy_to_live_http(line, base_url, token)
             if proxied is not None:
                 status, body = proxied
                 if status == 202 or not body.strip():
@@ -3143,6 +3273,37 @@ def run_self_test() -> int:
                 assert "no-store" in (r.getheader("Cache-Control") or "")
                 assert "test-secret-token-xyz" not in body and "***REDACTED***" in body
 
+                # Server identity proof: answered without the token, checked by the stdio proxy
+                nonce = "0123456789abcdef" * 2
+                conn.request("GET", f"/{SERVER_PROOF_ROUTE}?nonce={nonce}")
+                r = conn.getresponse()
+                proof = json.loads(r.read().decode("utf-8"))
+                assert r.status == 200 and proof["proof"] == server_proof("test-secret-token-xyz", nonce), proof
+                conn.request("GET", f"/{SERVER_PROOF_ROUTE}?nonce=xyz")
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 400, f"Bad proof nonce: expected 400, got {r.status}"
+                base = f"http://127.0.0.1:{port}"
+                assert verify_live_server(base, "test-secret-token-xyz") == "ok"
+                assert verify_live_server(base, "some-other-token") == "failed"
+                # Nothing listens on a port that was just closed
+                probe = socket.socket()
+                probe.bind(("127.0.0.1", 0))
+                free_port = probe.getsockname()[1]
+                probe.close()
+                assert verify_live_server(f"http://127.0.0.1:{free_port}", "test-secret-token-xyz") == "unreachable"
+                assert token_transport_problem(base) is None
+                assert token_transport_problem("https://desk.example:8443") is None
+                assert token_transport_problem("http://192.0.2.10:18432") is not None
+                # A second server cannot bind the port that is already listening
+                try:
+                    dup = make_http_server("127.0.0.1", port, DeskLuxAgentCore(port=port))
+                except OSError:
+                    pass
+                else:
+                    dup.server_close()
+                    raise AssertionError("A second server bound the port that is already in use")
+
                 # OpenAPI 3.1 & Agent Manifest
                 conn.request("GET", "/openapi.json", headers=auth)
                 r = conn.getresponse()
@@ -3355,7 +3516,12 @@ def main() -> int:
                       f"address and use a token of at least {MIN_REMOTE_TOKEN_LENGTH} characters. Listening on 127.0.0.1 only.",
                       file=sys.stderr)
         core = DeskLuxAgentCore(port=port)
-        srv = make_http_server(host, port, core)
+        try:
+            srv = make_http_server(host, port, core)
+        except OSError as exc:
+            print(f"Cannot listen on {host}:{port}: {exc}. Another program (for example a running DeskLux app) "
+                  "probably holds the port; stop it or pass --port.", file=sys.stderr)
+            return 1
         print(f"DeskLux MCP/REST/SSE listening on http://{host}:{srv.server_address[1]} (/mcp, /openapi.json, /.well-known/agent.json, /api/v1/events)", file=sys.stderr, flush=True)
         try:
             srv.serve_forever()

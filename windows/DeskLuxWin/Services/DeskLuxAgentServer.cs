@@ -64,6 +64,16 @@ public sealed class DeskLuxAgentServer : IDisposable
     public int Port { get; private set; }
     public bool IsRunning => _listener != null;
 
+    /// <summary>Why the listener could not be opened (null while listening or before Start).</summary>
+    public string? BindError { get; private set; }
+
+    /// <summary>Raised (on a worker thread) when the listener starts or fails to start.</summary>
+    public event Action? ListenerStateChanged;
+
+    private static readonly TimeSpan BindRetryInterval = TimeSpan.FromSeconds(30);
+    private readonly object _listenLock = new();
+    private System.Threading.Timer? _bindRetry;
+
     /// <summary>Why remote mode was requested but the listener stayed on loopback (null when not applicable).</summary>
     public string? RemoteBindProblem { get; private set; }
 
@@ -100,37 +110,95 @@ public sealed class DeskLuxAgentServer : IDisposable
 
     public void Start()
     {
-        if (_listener != null) return;
-        var cfg = _coord.Config;
-        // First start: create the API token that every caller (loopback included) must send, and keep
-        // the coordinator's in-memory copy in step so its next Save() does not write the token away.
-        string apiToken = DeskLuxConfig.EnsureApiToken();
-        if (apiToken.Length > 0 && cfg.GetEffectiveRemoteToken().Length == 0)
-            cfg.AgentRemoteToken = apiToken;
-        Port = cfg.GetEffectiveMcpPort();
-        var (bindAddr, problem) = ResolveBindAddress(cfg);
-        RemoteBindProblem = problem;
-
-        _cts = new CancellationTokenSource();
-        try
+        lock (_listenLock)
         {
-            _listener = new TcpListener(bindAddr, Port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _listener.Start(16);
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-            _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+            if (_cts != null && !_cts.IsCancellationRequested) return;
+            var cfg = _coord.Config;
+            // First start: create the API token that every caller (loopback included) must send, and keep
+            // the coordinator's in-memory copy in step so its next Save() does not write the token away.
+            string apiToken = DeskLuxConfig.EnsureApiToken();
+            if (apiToken.Length > 0 && cfg.GetEffectiveRemoteToken().Length == 0)
+                cfg.AgentRemoteToken = apiToken;
+            _cts?.Dispose();
+            _cts = new CancellationTokenSource();
         }
-        catch
+
+        if (!TryBind())
         {
-            _listener = null;
+            // Keep trying, so the API comes up once whatever holds the port goes away.
+            lock (_listenLock)
+            {
+                if (_cts is { IsCancellationRequested: false })
+                    _bindRetry = new System.Threading.Timer(_ => RetryBind(), null, BindRetryInterval, BindRetryInterval);
+            }
+        }
+        ListenerStateChanged?.Invoke();
+    }
+
+    private void RetryBind()
+    {
+        if (!TryBind()) return;
+        lock (_listenLock)
+        {
+            _bindRetry?.Dispose();
+            _bindRetry = null;
+        }
+        ListenerStateChanged?.Invoke();
+    }
+
+    /// <summary>Opens the listener; returns false (and sets <see cref="BindError"/>) when it cannot.</summary>
+    private bool TryBind()
+    {
+        lock (_listenLock)
+        {
+            if (_listener != null) return true;
+            if (_cts == null || _cts.IsCancellationRequested) return false;
+            var cfg = _coord.Config;
+            Port = cfg.GetEffectiveMcpPort();
+            var (bindAddr, problem) = ResolveBindAddress(cfg);
+            RemoteBindProblem = problem;
+
+            var listener = new TcpListener(bindAddr, Port);
+            try
+            {
+                // Exclusive use: no other socket, in any process, may bind this address and port while
+                // it is held (SO_REUSEADDR would let one share it on Windows).
+                listener.ExclusiveAddressUse = true;
+                listener.Start(16);
+            }
+            catch (Exception ex)
+            {
+                try { listener.Stop(); } catch { }
+                string error = DescribeBindError(ex, bindAddr, Port);
+                if (error != BindError)
+                    Trace.WriteLine($"DeskLux agent server: {error}; retrying every {BindRetryInterval.TotalSeconds:F0} s.");
+                BindError = error;
+                return false;
+            }
+            _listener = listener;
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            BindError = null;
+            var ct = _cts.Token;
+            _ = Task.Run(() => AcceptLoopAsync(listener, ct));
+            return true;
         }
     }
 
+    internal static string DescribeBindError(Exception ex, IPAddress addr, int port) =>
+        ex is SocketException se && se.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied
+            ? $"port {port} on {addr} is in use by another program"
+            : $"cannot listen on {addr}:{port} ({(ex is SocketException s2 ? s2.SocketErrorCode.ToString() : ex.GetType().Name)})";
+
     public void Stop()
     {
-        try { _cts?.Cancel(); } catch { }
-        try { _listener?.Stop(); } catch { }
-        _listener = null;
+        lock (_listenLock)
+        {
+            try { _cts?.Cancel(); } catch { }
+            _bindRetry?.Dispose();
+            _bindRetry = null;
+            try { _listener?.Stop(); } catch { }
+            _listener = null;
+        }
 
         foreach (var kv in _sseClients)
         {
@@ -210,6 +278,81 @@ public sealed class DeskLuxAgentServer : IDisposable
         return IPAddress.TryParse(h, out var ip) && IsCanonicalIpLiteral(h, ip);
     }
 
+    // Server identity proof (GET /api/v1/server-proof?nonce=<hex>), answered without the token:
+    // HMAC-SHA256(token, context + nonce) lets a stdio proxy check that whatever answers on the port
+    // holds the same API token before it sends that token. Same format in desklux_mcp.py and DeskLux.app.
+    internal const string ServerProofRoute = "api/v1/server-proof";
+    internal const string ServerProofContext = "desklux-server-proof-v1:";
+
+    internal static string ComputeServerProof(string token, string nonce) =>
+        Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
+            Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes(ServerProofContext + nonce))).ToLowerInvariant();
+
+    internal static bool IsValidProofNonce(string? nonce) =>
+        nonce is { Length: >= 32 and <= 128 } && nonce.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    internal static (int Status, object Body) ServerProofResponse(string queryString, DeskLuxConfig cfg)
+    {
+        string? nonce = null;
+        foreach (string part in queryString.Split('&'))
+        {
+            if (part.StartsWith("nonce=", StringComparison.Ordinal))
+            {
+                nonce = part["nonce=".Length..];
+                break;
+            }
+        }
+        if (!IsValidProofNonce(nonce))
+            return (400, new { ok = false, error = "invalid_nonce", detail = "nonce must be 32-128 lowercase hex characters" });
+        string token = cfg.GetEffectiveRemoteToken();
+        if (token.Length == 0) return (503, new { ok = false, error = "no_api_token" });
+        return (200, new { ok = true, alg = "hmac-sha256", proof = ComputeServerProof(token, nonce!) });
+    }
+
+    /// <summary>
+    /// Why the API token must not be sent to <paramref name="baseUrl"/> (null when it may): plain http
+    /// only to loopback; anything else needs https unless DESKLUX_ALLOW_HTTP_TOKEN=1 says the network
+    /// path is already encrypted (for example a Tailscale address).
+    /// </summary>
+    internal static string? TokenTransportProblem(string baseUrl)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)) return $"DESKLUX_URL '{baseUrl}' is not an absolute URL";
+        if (uri.Scheme == Uri.UriSchemeHttps) return null;
+        if (uri.Scheme == Uri.UriSchemeHttp && (uri.IsLoopback)) return null;
+        if (uri.Scheme == Uri.UriSchemeHttp && Environment.GetEnvironmentVariable("DESKLUX_ALLOW_HTTP_TOKEN")?.Trim() == "1") return null;
+        return $"refusing to send the DeskLux API token to {uri.Scheme}://{uri.Host}: use https (for example tailscale serve) " +
+               "or a loopback URL, or set DESKLUX_ALLOW_HTTP_TOKEN=1 if the network path is already encrypted";
+    }
+
+    internal enum ServerCheck { Ok, Unreachable, Failed }
+
+    /// <summary>Checks that the server at baseUrl holds the API token, without sending the token.</summary>
+    internal static async Task<ServerCheck> VerifyLiveServerAsync(HttpClient http, string baseUrl, string token)
+    {
+        string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            using var resp = await http.GetAsync($"{baseUrl.TrimEnd('/')}/{ServerProofRoute}?nonce={nonce}", cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return ServerCheck.Failed;
+            var node = JsonNode.Parse(await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
+            string? proof = node?["proof"]?.GetValueKind() == JsonValueKind.String ? node["proof"]!.GetValue<string>() : null;
+            return proof != null && ConstantTimeEquals(proof, ComputeServerProof(token, nonce)) ? ServerCheck.Ok : ServerCheck.Failed;
+        }
+        catch (HttpRequestException ex) when (ex.InnerException is not System.Security.Authentication.AuthenticationException)
+        {
+            return ServerCheck.Unreachable;
+        }
+        catch (OperationCanceledException)
+        {
+            return ServerCheck.Unreachable;
+        }
+        catch
+        {
+            return ServerCheck.Failed;
+        }
+    }
+
     // IPAddress.TryParse also accepts shorthand such as "1" or "0x7f.1"; only plain dotted-quad IPv4
     // and IPv6 literals count, matching what browsers send for an IP-literal URL.
     private static bool IsCanonicalIpLiteral(string text, IPAddress ip) =>
@@ -220,14 +363,14 @@ public sealed class DeskLuxAgentServer : IDisposable
     // TCP HTTP & SSE Loop
     // -----------------------------------------------------------------------
 
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _listener != null)
+        while (!ct.IsCancellationRequested)
         {
             TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
             }
             catch
             {
@@ -449,6 +592,16 @@ public sealed class DeskLuxAgentServer : IDisposable
                 }
 
                 var cfg = DeskLuxConfig.Load();
+
+                // Answered without the token: it is how a client checks this server before sending it.
+                if (routeKey == ServerProofRoute && method is "GET" or "HEAD")
+                {
+                    var (proofStatus, proofBody) = ServerProofResponse(queryString, cfg);
+                    await WriteHttpResponseAsync(stream, proofStatus, "application/json",
+                        JsonSerializer.SerializeToUtf8Bytes(proofBody, CompactJson), null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 string source = SourceKey(remoteIp);
                 int wait = _authThrottle.RetryAfter(source);
@@ -1773,6 +1926,7 @@ public sealed class DeskLuxAgentServer : IDisposable
         }
 
         var issues = new List<string>();
+        if (BindError != null) issues.Add($"Agent API is not listening: {BindError}. Retrying every {BindRetryInterval.TotalSeconds:F0} s.");
         if (localSnap.All.Count == 0) issues.Add("No active Win32 CCD displays enumerated.");
         if (!wmi.HasValue) issues.Add("WMI internal laptop brightness interface unavailable (normal on desktop PCs without internal eDP panel).");
         if (_coord.MacBridge.TokenWithheld) issues.Add("Peer URL origin is not trusted for the mesh token, so peer sync is off. " + MeshTokenGuard.UntrustedHint);
@@ -1801,7 +1955,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 error = cfgStatus.Error,
                 corrupt_copy = cfgStatus.CorruptCopyPath
             },
-            agent_server = new { running = IsRunning, port = Port, mcp_enabled = cfg.AgentMcpEnabled, loopback_only = !cfg.AgentAllowRemote },
+            agent_server = new { running = IsRunning, port = Port, bind_error = BindError, mcp_enabled = cfg.AgentMcpEnabled, loopback_only = !cfg.AgentAllowRemote },
             displays = new
             {
                 ccd_active_count = localSnap.All.Count,
@@ -2377,6 +2531,18 @@ public sealed class DeskLuxAgentServer : IDisposable
         return Task.Run(() => RunStdioMcpAsync()).GetAwaiter().GetResult();
     }
 
+    /// <summary>JSON-RPC error for one stdio request (nothing for a notification); the reason also goes to stderr.</summary>
+    private static async Task WriteStdioErrorAsync(string rawLine, string message)
+    {
+        await Console.Error.WriteLineAsync("DeskLuxWin --mcp: " + message).ConfigureAwait(false);
+        JsonObject? req = null;
+        try { req = JsonNode.Parse(rawLine) as JsonObject; } catch { }
+        if (req != null && !req.ContainsKey("id")) return;
+        var err = JsonRpcError(req?["id"]?.DeepClone(), -32001, message);
+        await Console.Out.WriteLineAsync(err.ToJsonString(CompactJson)).ConfigureAwait(false);
+        await Console.Out.FlushAsync().ConfigureAwait(false);
+    }
+
     private static async Task<int> RunStdioMcpAsync()
     {
         var cfg = DeskLuxConfig.Load();
@@ -2384,7 +2550,8 @@ public sealed class DeskLuxAgentServer : IDisposable
         string baseUrl = (Environment.GetEnvironmentVariable("DESKLUX_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
         bool forceStandalone = string.Equals(Environment.GetEnvironmentVariable("DESKLUX_STANDALONE"), "1", StringComparison.Ordinal);
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        // Never follow a redirect: it would send the request (and the token) to another URL.
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(10) };
         using var coord = new DeskLuxCoordinator();
         using var standaloneServer = new DeskLuxAgentServer(coord);
 
@@ -2397,26 +2564,44 @@ public sealed class DeskLuxAgentServer : IDisposable
             // 1. Fast path: proxy to live running DeskLuxWin tray HTTP server (:18432/mcp)
             if (!forceStandalone)
             {
-                try
+                // Re-read per request: the tray app may generate the API token after this runner started.
+                string token = DeskLuxConfig.Load().GetEffectiveRemoteToken();
+                var check = ServerCheck.Ok;
+                if (!string.IsNullOrEmpty(token))
                 {
-                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp");
-                    req.Content = new StringContent(line, Encoding.UTF8, "application/json");
-                    // Re-read per request: the tray app may generate the API token after this runner started.
-                    string token = DeskLuxConfig.Load().GetEffectiveRemoteToken();
-                    if (!string.IsNullOrEmpty(token))
-                        req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-                    using var resp = await http.SendAsync(req).ConfigureAwait(false);
-                    string body = (await resp.Content.ReadAsStringAsync().ConfigureAwait(false)).Trim();
-                    if ((int)resp.StatusCode == 202 || string.IsNullOrEmpty(body))
-                        continue;
-                    if (resp.IsSuccessStatusCode || (int)resp.StatusCode is 400 or 401 or 403 or 503)
+                    // The token goes only to a server that proves it already holds it, and never in clear
+                    // text off this machine; otherwise a program squatting on the port would receive it.
+                    string? problem = TokenTransportProblem(baseUrl);
+                    check = problem != null ? ServerCheck.Failed : await VerifyLiveServerAsync(http, baseUrl, token).ConfigureAwait(false);
+                    if (check == ServerCheck.Failed)
                     {
-                        await Console.Out.WriteLineAsync(body).ConfigureAwait(false);
-                        await Console.Out.FlushAsync().ConfigureAwait(false);
+                        string detail = problem ?? $"the server at {baseUrl} did not prove it holds the DeskLux API token " +
+                            "(another program may be using the port, or the DeskLux app is older than this runner); nothing was sent to it";
+                        await WriteStdioErrorAsync(line, detail).ConfigureAwait(false);
                         continue;
                     }
                 }
-                catch { }
+                if (check == ServerCheck.Ok)
+                {
+                    try
+                    {
+                        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp");
+                        req.Content = new StringContent(line, Encoding.UTF8, "application/json");
+                        if (!string.IsNullOrEmpty(token))
+                            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                        using var resp = await http.SendAsync(req).ConfigureAwait(false);
+                        string body = (await resp.Content.ReadAsStringAsync().ConfigureAwait(false)).Trim();
+                        if ((int)resp.StatusCode == 202 || string.IsNullOrEmpty(body))
+                            continue;
+                        if (resp.IsSuccessStatusCode || (int)resp.StatusCode is 400 or 401 or 403 or 503)
+                        {
+                            await Console.Out.WriteLineAsync(body).ConfigureAwait(false);
+                            await Console.Out.FlushAsync().ConfigureAwait(false);
+                            continue;
+                        }
+                    }
+                    catch { }
+                }
             }
 
             // 2. Full real standalone fallback via local DeskLuxCoordinator

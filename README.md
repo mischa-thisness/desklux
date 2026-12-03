@@ -117,7 +117,7 @@ For **VS Code** (`.vscode/mcp.json`), use `--print-config vscode`, which emits `
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
 All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18432`:
-- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/displays`, `GET /api/v1/calibration`, `GET /api/v1/config`, `GET /api/v1/diagnostics`, `GET /api/v1/events` (`text/event-stream` SSE).
+- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/displays`, `GET /api/v1/calibration`, `GET /api/v1/config`, `GET /api/v1/diagnostics`, `GET /api/v1/events` (`text/event-stream` SSE), and `GET /api/v1/server-proof?nonce=<hex>` (no token; lets a client check the server holds the token before sending it, see [SECURITY.md](SECURITY.md)).
 - **Control (`POST`):** `/api/v1/brightness`, `/api/v1/preset`, `/api/v1/power`, `/api/v1/calibration`, `/api/v1/peers`, `/api/v1/sync`, `/api/v1/schedule`, `/api/v1/config`, and `/api/v1/tool/<tool_name>`.
 
 ```bash

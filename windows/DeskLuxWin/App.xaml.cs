@@ -67,6 +67,7 @@ public partial class App : System.Windows.Application
         _vm = new DeskLuxViewModel(Dispatcher, _coord);
         _agentServer = new DeskLuxAgentServer(_coord, _vm, onStateChanged: () =>
             Dispatcher.BeginInvoke(() => { if (_vm != null) _ = _vm.RefreshAsync(showStatus: false); }));
+        _agentServer.ListenerStateChanged += () => Dispatcher.BeginInvoke(UpdateTrayVisuals);
         _agentServer.Start();
         _window = new DeskLuxWindow(_vm);
         _window.QuitRequested += () => Shutdown();
@@ -102,7 +103,7 @@ public partial class App : System.Windows.Application
         _vm.BeforeDisplaysOffRequested += () => Dispatcher.BeginInvoke(() => _window?.HideFlyout());
 
         IntPtr hicon = TrayIconRenderer.CreateSunHicon(_vm.TargetNits, _vm.MasterMaxNits, syncedOnline: false);
-        _tray = new TrayIconHost(hicon, _vm.TrayTooltip, BuildContextMenu());
+        _tray = new TrayIconHost(hicon, TrayTooltipText(), BuildContextMenu());
         _tray.LeftClicked += anchor =>
         {
             if (_window == null || _window.WasJustHidden) return;
@@ -196,7 +197,14 @@ public partial class App : System.Windows.Application
     {
         if (_tray == null || _vm == null) return;
         IntPtr icon = TrayIconRenderer.CreateSunHicon(_vm.TargetNits, _vm.MasterMaxNits, _vm.TraySyncedOnline);
-        _tray.UpdateIconAndTooltip(icon, _vm.TrayTooltip);
+        _tray.UpdateIconAndTooltip(icon, TrayTooltipText());
+    }
+
+    /// <summary>Tray tooltip; leads with the reason when the agent API could not open its port.</summary>
+    private string TrayTooltipText()
+    {
+        string tip = _vm?.TrayTooltip ?? "DeskLux";
+        return _agentServer?.BindError is { } bindError ? $"Agent API off: {bindError}\n{tip}" : tip;
     }
 
     private (string Role, string Title) ClassifyScreen(WinForms.Screen screen, int screenCount)
