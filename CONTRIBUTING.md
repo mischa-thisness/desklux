@@ -21,6 +21,7 @@ Requires macOS 14+ (Apple Silicon) and Xcode Command Line Tools (`swiftc`):
 cd macos/DeskLux
 ./build.sh --with-display-off
 ```
+The app icon is rendered once into `dist/AppIcon.icns` and reused while it is newer than `build.sh`; pass `--rebuild-icon` to render it again.
 
 ### Universal Python MCP Server (`mcp/desklux_mcp.py`)
 Requires Python 3.9+ (zero third-party packages):

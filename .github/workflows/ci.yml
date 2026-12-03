@@ -54,8 +54,50 @@ jobs:
         # Same script contributors run locally before committing.
         run: python3 scripts/hygiene_check.py
 
+  # The job above runs on every change (docs can leak private data too). The build and test
+  # jobs below are skipped when a push or PR only touches Markdown files or docs/; a skipped
+  # job still satisfies a required status check. Checks that read Markdown belong above.
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: diff
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            range="HEAD^1 HEAD"  # the checkout is the PR merge commit; its first parent is the base
+          elif [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            range="$BEFORE HEAD"
+          else
+            echo "No usable base commit; running all jobs."
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only $range)"
+          printf '%s\n' "$changed"
+          if [ -z "$changed" ] || printf '%s\n' "$changed" | grep -vE '(\.md$|^docs/)' | grep -q .; then
+            code=true
+          else
+            code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   python-tests:
     name: Python ${{ matrix.python }} on ${{ matrix.os }} (self-test, pytest)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -103,6 +145,8 @@ jobs:
 
   windows-dotnet-build:
     name: Windows DeskLuxWin (.NET 10 Release)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -171,6 +215,8 @@ jobs:
 
   macos-display-off-kbd:
     name: macOS DeskLux compile & display-off-kbd self-test
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-14
     timeout-minutes: 15
     steps:

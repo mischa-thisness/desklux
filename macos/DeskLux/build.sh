@@ -3,12 +3,14 @@ set -euo pipefail
 
 RESTART=0
 WITH_DISPLAY_OFF=0
+REBUILD_ICON=0
 for arg in "$@"; do
   case "$arg" in
     --restart) RESTART=1 ;;
     --with-display-off) WITH_DISPLAY_OFF=1 ;;
+    --rebuild-icon) REBUILD_ICON=1 ;;
     -h|--help)
-      echo "Usage: $0 [--restart] [--with-display-off]"
+      echo "Usage: $0 [--restart] [--with-display-off] [--rebuild-icon]"
       exit 0
       ;;
     *)
@@ -44,6 +46,11 @@ swiftc -O -whole-module-optimization \
   "${PROJECT_DIR}/Sources/main.swift" \
   -o "${BUILD_OUT}/${APP_NAME}"
 
+# The icon only depends on the Swift drawing code below, so reuse dist/AppIcon.icns while it is
+# newer than this script. --rebuild-icon forces a fresh render.
+if [ "$REBUILD_ICON" -eq 0 ] && [ -f "${BUILD_OUT}/AppIcon.icns" ] && [ "${BUILD_OUT}/AppIcon.icns" -nt "${PROJECT_DIR}/build.sh" ]; then
+  echo "==> 2. Reusing ${BUILD_OUT}/AppIcon.icns (newer than build.sh; --rebuild-icon to regenerate)"
+else
 echo "==> 2. Generating vector AppIcon.icns..."
 ICON_TMP="$(mktemp -d)"
 ICONSET="${ICON_TMP}/AppIcon.iconset"
@@ -119,6 +126,7 @@ SWIFT
 
 iconutil -c icns "$ICONSET" -o "${BUILD_OUT}/AppIcon.icns"
 rm -rf "$ICON_TMP"
+fi
 
 if [ "$WITH_DISPLAY_OFF" -eq 1 ]; then
   echo "==> 2b. Compiling native display-off-kbd (bundled into Contents/Helpers)..."
