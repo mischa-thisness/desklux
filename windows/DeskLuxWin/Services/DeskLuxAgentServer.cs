@@ -1297,7 +1297,9 @@ public sealed class DeskLuxAgentServer : IDisposable
             return AgentAccess.ConfirmationError("confirmation_busy", reason);
         try
         {
-            using var cts = new CancellationTokenSource(ConfirmTimeout);
+            // Cancelled only after the timeout has been decided, so a prompt that answers as it closes
+            // cannot slip an approval in after the deadline.
+            using var cts = new CancellationTokenSource();
             Task<bool> ask;
             try { ask = handler(request, cts.Token); }
             catch (Exception) { return AgentAccess.ConfirmationError("confirmation_denied", reason); }
