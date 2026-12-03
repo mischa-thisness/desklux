@@ -172,16 +172,18 @@ public sealed class PeerMacBridge
         if (!IsConfigured)
             return new MacDisplaysSnapshot { Online = false, Error = NotConfiguredDetail };
 
-        string rName = Uri.EscapeDataString(cfg.Displays.Retina.MacName);
-        string sName = Uri.EscapeDataString(cfg.Displays.Swift.MacName);
-        string cmd =
-            $"rn=$(curl -sS --connect-timeout 0.4 --max-time 0.8 'http://127.0.0.1:55777/get?name={rName}&brightnessNits' 2>/dev/null | tr -d '\\r\\n'); " +
-            $"rb=$(curl -sS --connect-timeout 0.4 --max-time 0.8 'http://127.0.0.1:55777/get?name={rName}&brightness' 2>/dev/null | tr -d '\\r\\n'); " +
-            $"sb=$(curl -sS --connect-timeout 0.4 --max-time 0.8 'http://127.0.0.1:55777/get?name={sName}&brightness' 2>/dev/null | tr -d '\\r\\n'); " +
-            $"sh=$(curl -sS --connect-timeout 0.4 --max-time 0.8 'http://127.0.0.1:55777/get?name={sName}&hdr' 2>/dev/null | tr -d '\\r\\n'); " +
+        string rName = cfg.Displays.Retina.MacName;
+        string sName = cfg.Displays.Swift.MacName;
+        string Get(string name, string query) =>
+            PeerShellCommand.BetterDisplayCurl("get", name, query, "0.8") + " 2>/dev/null | tr -d '\\r\\n'";
+        string BuildCommand() =>
+            $"rn=$({Get(rName, "brightnessNits")}); " +
+            $"rb=$({Get(rName, "brightness")}); " +
+            $"sb=$({Get(sName, "brightness")}); " +
+            $"sh=$({Get(sName, "hdr")}); " +
             "printf 'RN=%s\\nRB=%s\\nSB=%s\\nSH=%s\\n' \"$rn\" \"$rb\" \"$sb\" \"$sh\"";
 
-        var (ok, stdout, err) = await ExecPeerAsync(cmd, timeoutSec: 4, httpTimeoutMs: 2800, ct);
+        var (ok, stdout, err) = await ExecPeerAsync(BuildCommand, timeoutSec: 4, httpTimeoutMs: 2800, ct);
         sw.Stop();
 
         if (!ok)
@@ -263,26 +265,31 @@ public sealed class PeerMacBridge
 
         var sw = Stopwatch.StartNew();
         if (!IsConfigured) return (false, 0, NotConfiguredDetail);
+        if (!double.IsFinite(targetNits)) return (false, 0, "invalid_nits");
 
         int intNits = (int)Math.Round(targetNits);
         string? cleanDisp = SanitizeDisplay(onlyDisplay);
-        string dispArg = cleanDisp != null ? $" --display {cleanDisp}" : "";
-        string osdArg = showOsd ? " --osd" : "";
-        string rName = Uri.EscapeDataString(cfg.Displays.Retina.MacName);
-        string sName = Uri.EscapeDataString(cfg.Displays.Swift.MacName);
-        string retStr = cfg.NitsToRetinaNits(targetNits).ToString("F1", CultureInfo.InvariantCulture);
-        string sw01Str = (cfg.NitsToSwiftSdrPercent(targetNits) / 100.0).ToString("F3", CultureInfo.InvariantCulture);
 
-        string fallbackCmd = cleanDisp == "swift"
-            ? $"curl -sS --connect-timeout 0.4 --max-time 0.9 'http://127.0.0.1:55777/set?name={sName}&brightness={sw01Str}' >/dev/null 2>&1 && echo OK"
-            : $"curl -sS --connect-timeout 0.4 --max-time 0.9 'http://127.0.0.1:55777/set?name={rName}&brightnessNits={retStr}' >/dev/null 2>&1 && echo OK";
+        string BuildCommand()
+        {
+            var appArgs = new List<string> { "set", intNits.ToString(CultureInfo.InvariantCulture), "--local" };
+            if (cleanDisp != null) appArgs.AddRange(new[] { "--display", cleanDisp });
+            if (showOsd) appArgs.Add("--osd");
+            appArgs.Add("--json");
 
-        string cmd =
-            "if [ -x /Applications/DeskLux.app/Contents/MacOS/DeskLux ]; then " +
-            $"/Applications/DeskLux.app/Contents/MacOS/DeskLux set {intNits} --local{dispArg}{osdArg} --json >/dev/null 2>&1 && echo OK; " +
-            $"else {fallbackCmd}; fi";
+            string fallbackCmd = cleanDisp == "swift"
+                ? PeerShellCommand.BetterDisplayCurl("set", cfg.Displays.Swift.MacName,
+                    "brightness=" + PeerShellCommand.Number(cfg.NitsToSwiftSdrPercent(targetNits) / 100.0, "F3"), "0.9")
+                : PeerShellCommand.BetterDisplayCurl("set", cfg.Displays.Retina.MacName,
+                    "brightnessNits=" + PeerShellCommand.Number(cfg.NitsToRetinaNits(targetNits), "F1"), "0.9");
 
-        var (ok, stdout, err) = await ExecPeerAsync(cmd, timeoutSec: 4, httpTimeoutMs: 2800, ct);
+            return
+                $"if [ -x {PeerShellCommand.Arg(PeerShellCommand.DeskLuxAppBin)} ]; then " +
+                $"{PeerShellCommand.DeskLuxApp(appArgs.ToArray())} >/dev/null 2>&1 && echo OK; " +
+                $"else {fallbackCmd} >/dev/null 2>&1 && echo OK; fi";
+        }
+
+        var (ok, stdout, err) = await ExecPeerAsync(BuildCommand, timeoutSec: 4, httpTimeoutMs: 2800, ct);
         sw.Stop();
         bool success = ok && stdout.Contains("OK");
         if (success) ClearOfflineCooldown();
@@ -305,32 +312,35 @@ public sealed class PeerMacBridge
         var sw = Stopwatch.StartNew();
         if (!IsConfigured) return (false, 0, NotConfiguredDetail);
 
-        var parts = new List<string>();
-        string rName = Uri.EscapeDataString(cfg.Displays.Retina.MacName);
-        string sName = Uri.EscapeDataString(cfg.Displays.Swift.MacName);
+        if (!retinaNits.HasValue && !swiftBrightness01.HasValue) return (true, 0, "no-op");
+        string rName = cfg.Displays.Retina.MacName;
+        string sName = cfg.Displays.Swift.MacName;
 
-        if (retinaNits.HasValue)
+        string BuildCommand()
         {
-            string nStr = retinaNits.Value.ToString("F1", CultureInfo.InvariantCulture);
-            parts.Add($"curl -sS --connect-timeout 0.4 --max-time 0.9 'http://127.0.0.1:55777/set?name={rName}&brightnessNits={nStr}' >/dev/null 2>&1");
-        }
-        if (swiftBrightness01.HasValue)
-        {
-            string sStr = Math.Clamp(swiftBrightness01.Value, 0.0, 1.0).ToString("F3", CultureInfo.InvariantCulture);
-            parts.Add($"curl -sS --connect-timeout 0.4 --max-time 0.9 'http://127.0.0.1:55777/set?name={sName}&brightness={sStr}' >/dev/null 2>&1 || true");
-        }
-        if (!string.IsNullOrWhiteSpace(osdText) && retinaNits.HasValue)
-        {
-            double pct = Math.Clamp(retinaNits.Value / Math.Max(1.0, cfg.Displays.Retina.MaxNits), 0.0, 1.0);
-            string pStr = pct.ToString("F3", CultureInfo.InvariantCulture);
-            string txt = Uri.EscapeDataString(osdText);
-            parts.Add($"curl -sS --connect-timeout 0.4 --max-time 0.7 'http://127.0.0.1:55777/perform?name={rName}&osd={pStr}&specifier=brightness,text={txt}' >/dev/null 2>&1 || true");
+            var parts = new List<string>();
+            if (retinaNits.HasValue)
+            {
+                string nStr = PeerShellCommand.Number(retinaNits.Value, "F1");
+                parts.Add(PeerShellCommand.BetterDisplayCurl("set", rName, "brightnessNits=" + nStr, "0.9") + " >/dev/null 2>&1");
+            }
+            if (swiftBrightness01.HasValue)
+            {
+                string sStr = PeerShellCommand.Number(Math.Clamp(swiftBrightness01.Value, 0.0, 1.0), "F3");
+                parts.Add(PeerShellCommand.BetterDisplayCurl("set", sName, "brightness=" + sStr, "0.9") + " >/dev/null 2>&1 || true");
+            }
+            if (!string.IsNullOrWhiteSpace(osdText) && retinaNits.HasValue)
+            {
+                double pct = Math.Clamp(retinaNits.Value / Math.Max(1.0, cfg.Displays.Retina.MaxNits), 0.0, 1.0);
+                string pStr = PeerShellCommand.Number(pct, "F3");
+                string txt = Uri.EscapeDataString(osdText);
+                parts.Add(PeerShellCommand.BetterDisplayCurl("perform", rName, $"osd={pStr}&specifier=brightness,text={txt}", "0.7") + " >/dev/null 2>&1 || true");
+            }
+            parts.Add("echo OK");
+            return string.Join("; ", parts);
         }
 
-        if (parts.Count == 0) return (true, 0, "no-op");
-        parts.Add("echo OK");
-
-        var (ok, stdout, err) = await ExecPeerAsync(string.Join("; ", parts), timeoutSec: 4, httpTimeoutMs: 2800, ct);
+        var (ok, stdout, err) = await ExecPeerAsync(BuildCommand, timeoutSec: 4, httpTimeoutMs: 2800, ct);
         sw.Stop();
         bool success = ok && stdout.Contains("OK");
         if (success) ClearOfflineCooldown();
@@ -346,11 +356,11 @@ public sealed class PeerMacBridge
         if (!loadStatus.Valid) return (false, $"local config unreadable, not pushed ({loadStatus.Error})");
         string peerLabel = PeerName;
         string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(configJson));
-        string cmd =
+        string BuildCommand() =>
             "mkdir -p ~/.config/desk-brightness && " +
-            $"printf '%s' '{b64}' | /usr/bin/base64 -d > ~/.config/desk-brightness/config.json.tmp && " +
+            $"printf '%s' {PeerShellCommand.Arg(b64)} | /usr/bin/base64 -d > ~/.config/desk-brightness/config.json.tmp && " +
             "mv ~/.config/desk-brightness/config.json.tmp ~/.config/desk-brightness/config.json && echo SYNCED";
-        var (ok, stdout, err) = await ExecPeerAsync(cmd, timeoutSec: 6, httpTimeoutMs: 5200, ct);
+        var (ok, stdout, err) = await ExecPeerAsync(BuildCommand, timeoutSec: 6, httpTimeoutMs: 5200, ct);
         bool success = ok && stdout.Contains("SYNCED");
         if (success) ClearOfflineCooldown();
         return (success, success ? $"config pushed to {peerLabel}" : err);
@@ -362,20 +372,27 @@ public sealed class PeerMacBridge
         string cleanMode = (mode ?? "split").Trim().ToLowerInvariant();
         if (!ValidPatchModes.Contains(cleanMode)) cleanMode = "split";
 
-        // Sanitize subtitle strictly for safe Lua fallback
-        string safeSub = new string((subtitle ?? "").Where(c => char.IsLetterOrDigit(c) || c is ' ' or '.' or '-' or ':' or '·' or '%' or '/' or '(' or ')').ToArray());
+        // Subtitle is reduced to a short run of harmless characters, then quoted for Lua and for bash.
+        string safeSub = new string((subtitle ?? "").Where(c => char.IsLetterOrDigit(c) || c is ' ' or '.' or '-' or ':' or '·' or '%' or '/' or '(' or ')').Take(120).ToArray());
         // Prefer running DeskLux.app native patch overlay; fall back to Hammerspoon canvas if DeskLux.app is not running
-        string cmd =
-            $"if pgrep -x DeskLux >/dev/null 2>&1 && [ -x /Applications/DeskLux.app/Contents/MacOS/DeskLux ]; then " +
-            $"/Applications/DeskLux.app/Contents/MacOS/DeskLux patch {cleanMode} >/dev/null 2>&1 && echo OK; " +
-            $"elif [ -x /opt/homebrew/bin/hs ]; then " +
-            $"/opt/homebrew/bin/hs -c \"deskLuxSetPatch('{cleanMode}', '{safeSub}')\" >/dev/null 2>&1 && echo OK; fi";
-        var (ok, stdout, _) = await ExecPeerAsync(cmd, timeoutSec: 3, httpTimeoutMs: 2600, ct);
+        string BuildCommand() =>
+            $"if pgrep -x DeskLux >/dev/null 2>&1 && [ -x {PeerShellCommand.Arg(PeerShellCommand.DeskLuxAppBin)} ]; then " +
+            $"{PeerShellCommand.DeskLuxApp("patch", cleanMode)} >/dev/null 2>&1 && echo OK; " +
+            "elif [ -x /opt/homebrew/bin/hs ]; then " +
+            PeerShellCommand.Join("/opt/homebrew/bin/hs", "-c",
+                $"deskLuxSetPatch({PeerShellCommand.LuaString(cleanMode)}, {PeerShellCommand.LuaString(safeSub)})") +
+            " >/dev/null 2>&1 && echo OK; fi";
+        var (ok, stdout, _) = await ExecPeerAsync(BuildCommand, timeoutSec: 3, httpTimeoutMs: 2600, ct);
         return ok && stdout.Contains("OK");
     }
 
+    /// <summary>
+    /// Sends one bash command to the peer's mesh /v1/exec. Commands are always produced by a
+    /// builder that uses <see cref="PeerShellCommand"/>; a builder that rejects a value
+    /// (non-finite number, control character) fails the call without contacting the peer.
+    /// </summary>
     private async Task<(bool Ok, string Stdout, string Error)> ExecPeerAsync(
-        string command,
+        Func<string> buildCommand,
         int timeoutSec,
         int httpTimeoutMs,
         CancellationToken ct)
@@ -383,6 +400,17 @@ public sealed class PeerMacBridge
         var (peerLabel, baseUrl, token, trustedOrigin) = SnapshotCredentials();
         if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(token))
             return (false, "", NotConfiguredDetail);
+
+        string command;
+        try
+        {
+            command = buildCommand();
+            PeerShellCommand.Validate(command);
+        }
+        catch (ArgumentException ex)
+        {
+            return (false, "", $"invalid peer command: {ex.Message}");
+        }
 
         try
         {

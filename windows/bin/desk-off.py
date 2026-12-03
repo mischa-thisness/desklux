@@ -19,6 +19,8 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
+import shlex
 import socket
 import ssl
 import subprocess
@@ -67,6 +69,25 @@ MAC_DESK_OFF = (
 MAC_DESK_OFF_FLAGS = "--no-legion --no-mute --delay 250 --json"
 MAC_DESK_OFF_BASE = f"{MAC_DESK_OFF} {MAC_DESK_OFF_FLAGS}"
 MAC_DESK_WAKE_FLAGS = "--wake --no-legion --json"
+
+# ── Peer command construction ────────────────────────────────────────────────────
+# The mesh /v1/exec endpoint runs any bash string for whoever holds the mesh token, so the
+# command line is built in one place: every argument must look like a flag or a number and is
+# shell-quoted (shlex.quote), and the finished command may not contain control characters.
+# Interim hardening until peers talk to each other's DeskLux API (see SECURITY.md).
+_MAC_ARG_RE = re.compile(r"^(--[a-z][a-z0-9-]*|[0-9]+)$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def mac_desk_off_command(args: list[str]) -> str:
+    """bash command line that runs the Mac's desk-off with args; raises ValueError on a bad arg."""
+    for arg in args:
+        if not isinstance(arg, str) or not _MAC_ARG_RE.match(arg):
+            raise ValueError(f"invalid desk-off argument for the macOS peer: {arg!r}")
+    cmd = " ".join([MAC_DESK_OFF, *(shlex.quote(a) for a in args)])
+    if _CONTROL_RE.search(cmd):
+        raise ValueError("control characters are not allowed in peer commands")
+    return cmd
 
 
 def log(msg: str) -> None:
@@ -339,15 +360,15 @@ def _exec_on_mac(cmd: str, timeout: float = 3.5) -> dict[str, Any]:
 
 
 def sleep_mac_displays(dry_run: bool = False, timeout: float = 3.5, keep_awake: bool = False) -> dict[str, Any]:
-    cmd = MAC_DESK_OFF_BASE + (" --keep-awake" if keep_awake else "") + (" --dry-run" if dry_run else "")
-    res = _exec_on_mac(cmd, timeout=timeout)
+    args = shlex.split(MAC_DESK_OFF_FLAGS) + (["--keep-awake"] if keep_awake else []) + (["--dry-run"] if dry_run else [])
+    res = _exec_on_mac(mac_desk_off_command(args), timeout=timeout)
     res["dry_run"] = dry_run
     res["keep_awake"] = keep_awake
     return res
 
 
 def wake_mac_displays(timeout: float = 3.5) -> dict[str, Any]:
-    return _exec_on_mac(f"{MAC_DESK_OFF} {MAC_DESK_WAKE_FLAGS}", timeout=timeout)
+    return _exec_on_mac(mac_desk_off_command(shlex.split(MAC_DESK_WAKE_FLAGS)), timeout=timeout)
 
 
 def sleep_legion_displays(

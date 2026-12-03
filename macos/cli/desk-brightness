@@ -10,6 +10,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -34,9 +35,25 @@ PEER_WIN_EXE = r"%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe"
 PEER_WIN_EXE_LEGACY = r"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"
 
 
-def peer_win_command(args_str: str) -> str:
+# The mesh /v1/exec endpoint runs any cmd.exe string for whoever holds the mesh token. cmd.exe
+# has no reliable quoting (%VAR% expands even inside quotes), so every argument placed into the
+# command line must match this allowlist and anything else is refused, never escaped.
+# Interim hardening until peers talk to each other's DeskLux API (see SECURITY.md).
+CMD_ARG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def cmd_args(args: list[str]) -> str:
+    """Join arguments for a cmd.exe command line; raises ValueError on anything outside the allowlist."""
+    for arg in args:
+        if not isinstance(arg, str) or not CMD_ARG_RE.match(arg):
+            raise ValueError(f"invalid argument for the Windows peer: {arg!r}")
+    return " ".join(args)
+
+
+def peer_win_command(args: list[str]) -> str:
     exe, legacy = PEER_WIN_EXE, PEER_WIN_EXE_LEGACY
-    return f'if exist "{exe}" ("{exe}" {args_str}) else ("{legacy}" {args_str})'
+    joined = cmd_args(args)
+    return f'if exist "{exe}" ("{exe}" {joined}) else ("{legacy}" {joined})'
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "version": 1,
@@ -520,7 +537,7 @@ def check_peer_online(peer_name: str, peer_url: str) -> bool | None:
     return None
 
 
-def call_peer(cfg: dict[str, Any], args_str: str, timeout: float = 2.6) -> dict[str, Any]:
+def call_peer(cfg: dict[str, Any], args: list[str], timeout: float = 2.6) -> dict[str, Any]:
     t0 = time.monotonic()
     peer_name, peer_url = resolve_windows_peer(cfg)
     if not peer_url:
@@ -535,7 +552,11 @@ def call_peer(cfg: dict[str, Any], args_str: str, timeout: float = 2.6) -> dict[
     except Exception as exc:
         return {"ok": False, "peer": peer_name, "error": f"mesh config error: {exc}"}
 
-    payload = json.dumps({"command": peer_win_command(args_str), "shell": "cmd", "timeout": 5}).encode("utf-8")
+    try:
+        command = peer_win_command(args)
+    except ValueError as exc:
+        return {"ok": False, "peer": peer_name, "error": str(exc)}
+    payload = json.dumps({"command": command, "shell": "cmd", "timeout": 5}).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -636,7 +657,7 @@ def main() -> int:
     if cmd == "status":
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             f_mac = pool.submit(get_mac_state, cfg)
-            f_leg = pool.submit(call_peer, cfg, "status --local --json") if not local_only else None
+            f_leg = pool.submit(call_peer, cfg, ["status", "--local", "--json"]) if not local_only else None
             mac = f_mac.result()
             leg = f_leg.result() if f_leg else {"skipped": True, "peer": peer_host}
         report = {"localHost": local_host, "peerHost": peer_host, "targetNits": cfg.get("targetNits"), "mac": mac, "peer": leg}
@@ -706,9 +727,9 @@ def main() -> int:
 
     t0 = time.monotonic()
     clean_disp = only_display.lower() if only_display and only_display.lower() in ("swift", "legion", "retina") else None
-    leg_cmd = f"set {int(round(target))} --local --json"
+    leg_cmd = ["set", str(int(round(target))), "--local", "--json"]
     if clean_disp:
-        leg_cmd += f" --display {clean_disp}"
+        leg_cmd += ["--display", clean_disp]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f_mac = pool.submit(apply_mac, cfg, target, clean_disp, show_osd)

@@ -22,6 +22,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -72,9 +73,25 @@ WIN_DISPLAY_OFF_EXE = r"%LOCALAPPDATA%\Programs\DeskLux\display-off.exe"
 WIN_DISPLAY_OFF_EXE_LEGACY = r"%USERPROFILE%\.local\bin\display-off.exe"
 
 
-def win_display_off_cmd(args: str) -> str:
+# The mesh /v1/exec endpoint runs any cmd.exe string for whoever holds the mesh token. cmd.exe
+# has no reliable quoting (%VAR% expands even inside quotes), so every argument placed into the
+# command line must match this allowlist and anything else is refused, never escaped.
+# Interim hardening until peers talk to each other's DeskLux API (see SECURITY.md).
+CMD_ARG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def cmd_args(args: list[str]) -> str:
+    """Join arguments for a cmd.exe command line; raises ValueError on anything outside the allowlist."""
+    for arg in args:
+        if not isinstance(arg, str) or not CMD_ARG_RE.match(arg):
+            raise ValueError(f"invalid argument for the Windows peer: {arg!r}")
+    return " ".join(args)
+
+
+def win_display_off_cmd(args: list[str]) -> str:
     exe, legacy = WIN_DISPLAY_OFF_EXE, WIN_DISPLAY_OFF_EXE_LEGACY
-    return f'if exist "{exe}" ("{exe}" {args}) else ("{legacy}" {args})'
+    joined = cmd_args(args)
+    return f'if exist "{exe}" ("{exe}" {joined}) else ("{legacy}" {joined})'
 
 
 def log(msg: str) -> None:
@@ -429,10 +446,10 @@ def sleep_peer_displays(dry_run: bool = False, timeout: float = 2.5, keep_awake:
             "duration_ms": int((time.monotonic() - t0) * 1000),
         }
 
-    win_args = "--now" + (" --keep-awake" if keep_awake else "")
+    win_args = ["--now"] + (["--keep-awake"] if keep_awake else [])
     cmd = win_display_off_cmd(win_args)
     if dry_run:
-        cmd_dry = win_display_off_cmd(win_args + " --dry-run")
+        cmd_dry = win_display_off_cmd(win_args + ["--dry-run"])
         try:
             token = read_mesh_token(peer_url.rstrip("/") + "/v1/exec")
             url = peer_url.rstrip("/") + "/v1/exec"
@@ -532,7 +549,7 @@ def wake_peer_displays(timeout: float = 2.5) -> dict[str, Any]:
         token = read_mesh_token(peer_url.rstrip("/") + "/v1/exec")
         url = peer_url.rstrip("/") + "/v1/exec"
         payload = json.dumps(
-            {"command": win_display_off_cmd("--wake"), "shell": "cmd", "timeout": 5}
+            {"command": win_display_off_cmd(["--wake"]), "shell": "cmd", "timeout": 5}
         ).encode("utf-8")
         req = urllib.request.Request(
             url,

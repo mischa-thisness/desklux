@@ -1,0 +1,22 @@
+{
+  "description": "Quoting and validation rules for values placed into peer-mesh /v1/exec command strings (interim, until peers use the DeskLux REST API). bash: how one word is quoted for the macOS peer (shlex.quote rules); asserted by tests/test_peer_commands.py against windows/bin/desk-off.py and by windows/DeskLuxWin.Tests against PeerShellCommand.Arg. cmd: words the Windows peer accepts inside a cmd.exe command line; cmd.exe has no reliable quoting (%VAR% expands even inside quotes), so anything outside the allowlist is rejected, never escaped. Asserted against macos/cli/desk-off and macos/cli/desk-brightness; DisplayBridges.swift applies the same allowlist.",
+  "bash": [
+    {"input": "", "quoted": "''"},
+    {"input": "--json", "quoted": "--json"},
+    {"input": "240", "quoted": "240"},
+    {"input": "-0.125", "quoted": "-0.125"},
+    {"input": "Retina", "quoted": "Retina"},
+    {"input": "/Applications/DeskLux.app/Contents/MacOS/DeskLux", "quoted": "/Applications/DeskLux.app/Contents/MacOS/DeskLux"},
+    {"input": "Studio Display", "quoted": "'Studio Display'"},
+    {"input": "it's", "quoted": "'it'\"'\"'s'"},
+    {"input": "$(touch /tmp/x)", "quoted": "'$(touch /tmp/x)'"},
+    {"input": "`id`", "quoted": "'`id`'"},
+    {"input": "a;b|c&d", "quoted": "'a;b|c&d'"},
+    {"input": "x\\y \"z\"", "quoted": "'x\\y \"z\"'"},
+    {"input": "http://127.0.0.1:55777/get?name=Retina&brightness", "quoted": "'http://127.0.0.1:55777/get?name=Retina&brightness'"},
+    {"input": "deskLuxSetPatch('split', '')", "quoted": "'deskLuxSetPatch('\"'\"'split'\"'\"', '\"'\"''\"'\"')'"}
+  ],
+  "bash_rejected": ["a\nb", "a\rb", "a\u0000b", "tab\there", "del\u007f"],
+  "cmd_allowed": ["--now", "--keep-awake", "--dry-run", "--wake", "status", "--local", "--json", "set", "240", "--display", "swift", "--raw", "patch", "split", "calibrate-ui"],
+  "cmd_rejected": ["", "two words", "&calc", "a|b", "a>b", "a<b", "%PATH%", "x)", "(x", "\"q\"", "a^b", "!v!", "a;b", "a,b", "a\nb", "a\u0000b", "--display swift"]
+}

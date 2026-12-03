@@ -371,6 +371,45 @@ enum MeshTokenGuard {
     }
 }
 
+/// The only place that builds values for the cmd.exe / PowerShell command lines sent to the Windows
+/// peer's mesh /v1/exec endpoint, which runs any shell string for whoever holds the mesh token.
+/// cmd.exe has no reliable quoting (%VAR% expands even inside quotes), so cmd arguments must match a
+/// strict allowlist and anything else is refused, never escaped; PowerShell values are single-quoted.
+/// Mirrors PeerShellCommand.cs and the desk-off / desk-brightness scripts
+/// (spec/contracts/peer-shell-quoting.json). Interim hardening until peers talk to each other's
+/// DeskLux API instead (see SECURITY.md).
+enum PeerShellCommand {
+    private static let cmdAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    )
+
+    /// Space-joined cmd.exe arguments, or nil when any argument is empty or outside the allowlist.
+    static func cmdArgs(_ args: [String]) -> String? {
+        for arg in args {
+            guard !arg.isEmpty, arg.unicodeScalars.allSatisfy({ cmdAllowed.contains($0) }) else { return nil }
+        }
+        return args.joined(separator: " ")
+    }
+
+    /// PowerShell single-quoted string literal; PowerShell also treats the typographic single quotes as quotes.
+    static func powerShellQuote(_ value: String) -> String {
+        var out = "'"
+        for ch in value {
+            if ch == "'" || ch == "\u{2018}" || ch == "\u{2019}" || ch == "\u{201A}" || ch == "\u{201B}" {
+                out.append(ch)
+            }
+            out.append(ch)
+        }
+        out.append("'")
+        return out
+    }
+
+    /// Last check before a command leaves the process: non-empty, one line, no control characters.
+    static func isAcceptable(_ command: String) -> Bool {
+        !command.isEmpty && !command.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+}
+
 /// Peer requests never follow redirects, so an authenticated request cannot be bounced to another host.
 final class PeerNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
@@ -395,9 +434,11 @@ final class PeerLegionBridge: Sendable {
     private static let legionExe = #"%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe"#
     private static let legionExeLegacy = #"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"#
 
-    /// cmd.exe command line that runs DeskLuxWin.exe with `args` from whichever location exists.
-    static func legionCommand(_ args: String) -> String {
-        "if exist \"\(legionExe)\" (\"\(legionExe)\" \(args)) else (\"\(legionExeLegacy)\" \(args))"
+    /// cmd.exe command line that runs DeskLuxWin.exe with `args` from whichever location exists,
+    /// or nil when an argument is outside PeerShellCommand's cmd allowlist.
+    static func legionCommand(_ args: [String]) -> String? {
+        guard let joined = PeerShellCommand.cmdArgs(args) else { return nil }
+        return "if exist \"\(legionExe)\" (\"\(legionExe)\" \(joined)) else (\"\(legionExeLegacy)\" \(joined))"
     }
     private static let validDisplays: Set<String> = ["swift", "retina", "legion"]
     private static let validPatchModes: Set<String> = ["split", "white", "gray", "ui", "off"]
@@ -507,7 +548,7 @@ final class PeerLegionBridge: Sendable {
             return .offline("Offline (cooldown)")
         }
         let t0 = Date()
-        let res = await execOnLegion(command: Self.legionCommand("status --local --json"), shell: "cmd", timeoutSec: 5)
+        let res = await execLegionCli(["status", "--local", "--json"], timeoutSec: 5)
         let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
 
         guard res.ok else {
@@ -547,11 +588,11 @@ final class PeerLegionBridge: Sendable {
         }
         let t0 = Date()
         let intNits = Int(nits.rounded())
-        var setArgs = "set \(intNits) --local --json"
+        var setArgs = ["set", String(intNits), "--local", "--json"]
         if let disp = Self.sanitizeDisplay(onlyDisplay) {
-            setArgs += " --display \(disp)"
+            setArgs += ["--display", disp]
         }
-        let res = await execOnLegion(command: Self.legionCommand(setArgs), shell: "cmd", timeoutSec: 5)
+        let res = await execLegionCli(setArgs, timeoutSec: 5)
         let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
         if res.ok {
             clearOfflineCooldown()
@@ -568,9 +609,8 @@ final class PeerLegionBridge: Sendable {
     ) async -> (ok: Bool, latencyMs: Int, detail: String) {
         let clamped = min(max(wmiPercent, 0), 100)
         let t0 = Date()
-        let rawRes = await execOnLegion(
-            command: Self.legionCommand("set \(clamped) --display legion --raw --local --json"),
-            shell: "cmd",
+        let rawRes = await execLegionCli(
+            ["set", String(clamped), "--display", "legion", "--raw", "--local", "--json"],
             timeoutSec: 5
         )
         let rawMs = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
@@ -605,9 +645,8 @@ final class PeerLegionBridge: Sendable {
         }
         let label = isHdr ? "\(clampedVal) nits" : "\(clampedVal)%"
         let t0 = Date()
-        let rawRes = await execOnLegion(
-            command: Self.legionCommand("set \(clampedVal) --display swift --raw --local --json"),
-            shell: "cmd",
+        let rawRes = await execLegionCli(
+            ["set", String(clampedVal), "--display", "swift", "--raw", "--local", "--json"],
             timeoutSec: 5
         )
         let rawMs = max(1, Int(Date().timeIntervalSince(t0) * 1000.0))
@@ -636,7 +675,7 @@ final class PeerLegionBridge: Sendable {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null; \
         $tmp = Join-Path $dir ('config.json.' + $PID + '.tmp'); \
         $dst = Join-Path $dir 'config.json'; \
-        [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String('\(b64)')); \
+        [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(\(PeerShellCommand.powerShellQuote(b64)))); \
         Move-Item -Force $tmp $dst; \
         Write-Output 'SYNCED'
         """
@@ -647,14 +686,14 @@ final class PeerLegionBridge: Sendable {
     }
 
     func toggleLegionCalibrationUI() async -> (ok: Bool, detail: String) {
-        let res = await execOnLegion(command: Self.legionCommand("calibrate-ui"), shell: "cmd", timeoutSec: 5)
+        let res = await execLegionCli(["calibrate-ui"], timeoutSec: 5)
         return (res.ok, res.ok ? "Peer calibration patches toggled" : res.error)
     }
 
     func setLegionCalibrationOverlay(mode: String) async -> (ok: Bool, detail: String) {
         let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let safeMode = Self.validPatchModes.contains(clean) ? clean : "split"
-        let res = await execOnLegion(command: Self.legionCommand("patch \(safeMode)"), shell: "cmd", timeoutSec: 4)
+        let res = await execLegionCli(["patch", safeMode], timeoutSec: 4)
         return (res.ok, res.ok ? "Peer patch → \(safeMode)" : res.error)
     }
 
@@ -662,11 +701,22 @@ final class PeerLegionBridge: Sendable {
         lock.withLock { (peerName, peerURL, bearerToken, trustedOrigin) }
     }
 
+    /// Runs DeskLuxWin.exe on the peer with allowlisted arguments (see PeerShellCommand).
+    private func execLegionCli(_ args: [String], timeoutSec: Int) async -> (ok: Bool, stdout: String, error: String) {
+        guard let command = Self.legionCommand(args) else {
+            return (false, "", "invalid peer command argument")
+        }
+        return await execOnLegion(command: command, shell: "cmd", timeoutSec: timeoutSec)
+    }
+
     private func execOnLegion(
         command: String,
         shell: String,
         timeoutSec: Int
     ) async -> (ok: Bool, stdout: String, error: String) {
+        guard PeerShellCommand.isAcceptable(command) else {
+            return (false, "", "invalid peer command")
+        }
         let (_, base, token, trusted) = snapshotCredentials()
 
         guard let base, let token, let url = URL(string: "\(base)/v1/exec") else {

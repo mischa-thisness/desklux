@@ -69,7 +69,7 @@ def test_mac_display_off_kbd_outside_a_bundle_never_uses_the_checkout(mac_desk_o
 
 @pytest.mark.parametrize("args", ["status --local --json", "set 240 --display legion --raw --local --json"])
 def test_mac_cli_runs_installed_windows_peer_exe_first(mac_desk_brightness, args):
-    first, args1, legacy, args2 = _cmd_if_exist(mac_desk_brightness.peer_win_command(args))
+    first, args1, legacy, args2 = _cmd_if_exist(mac_desk_brightness.peer_win_command(args.split()))
     assert first == WIN_INSTALL_DIR + r"\DeskLuxWin.exe"
     assert legacy.endswith(r"\publish\DeskLuxWin.exe")
     assert args1 == args2 == args
@@ -77,7 +77,7 @@ def test_mac_cli_runs_installed_windows_peer_exe_first(mac_desk_brightness, args
 
 @pytest.mark.parametrize("args", ["--now", "--now --keep-awake --dry-run", "--wake"])
 def test_mac_desk_off_runs_installed_windows_display_off_first(mac_desk_off, args):
-    first, args1, legacy, args2 = _cmd_if_exist(mac_desk_off.win_display_off_cmd(args))
+    first, args1, legacy, args2 = _cmd_if_exist(mac_desk_off.win_display_off_cmd(args.split()))
     assert first == WIN_INSTALL_DIR + r"\display-off.exe"
     assert legacy == r"%USERPROFILE%\.local\bin\display-off.exe"
     assert args1 == args2 == args
