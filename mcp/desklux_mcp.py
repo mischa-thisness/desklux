@@ -1172,6 +1172,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def local_opener(url: str) -> urllib.request.OpenerDirector:
+    """Opener that never follows redirects and, for a loopback URL, never uses a proxy.
+
+    urllib's default opener applies HTTP_PROXY / the system proxy unless the host is listed in
+    no_proxy, and 127.0.0.1 is not exempt on every platform: loopback control traffic (and the
+    API token in the stdio proxy's Authorization header) would go to the proxy in clear text.
+    """
+    handlers: List[Any] = [_NoRedirect()]
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        host = None
+    if _is_loopback_host(host):
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
+
+
 def effective_max_nits(cfg: Dict[str, Any]) -> float:
     if cfg.get("lockToSwiftMax"):
         return float(cfg.get("displays", {}).get("swift", {}).get("maxSdrNits", 265))
@@ -1451,7 +1468,8 @@ def _bd_http(path: str, timeout: float = 0.8) -> Tuple[bool, str]:
     if _no_hardware() or host_os_key() != "macos":
         return False, "not_macos"
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:55777/{path}", timeout=timeout) as resp:
+        url = f"http://127.0.0.1:55777/{path}"
+        with local_opener(url).open(url, timeout=timeout) as resp:
             txt = resp.read().decode("utf-8", errors="replace").strip()
             if "Failed." in txt:
                 return False, txt
@@ -3328,7 +3346,7 @@ def verify_live_server(base_url: str, token: str, timeout: float = 3.0) -> str:
     """
     nonce = secrets.token_hex(16)
     url = f"{base_url.rstrip('/')}/{SERVER_PROOF_ROUTE}?nonce={nonce}"
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = local_opener(url)
     try:
         with opener.open(urllib.request.Request(url, headers={"Accept": "application/json"}), timeout=timeout) as resp:
             data = json.loads(resp.read(65536).decode("utf-8"))
@@ -3700,7 +3718,7 @@ def proxy_to_live_http(raw_line: str, base_url: str, token: str) -> Optional[Tup
     )
     try:
         # Never follow a redirect: it would replay the Authorization header to another URL.
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=8.0) as resp:
+        with local_opener(req.full_url).open(req, timeout=8.0) as resp:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")

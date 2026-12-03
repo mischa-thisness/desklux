@@ -454,9 +454,13 @@ def nits_to_swift_01(cfg: dict[str, Any], nits: float) -> float:
     return round(max(0.0, min(1.0, pct / 100.0)), 3)
 
 
+# BetterDisplay listens on loopback: never route it through HTTP_PROXY or the system proxy.
+_BD_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def bd_http(path: str, timeout: float = 1.0) -> tuple[bool, str]:
     try:
-        with urllib.request.urlopen(f"{BD_HTTP}/{path}", timeout=timeout) as resp:
+        with _BD_OPENER.open(f"{BD_HTTP}/{path}", timeout=timeout) as resp:
             txt = resp.read().decode("utf-8", errors="replace").strip()
             if "Failed." in txt:
                 return False, txt
