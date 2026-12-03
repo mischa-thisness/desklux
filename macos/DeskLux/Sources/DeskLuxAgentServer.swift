@@ -84,7 +84,15 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private(set) var port: UInt16 = 18432
+    // SSE client sockets. The list is guarded by stateLock, but every send to and every close of an
+    // SSE socket runs on sseQueue, and a socket is closed only by the sseQueue block that takes it out
+    // of the list. So each fd has one owner and is closed exactly once, never after its number may
+    // have been reused. One timer pings all clients instead of a sleeping thread per client.
     private var sseClients: [Int32] = []
+    private let sseQueue = DispatchQueue(label: "us.thisness.desklux.agent.sse", qos: .utility)
+    private var sseKeepAlive: DispatchSourceTimer?
+    static let maxSseClients = 16
+    static let sseKeepAliveSeconds = 20
     private var lastSseFingerprint: String = ""
     private let authThrottle = AuthThrottle()
     static let minRemoteTokenLength = 32
@@ -122,7 +130,15 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return
         }
         running = true
+        let timer = DispatchSource.makeTimerSource(queue: sseQueue)
+        timer.schedule(deadline: .now() + .seconds(Self.sseKeepAliveSeconds),
+                       repeating: .seconds(Self.sseKeepAliveSeconds), leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.sendToSseClients(Data(": ping\n\n".utf8))
+        }
+        sseKeepAlive = timer
         stateLock.unlock()
+        timer.resume()
 
         // First start: create the API token that every caller (loopback included) must send.
         DeskLuxConfig.ensureApiToken()
@@ -137,17 +153,18 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         running = false
         let lfd = listenFD
         listenFD = -1
-        let clients = sseClients
-        sseClients.removeAll()
+        let timer = sseKeepAlive
+        sseKeepAlive = nil
         stateLock.unlock()
 
+        timer?.cancel()
         if lfd >= 0 {
             Darwin.shutdown(lfd, SHUT_RDWR)
             Darwin.close(lfd)
         }
-        for cfd in clients {
-            Darwin.shutdown(cfd, SHUT_RDWR)
-            Darwin.close(cfd)
+        // SSE sockets are closed on sseQueue, their only owner.
+        sseQueue.async {
+            self.dropSseClients(self.stateLock.withLock { self.sseClients })
         }
     }
 
@@ -376,18 +393,57 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private func broadcastSseEvent(_ eventName: String, jsonData: String) {
         let cleaned = jsonData.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
         let frame = Data("event: \(eventName)\ndata: \(cleaned)\n\n".utf8)
-        let fds = stateLock.withLock { sseClients }
-        var dead: [Int32] = []
-        for fd in fds {
-            if !sendAll(fd, frame) {
-                dead.append(fd)
-            }
+        // Off the caller's thread (often the main thread): a slow reader must not stall the UI.
+        sseQueue.async { [weak self] in
+            self?.sendToSseClients(frame)
         }
-        if !dead.isEmpty {
-            stateLock.withLock {
-                sseClients.removeAll { dead.contains($0) }
+    }
+
+    /// Runs on sseQueue. Sends one frame to every SSE client and drops the ones that fail.
+    private func sendToSseClients(_ frame: Data) {
+        dispatchPrecondition(condition: .onQueue(sseQueue))
+        let fds = stateLock.withLock { sseClients }
+        dropSseClients(fds.filter { !sendAll($0, frame) })
+    }
+
+    /// Runs on sseQueue, the only place that closes an SSE socket: removes those of `fds` that are
+    /// still listed and closes exactly those, so a socket is never closed twice.
+    private func dropSseClients(_ fds: [Int32]) {
+        dispatchPrecondition(condition: .onQueue(sseQueue))
+        guard !fds.isEmpty else { return }
+        let owned = stateLock.withLock { () -> [Int32] in
+            let listed = fds.filter { sseClients.contains($0) }
+            sseClients.removeAll { listed.contains($0) }
+            return listed
+        }
+        for fd in owned {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+
+    /// Hands an accepted SSE socket to sseQueue, which from now on owns it. Registration and the
+    /// response head are sent in one sseQueue block, so no broadcast frame can precede the head.
+    private func registerSseClient(_ fd: Int32, handshake: Data) {
+        // A stalled reader must not hold up the other clients for long.
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        sseQueue.async {
+            let accepted = self.stateLock.withLock { () -> Bool in
+                guard self.running, self.sseClients.count < Self.maxSseClients else { return false }
+                self.sseClients.append(fd)
+                return true
             }
-            for fd in dead { Darwin.close(fd) }
+            guard accepted else {
+                // Never listed, so this block is the socket's only owner.
+                self.sendHTTP(fd, status: 503, contentType: "application/json",
+                              body: Data("{\"ok\":false,\"error\":\"too_many_sse_clients\"}".utf8))
+                Darwin.close(fd)
+                return
+            }
+            if !self.sendAll(fd, handshake) {
+                self.dropSseClients([fd])
+            }
         }
     }
 
@@ -543,22 +599,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                          body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8))
                 return
             }
-            let currentCount = stateLock.withLock { sseClients.count }
-            guard currentCount < 16 else {
-                sendHTTP(fd, status: 503, contentType: "application/json",
-                         body: Data("{\"ok\":false,\"error\":\"too_many_sse_clients\"}".utf8))
-                return
-            }
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
-            guard sendAll(fd, Data(hdr.utf8)) else { return }
             let initFrame = "event: status\ndata: \(buildSseStatusJSON())\n\n"
-            guard sendAll(fd, Data(initFrame.utf8)) else { return }
-
+            // From here sseQueue owns the socket (it checks the client cap and closes it when done).
             keepOpenForSSE = true
-            stateLock.withLock { sseClients.append(fd) }
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                self?.keepSseAlive(fd)
-            }
+            registerSseClient(fd, handshake: Data((hdr + initFrame).utf8))
             return
         }
 
@@ -567,19 +612,6 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
         sendHTTP(fd, status: resp.status, contentType: resp.contentType, body: resp.body,
                  extraHeaders: resp.extraHeaders, headOnly: method == "HEAD")
-    }
-
-    private func keepSseAlive(_ fd: Int32) {
-        let ping = Data(": ping\n\n".utf8)
-        while stateLock.withLock({ running && sseClients.contains(fd) }) {
-            Thread.sleep(forTimeInterval: 20.0)
-            guard stateLock.withLock({ running && sseClients.contains(fd) }) else { break }
-            if !sendAll(fd, ping) {
-                break
-            }
-        }
-        stateLock.withLock { sseClients.removeAll { $0 == fd } }
-        Darwin.close(fd)
     }
 
     private func runAsyncBlocking<T: Sendable>(_ work: @escaping @Sendable () async -> T) -> T {
