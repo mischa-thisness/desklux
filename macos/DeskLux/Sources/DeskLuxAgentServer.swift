@@ -1168,6 +1168,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         let rawTarget = (Self.strArg(args, "target") ?? "all").lowercased()
         var includePeer = Self.boolArg(args, "include_peer") ?? true
         let force = Self.boolArg(args, "force") ?? false
+        let showOsd = Self.boolArg(args, "show_osd") ?? false
         if rawTarget == "local" { includePeer = false }
         let onlyDisplay: String? = (rawTarget == "all" || rawTarget == "local") ? nil : normalizeTarget(rawTarget)
 
@@ -1183,6 +1184,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             let target = cfg.clampTargetNits(cfg.retinaNitsToTargetNits(rn))
             let res = await coordinator.applyTargetNits(target, config: &cfg, includePeer: includePeer)
             notifyMutated()
+            if showOsd { DeskLuxCLI.postOsd(res: res, maxNits: cfg.effectiveMaxNits, title: "Matched to Mac XDR") }
             return (true, ["ok": true, "action": "match_all", "target_nits": res.targetNits, "swift_owner": res.swiftOwner, "total_ms": res.totalMs])
         }
 
@@ -1193,6 +1195,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             if let err = checkNitsSafety(nits, cfg: cfg, force: force) { return (false, err) }
             let res = await coordinator.applyTargetNits(nits, config: &cfg, includePeer: includePeer, onlyDisplay: onlyDisplay, saveConfig: onlyDisplay == nil)
             notifyMutated()
+            if showOsd { DeskLuxCLI.postOsd(res: res, maxNits: cfg.effectiveMaxNits) }
             return (true, ["ok": true, "action": "set_nits", "target_nits": res.targetNits, "retina_nits": res.retinaTargetNits, "swift_owner": res.swiftOwner, "total_ms": res.totalMs])
         }
 
@@ -1218,6 +1221,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             }
             let res = await coordinator.applyTargetNits(estNits, config: &cfg, includePeer: includePeer, onlyDisplay: onlyDisplay, saveConfig: onlyDisplay == nil)
             notifyMutated()
+            if showOsd { DeskLuxCLI.postOsd(res: res, maxNits: cfg.effectiveMaxNits) }
             return (true, ["ok": true, "action": "set_percent", "percent": clamped, "target_nits": res.targetNits, "total_ms": res.totalMs])
         }
 
@@ -1232,6 +1236,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             if let err = checkNitsSafety(nextNits, cfg: cfg, force: force) { return (false, err) }
             let res = await coordinator.applyTargetNits(nextNits, config: &cfg, includePeer: includePeer, onlyDisplay: onlyDisplay, saveConfig: onlyDisplay == nil)
             notifyMutated()
+            if showOsd { DeskLuxCLI.postOsd(res: res, maxNits: cfg.effectiveMaxNits) }
             return (true, ["ok": true, "action": "step", "next_nits": res.targetNits, "total_ms": res.totalMs])
         }
 
@@ -1249,16 +1254,21 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             let startNits = cfg.targetNits
             let stepDelayNs = UInt64(max(20, durationMs / steps)) * 1_000_000
 
+            var lastRes: ApplyResult?
             for i in 1...steps {
                 let frac = Double(i) / Double(steps)
                 let cur = (startNits + (clampedTarget - startNits) * frac).rounded()
                 let isLast = i == steps
-                _ = await coordinator.applyTargetNits(cur, config: &cfg, includePeer: includePeer && isLast, onlyDisplay: onlyDisplay, saveConfig: isLast && onlyDisplay == nil)
-                if !isLast {
+                let stepRes = await coordinator.applyTargetNits(cur, config: &cfg, includePeer: includePeer && isLast, onlyDisplay: onlyDisplay, saveConfig: isLast && onlyDisplay == nil)
+                if isLast {
+                    lastRes = stepRes
+                } else {
                     try? await Task.sleep(nanoseconds: stepDelayNs)
                 }
             }
             notifyMutated()
+            // One OSD for the final value, as the Windows and Python servers do.
+            if showOsd, let lastRes { DeskLuxCLI.postOsd(res: lastRes, maxNits: cfg.effectiveMaxNits) }
             return (true, ["ok": true, "action": "ramp", "from_nits": startNits, "to_nits": clampedTarget, "steps": steps, "duration_ms": durationMs])
         }
 
@@ -1271,6 +1281,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         let preset = (Self.strArg(args, "preset") ?? "").lowercased()
         let includePeer = Self.boolArg(args, "include_peer") ?? true
         let force = Self.boolArg(args, "force") ?? false
+        let showOsd = Self.boolArg(args, "show_osd") ?? true
 
         if action == "list" {
             return (true, ["ok": true, "presets": cfg.allPresets(), "configured_presets": cfg.presets, "current_target_nits": cfg.targetNits])
@@ -1312,6 +1323,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
         let res = await coordinator.applyTargetNits(targetNits, config: &cfg, includePeer: includePeer)
         notifyMutated()
+        if showOsd { DeskLuxCLI.postOsd(res: res, maxNits: cfg.effectiveMaxNits, title: "Preset: \(preset.capitalized)") }
         return (true, ["ok": true, "action": "apply", "preset": preset, "target_nits": res.targetNits, "total_ms": res.totalMs])
     }
 
@@ -1641,6 +1653,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             }
             let res = await coordinator.applyTargetNits(targetNits, config: &cfg, includePeer: true)
             notifyMutated()
+            if Self.boolArg(args, "show_osd") ?? false {
+                DeskLuxCLI.postOsd(res: res, maxNits: cfg.effectiveMaxNits, title: "Synced All Displays")
+            }
             return (true, ["ok": true, "action": action, "target_nits": res.targetNits, "total_ms": res.totalMs])
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action])

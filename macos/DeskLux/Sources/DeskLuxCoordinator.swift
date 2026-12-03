@@ -872,17 +872,23 @@ enum DeskLuxCLI {
             deliverImmediately: true
         )
         if showOsd {
-            let detail = String(format: "Retina %.0fn · Swift[%@] · Peer %@",
-                                res.retinaTargetNits, res.swiftOwner, res.legionSkipped ? "off" : (res.legionOk ? "ok" : "offline"))
-            let safeTitle = title.replacingOccurrences(of: "|", with: " ")
-            let payload = "\(Int(res.targetNits.rounded()))|\(Int(maxNits.rounded()))|\(detail)|\(safeTitle)"
-            DistributedNotificationCenter.default().postNotificationName(
-                DeskLuxNotifications.osd,
-                object: payload,
-                userInfo: nil,
-                deliverImmediately: true
-            )
+            postOsd(res: res, maxNits: maxNits, title: title)
         }
+    }
+
+    /// Asks the running menu-bar app to show its brightness OSD pill for `res`. Used by the CLI's
+    /// --osd flag and by the agent API's show_osd argument.
+    static func postOsd(res: ApplyResult, maxNits: Double, title: String = "Desk Brightness") {
+        let detail = String(format: "Retina %.0fn · Swift[%@] · Peer %@",
+                            res.retinaTargetNits, res.swiftOwner, res.legionSkipped ? "off" : (res.legionOk ? "ok" : "offline"))
+        let safeTitle = title.replacingOccurrences(of: "|", with: " ")
+        let payload = "\(Int(res.targetNits.rounded()))|\(Int(maxNits.rounded()))|\(detail)|\(safeTitle)"
+        DistributedNotificationCenter.default().postNotificationName(
+            DeskLuxNotifications.osd,
+            object: payload,
+            userInfo: nil,
+            deliverImmediately: true
+        )
     }
 
     private static func outputApply(_ res: ApplyResult, asJSON: Bool) {
