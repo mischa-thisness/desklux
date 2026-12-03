@@ -1,0 +1,10 @@
+{
+  "description": "What a config push (sync-config / push-config, desklux_sync push_config, desklux_calibration push_to_peer, Save Anchor + Sync) sends to the peer. Only push_keys leave the machine; the peer merges them into its own config.json and keeps every other key. windows: DeskLuxConfig.PeerPushKeys / ToPeerPushJson and PeerMacBridge.BuildConfigPushCommand (asserted by windows/DeskLuxWin.Tests); macos: DeskLuxConfig.peerPushKeys / toPeerPushJSONString and PeerLegionBridge.configPushCommand in DeskLux.app (source checked by tests/test_peer_config_push.py). never_pushed lists machine-local keys a push must not carry.",
+  "push_keys": ["displays", "presets", "nitsSteps"],
+  "never_pushed": [
+    "agentMcpEnabled", "agentMcpPort", "agentRemoteToken", "agentRequireAuth", "agentAllowRemote", "agentBindAddress",
+    "agentMinNits", "agentMaxNits", "agentAllowDisplayPower", "agentAllowLock", "agentAllowForce", "agentConfirmSensitive",
+    "agentTokens", "peers", "peerUrl", "peerName", "localName", "sonosIp", "sonosInterface", "followLaptopKeys",
+    "syncPeer", "primarySource", "targetNits", "lockToSwiftMax", "schedule", "version", "effectiveMaxNits"
+  ]
+}

@@ -242,8 +242,8 @@ final class DeskLuxCoordinator: Sendable {
         cfg.targetNits = refNits
         cfg.save()
 
-        if pushToLegion, let json = cfg.toJSONString() {
-            let (ok, detail) = await legionBridge.pushConfigToLegion(json)
+        if pushToLegion {
+            let (ok, detail) = await legionBridge.pushConfigToLegion(cfg)
             notes.append(ok ? "synced→\(peerHost)" : "peer sync skipped (\(detail))")
         }
 
@@ -809,8 +809,7 @@ enum DeskLuxCLI {
             return ok ? 0 : 1
 
         case "sync-config", "push-config":
-            guard let json = cfg.toJSONString() else { return 1 }
-            let (ok, detail) = await coord.legionBridge.pushConfigToLegion(json)
+            let (ok, detail) = await coord.legionBridge.pushConfigToLegion(cfg)
             print(ok ? "OK: \(detail)" : "Error: \(detail)")
             return ok ? 0 : 1
 

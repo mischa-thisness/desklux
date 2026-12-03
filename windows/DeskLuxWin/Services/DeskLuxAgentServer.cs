@@ -1863,7 +1863,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             string peerNote = "not requested";
             if (pushToPeer)
             {
-                var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config.ToJson()).ConfigureAwait(false);
+                var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config).ConfigureAwait(false);
                 peerNote = ok ? detail : $"skipped ({detail})";
             }
             return (true, new { ok = true, action = "reset", display, peer_sync = peerNote, calibration = BuildCalibrationSnapshot() });
@@ -1907,7 +1907,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 if (ValidateAgentCurve(nextCurve, sw.SdrCurve, factory.Displays.Swift.SdrCurve, _coord.Config.AgentMaxNits, _coord.Config.AgentAllowForce) is { } bad)
                     return (false, bad);
             }
-            // push_to_peer copies the whole config to the peer, the same as desklux_sync push_config.
+            // push_to_peer pushes the calibration to the peer, the same as desklux_sync push_config.
             if (pushToPeer && await ConfirmSensitiveAsync("config_push", $"Save a calibration anchor and push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refusedAnchor)
                 return (false, refusedAnchor);
             var (ok, msg) = await _coord.SaveCalibrationPointAsync(refNits, legWmi, retNits, swSdr, pushToMac: pushToPeer).ConfigureAwait(false);
@@ -1978,7 +1978,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             if (await ConfirmSensitiveAsync("config_push", $"Push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refused)
                 return (false, refused);
             _coord.ReloadConfig();
-            var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config.ToJson()).ConfigureAwait(false);
+            var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config).ConfigureAwait(false);
             return (ok, new { ok, action = "push_to_peer", detail });
         }
 
@@ -2153,7 +2153,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             if (await ConfirmSensitiveAsync("config_push", $"Push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refused)
                 return (false, refused);
             _coord.ReloadConfig();
-            var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config.ToJson()).ConfigureAwait(false);
+            var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config).ConfigureAwait(false);
             return (ok, new { ok, action, detail });
         }
 

@@ -696,10 +696,9 @@ final class DeskLuxViewModel: ObservableObject {
     }
 
     func pushConfigToLegion() async {
-        guard let json = config.toJSONString() else { return }
         let peer = peerHostName
-        statusMessage = "Pushing config.json to \(peer)…"
-        let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
+        statusMessage = "Pushing calibration to \(peer)…"
+        let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(config)
         statusMessage = ok ? "Calibration config pushed to \(peer)." : "Push failed: \(detail)"
     }
 

@@ -47,7 +47,7 @@ Licensed under the [MIT License](LICENSE).
 
 - **Visual Calibration Patch Studio & Symmetrical Config Sync:**
   - Built-in synchronized reference test patterns (`1`–`4`: Mid Gray, White Card, Split Step, Checker) with live trim adjustment and 1-click anchor saving pushed across both workstations.
-  - Symmetrical `peers` configuration allows `DeskLux.app` and `DeskLuxWin.exe` to share the exact same `~/.config/desk-brightness/config.json` verbatim over private peer mesh (`:8443`).
+  - Symmetrical `peers` configuration lets `DeskLux.app` and `DeskLuxWin.exe` use the same `~/.config/desk-brightness/config.json` layout. **Push Config** (`sync-config`, `desklux_sync push_config`, `desklux_calibration push_to_peer`, Save Anchor + Sync) sends only the calibration (`displays`, `presets`, `nitsSteps`) over the private peer mesh (`:8443`); the peer merges those keys into its own file and keeps everything else (tokens, `agent*` guardrails, `peers`, Sonos, port, Follow Keys, `targetNits`). A peer whose `config.json` cannot be read is left untouched and the push reports failure.
 
 - **Race-Free Display-Off (Keep Awake) & Full Desk-Off:**
   - Native Objective-C (`display-off-kbd`) and C# (`display-off.exe`) helpers turn monitors off cleanly while keeping background tasks, SSH, and media pipelines running, with instant keyboard wake and optional Sonos mute via `~/.config/sonos-beam/config.json`.

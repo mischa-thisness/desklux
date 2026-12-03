@@ -694,6 +694,27 @@ public sealed class DeskLuxConfig
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOpts);
 
+    /// <summary>
+    /// Top-level keys a config push copies to the peer (see spec/contracts/peer-config-push.json).
+    /// Everything else (agent guardrails, tokens, peers, Sonos, port, follow-keys, targetNits) is
+    /// machine-local and never leaves this machine; the peer merges these keys into its own file.
+    /// </summary>
+    public static readonly IReadOnlyList<string> PeerPushKeys = new[] { "displays", "presets", "nitsSteps" };
+
+    /// <summary>Compact JSON holding only <see cref="PeerPushKeys"/>: the payload of a config push.</summary>
+    public string ToPeerPushJson()
+    {
+        var node = JsonNode.Parse(ToJson()) as JsonObject ?? new JsonObject();
+        var subset = new JsonObject();
+        foreach (string key in PeerPushKeys)
+        {
+            if (node[key] is not JsonNode value) continue;
+            node.Remove(key);
+            subset[key] = value;
+        }
+        return subset.ToJsonString();
+    }
+
     /// <summary>Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.</summary>
     public string ToSanitizedJson()
     {

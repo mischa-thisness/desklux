@@ -331,7 +331,7 @@ public sealed class DeskLuxCoordinator : IDisposable
 
         if (pushToMac)
         {
-            var (ok, detail) = await MacBridge.PushConfigToMacAsync(Config.ToJson(), ct);
+            var (ok, detail) = await MacBridge.PushConfigToMacAsync(Config, ct);
             notes.Add(ok ? $"synced→{PeerHostName}" : $"{PeerHostName} sync skipped ({detail})");
         }
 

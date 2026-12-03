@@ -1781,8 +1781,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             if display == "all" || display == "retina" { cfg.displays.retina = fresh.displays.retina }
             cfg.save()
             notifyMutated()
-            if pushToPeer, let json = cfg.toJSONString() {
-                _ = await coordinator.legionBridge.pushConfigToLegion(json)
+            if pushToPeer {
+                _ = await coordinator.legionBridge.pushConfigToLegion(cfg)
             }
             return (true, ["ok": true, "action": "reset", "display": display, "calibration": buildCalibrationSnapshot()])
         }
@@ -1818,7 +1818,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     return (false, bad)
                 }
             }
-            // push_to_peer copies the whole config to the peer, the same as desklux_sync push_config.
+            // push_to_peer pushes the calibration to the peer, the same as desklux_sync push_config.
             if pushToPeer {
                 let peerName = cfg.resolveWindowsPeerEndpoint().name
                 if let refused = await confirmSensitive(reason: "config_push", summary: "Save a calibration anchor and push this Mac's settings to peer '\(peerName)'") {
@@ -1891,8 +1891,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 return (false, refused)
             }
             cfg = DeskLuxConfig.load()
-            guard let json = cfg.toJSONString() else { return (false, ["ok": false, "error": "encode_failed"]) }
-            let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
+            let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(cfg)
             return (ok, ["ok": ok, "action": "push_to_peer", "detail": detail])
         }
 
@@ -2037,8 +2036,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 return (false, refused)
             }
             cfg = DeskLuxConfig.load()
-            guard let json = cfg.toJSONString() else { return (false, ["ok": false, "error": "encode_failed"]) }
-            let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
+            let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(cfg)
             return (ok, ["ok": ok, "action": action, "detail": detail])
         case "trigger_sync":
             let targetNits: Double

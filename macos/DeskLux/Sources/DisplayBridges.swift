@@ -662,26 +662,49 @@ final class PeerLegionBridge: Sendable {
         return (r.ok, r.latencyMs, r.ok ? label : r.detail)
     }
 
-    func pushConfigToLegion(_ jsonString: String) async -> (ok: Bool, detail: String) {
-        // Never replace the peer's config with settings that did not come from a readable local file.
+    /// PowerShell command for the Windows peer that merges `pushJSON` (from
+    /// `DeskLuxConfig.toPeerPushJSONString()`) into its config.json: only `peerPushKeys` are copied,
+    /// every other key on the peer stays as it is. An unreadable or non-object config.json, or any
+    /// failed step, stops the script before the file is replaced; SYNCED is printed only on success.
+    /// Works in Windows PowerShell 5.1 (System.Array type data removed so arrays serialize as arrays)
+    /// and in PowerShell 7.
+    static func configPushCommand(pushJSON: String) -> String {
+        let b64 = Data(pushJSON.utf8).base64EncodedString()
+        let keys = DeskLuxConfig.peerPushKeys.map { PeerShellCommand.powerShellQuote($0) }.joined(separator: ", ")
+        return """
+        $ErrorActionPreference = 'Stop'; $tmp = $null; try { \
+        $dir = Join-Path $env:USERPROFILE '.config\\desk-brightness'; \
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null; \
+        $dst = Join-Path $dir 'config.json'; \
+        Remove-TypeData -TypeName System.Array -ErrorAction SilentlyContinue; \
+        $inc = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\(PeerShellCommand.powerShellQuote(b64)))) | ConvertFrom-Json; \
+        if (Test-Path -LiteralPath $dst) { $cur = [IO.File]::ReadAllText($dst) | ConvertFrom-Json; \
+        if ($cur -isnot [Management.Automation.PSCustomObject]) { throw 'config.json is not a JSON object' } } \
+        else { $cur = [pscustomobject]@{} }; \
+        foreach ($k in @(\(keys))) { if ($null -ne $inc.PSObject.Properties[$k]) { \
+        $cur | Add-Member -NotePropertyName $k -NotePropertyValue $inc.$k -Force } }; \
+        $tmp = Join-Path $dir ('config.json.' + $PID + '.tmp'); \
+        [IO.File]::WriteAllText($tmp, ($cur | ConvertTo-Json -Depth 64), (New-Object Text.UTF8Encoding $false)); \
+        Move-Item -Force -LiteralPath $tmp -Destination $dst; $tmp = $null; \
+        Write-Output 'SYNCED' } \
+        catch { if ($tmp) { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }; \
+        [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+        """
+    }
+
+    /// Pushes this Mac's calibration (`DeskLuxConfig.peerPushKeys`) to the Windows peer, which merges
+    /// it into its own config.json. Tokens, agent guardrails and peers are never sent.
+    func pushConfigToLegion(_ config: DeskLuxConfig) async -> (ok: Bool, detail: String) {
+        // Never push settings that did not come from a readable local file.
         let loadStatus = DeskLuxConfig.lastLoadStatus
         guard loadStatus.valid else {
             return (false, "local config unreadable, not pushed (\(loadStatus.error ?? "unknown error"))")
         }
         let peerLabel = currentPeerName
-        guard let data = jsonString.data(using: .utf8) else {
-            return (false, "UTF-8 encode failed")
+        guard let pushJSON = config.toPeerPushJSONString() else {
+            return (false, "config encode failed")
         }
-        let b64 = data.base64EncodedString()
-        let ps = """
-        $dir = Join-Path $env:USERPROFILE '.config\\desk-brightness'; \
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null; \
-        $tmp = Join-Path $dir ('config.json.' + $PID + '.tmp'); \
-        $dst = Join-Path $dir 'config.json'; \
-        [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String(\(PeerShellCommand.powerShellQuote(b64)))); \
-        Move-Item -Force $tmp $dst; \
-        Write-Output 'SYNCED'
-        """
+        let ps = Self.configPushCommand(pushJSON: pushJSON)
         let res = await execOnLegion(command: ps, shell: "powershell", timeoutSec: 6)
         let ok = res.ok && res.stdout.contains("SYNCED")
         if ok { clearOfflineCooldown() }

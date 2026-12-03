@@ -389,7 +389,7 @@ public static class CliRunner
             case "sync-config":
             case "push-config":
             {
-                var (ok, detail) = await coord.MacBridge.PushConfigToMacAsync(coord.Config.ToJson());
+                var (ok, detail) = await coord.MacBridge.PushConfigToMacAsync(coord.Config);
                 Console.WriteLine(ok ? $"OK: {detail}" : $"Error: {detail}");
                 return ok ? 0 : 1;
             }

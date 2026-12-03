@@ -1116,6 +1116,23 @@ struct DeskLuxConfig: Codable, Sendable {
         return String(data: data, encoding: .utf8)
     }
 
+    /// Top-level keys a config push copies to the peer (see spec/contracts/peer-config-push.json).
+    /// Everything else (agent guardrails, tokens, peers, Sonos, port, follow-keys, targetNits) is
+    /// machine-local and never leaves this machine; the peer merges these keys into its own file.
+    static let peerPushKeys = ["displays", "presets", "nitsSteps"]
+
+    /// Compact JSON holding only `peerPushKeys`: the payload of a config push.
+    func toPeerPushJSONString() -> String? {
+        guard let data = try? JSONEncoder().encode(self),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        var subset: [String: Any] = [:]
+        for key in Self.peerPushKeys {
+            if let value = root[key] { subset[key] = value }
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: subset, options: [.sortedKeys]) else { return nil }
+        return String(data: out, encoding: .utf8)
+    }
+
     /// Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.
     func toSanitizedJSONString() -> String {
         var copy = self

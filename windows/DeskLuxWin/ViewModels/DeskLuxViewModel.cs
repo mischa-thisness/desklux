@@ -762,8 +762,8 @@ public sealed class DeskLuxViewModel : INotifyPropertyChanged, IDisposable
     public async Task SyncConfigToMacAsync()
     {
         string peer = PeerHostName;
-        StatusMessage = $"Pushing config.json to {peer}…";
-        var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config.ToJson());
+        StatusMessage = $"Pushing calibration to {peer}…";
+        var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config);
         StatusMessage = ok ? $"Calibration config pushed to {peer}." : $"Push failed: {detail}";
     }
 

@@ -215,7 +215,7 @@ public sealed class AgentAccessTests : IDisposable
     [Fact]
     public async Task CalibrationPushToPeerNeedsConfirmation()
     {
-        // desklux_calibration push_to_peer (and the push_to_peer flag) copy the whole config, like push_config.
+        // desklux_calibration push_to_peer (and the push_to_peer flag) push the calibration, like push_config.
         var (s1, unavailable) = await Send("api/v1/calibration", "{\"action\":\"push_to_peer\"}");
         Assert.Equal(400, s1);
         Assert.Equal("confirmation_unavailable", Error(unavailable));

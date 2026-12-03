@@ -352,18 +352,54 @@ public sealed class PeerMacBridge
         return (success, (int)sw.ElapsedMilliseconds, success ? "synced" : err);
     }
 
-    public async Task<(bool Ok, string Detail)> PushConfigToMacAsync(string configJson, CancellationToken ct = default)
+    /// <summary>
+    /// JavaScript for Automation (osascript, present on every Mac) run on the peer by a config push:
+    /// reads the peer's config.json (argument 1), copies only the pushed keys from the base64 payload
+    /// (argument 2) into it and writes it back atomically. An unreadable or non-object config.json
+    /// throws, so the peer's file is never replaced and SYNCED is not printed.
+    /// </summary>
+    private const string MacConfigMergeScript =
+        "ObjC.import(\"Foundation\");" +
+        "function run(a){" +
+        "var K=__KEYS__,fm=$.NSFileManager.defaultManager,p=a[0],cur={};" +
+        "if(fm.fileExistsAtPath(p)){" +
+        "var s=$.NSString.stringWithContentsOfFileEncodingError(p,4,null);" +
+        "if(s.isNil())throw new Error(\"cannot read config.json\");" +
+        "cur=JSON.parse(s.js.replace(/^\\uFEFF/,\"\"));" +
+        "if(cur===null||typeof cur!==\"object\"||Array.isArray(cur))throw new Error(\"config.json is not a JSON object\");}" +
+        "var d=$.NSData.alloc.initWithBase64EncodedStringOptions(a[1],0);" +
+        "if(d.isNil())throw new Error(\"invalid payload\");" +
+        "var inc=JSON.parse($.NSString.alloc.initWithDataEncoding(d,4).js);" +
+        "K.forEach(function(k){if(Object.prototype.hasOwnProperty.call(inc,k))cur[k]=inc[k];});" +
+        "if(!$(JSON.stringify(cur,null,2)+\"\\n\").writeToFileAtomicallyEncodingError(p,true,4,null))throw new Error(\"cannot write config.json\");" +
+        "}";
+
+    /// <summary>
+    /// bash command for the Mac peer that merges <paramref name="pushJson"/> (from
+    /// <see cref="DeskLuxConfig.ToPeerPushJson"/>) into its config.json and prints SYNCED only on success.
+    /// </summary>
+    internal static string BuildConfigPushCommand(string pushJson)
+    {
+        string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(pushJson));
+        string script = MacConfigMergeScript.Replace("__KEYS__", JsonSerializer.Serialize(DeskLuxConfig.PeerPushKeys), StringComparison.Ordinal);
+        return "mkdir -p ~/.config/desk-brightness && " +
+               PeerShellCommand.Join("/usr/bin/osascript", "-l", "JavaScript", "-e", script) +
+               $" ~/.config/desk-brightness/config.json {PeerShellCommand.Arg(b64)} >/dev/null && echo SYNCED";
+    }
+
+    /// <summary>
+    /// Pushes this machine's calibration (<see cref="DeskLuxConfig.PeerPushKeys"/>) to the Mac peer,
+    /// which merges it into its own config.json. Tokens, agent guardrails and peers are never sent.
+    /// </summary>
+    public async Task<(bool Ok, string Detail)> PushConfigToMacAsync(DeskLuxConfig config, CancellationToken ct = default)
     {
         if (!IsConfigured) return (false, NotConfiguredDetail);
-        // Never replace the peer's config with settings that did not come from a readable local file.
+        // Never push settings that did not come from a readable local file.
         var loadStatus = DeskLuxConfig.LastLoadStatus;
         if (!loadStatus.Valid) return (false, $"local config unreadable, not pushed ({loadStatus.Error})");
         string peerLabel = PeerName;
-        string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(configJson));
-        string BuildCommand() =>
-            "mkdir -p ~/.config/desk-brightness && " +
-            $"printf '%s' {PeerShellCommand.Arg(b64)} | /usr/bin/base64 -d > ~/.config/desk-brightness/config.json.tmp && " +
-            "mv ~/.config/desk-brightness/config.json.tmp ~/.config/desk-brightness/config.json && echo SYNCED";
+        string pushJson = config.ToPeerPushJson();
+        string BuildCommand() => BuildConfigPushCommand(pushJson);
         var (ok, stdout, err) = await ExecPeerAsync(BuildCommand, timeoutSec: 6, httpTimeoutMs: 5200, ct);
         bool success = ok && stdout.Contains("SYNCED");
         if (success) ClearOfflineCooldown();
