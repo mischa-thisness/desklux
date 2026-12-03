@@ -376,18 +376,61 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 break;
             }
-            _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+            if (!_connectionSlots.Wait(0))
+            {
+                _ = RejectBusyAsync(client);
+                continue;
+            }
+            var slot = new ConnectionSlot(_connectionSlots);
+            _ = Task.Run(async () =>
+            {
+                try { await HandleClientAsync(client, slot, ct).ConfigureAwait(false); }
+                finally { slot.Dispose(); }
+            });
+        }
+    }
+
+    // Listener limits (same values in desklux_mcp.py and DeskLux.app): concurrent connections, live
+    // SSE subscribers, time a client gets to send its request, and request header / body sizes.
+    internal const int MaxConnections = 32;
+    internal const int MaxSseClients = 16;
+    internal static TimeSpan RequestReadTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    private const int MaxHeaderBytes = 65536;
+    private const int MaxRequestBytes = 262144;
+    private readonly SemaphoreSlim _connectionSlots = new(MaxConnections, MaxConnections);
+
+    /// <summary>One of the <see cref="MaxConnections"/> connection slots; released once, either when the
+    /// request is done or when it turns into a long-lived SSE stream (those are capped separately).</summary>
+    private sealed class ConnectionSlot : IDisposable
+    {
+        private SemaphoreSlim? _slots;
+        public ConnectionSlot(SemaphoreSlim slots) => _slots = slots;
+        public void Dispose() => Interlocked.Exchange(ref _slots, null)?.Release();
+    }
+
+    private static async Task RejectBusyAsync(TcpClient client)
+    {
+        using (client)
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await WriteHttpResponseAsync(client.GetStream(), 503, "application/json",
+                    Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"server_busy\"}"),
+                    new Dictionary<string, string> { ["Retry-After"] = "1" }, false, cts.Token).ConfigureAwait(false);
+            }
+            catch { }
         }
     }
 
     public void BroadcastSseStatus(bool force = false)
     {
         if (_sseClients.IsEmpty) return;
-        string json = BuildSseStatusJson();
+        // Compare the cheap fingerprint first; serialise only when something changed.
         string fp = $"{_coord.Config.TargetNits:F0}|{_coord.Config.LockToSwiftMax}|{_coord.Config.SyncPeer}|{_coord.Config.FollowLaptopKeys}|{_vm?.SwiftReadout}|{_vm?.RetinaReadout}|{_vm?.LegionReadout}|{_vm?.MacOnline}";
         if (!force && fp == _lastSseFingerprint) return;
         _lastSseFingerprint = fp;
-        BroadcastSseEvent("status", json);
+        BroadcastSseEvent("status", BuildSseStatusJson());
     }
 
     public void BroadcastSseEvent(string eventName, string jsonData)
@@ -400,11 +443,20 @@ public sealed class DeskLuxAgentServer : IDisposable
             var (stream, wlock) = kv.Value;
             _ = Task.Run(async () =>
             {
-                if (!await wlock.WaitAsync(1500).ConfigureAwait(false)) return;
                 try
                 {
-                    await stream.WriteAsync(payload).ConfigureAwait(false);
-                    await stream.FlushAsync().ConfigureAwait(false);
+                    if (!await wlock.WaitAsync(1500).ConfigureAwait(false)) return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return; // the client already left
+                }
+                try
+                {
+                    // A reader that stops reading must not pin this write (and the client) for ever.
+                    using var wcts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await stream.WriteAsync(payload, wcts.Token).ConfigureAwait(false);
+                    await stream.FlushAsync(wcts.Token).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -413,7 +465,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 }
                 finally
                 {
-                    wlock.Release();
+                    try { wlock.Release(); } catch (ObjectDisposedException) { }
                 }
             });
         }
@@ -475,57 +527,62 @@ public sealed class DeskLuxAgentServer : IDisposable
         return -1;
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+    /// <summary>
+    /// Content-Length of a request: (length, null) or (0, error code). Several headers must agree, and
+    /// the value must be plain digits no larger than <see cref="MaxRequestBytes"/>.
+    /// </summary>
+    internal static (int Length, int ErrorStatus) ParseContentLength(IEnumerable<string> headerLines)
+    {
+        string? value = null;
+        foreach (string ln in headerLines)
+        {
+            if (!ln.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase)) continue;
+            string v = ln["content-length:".Length..].Trim();
+            if (value != null && v != value) return (0, 400);
+            value = v;
+        }
+        if (value == null) return (0, 0);
+        if (value.Length is 0 or > 12 || !value.All(char.IsAsciiDigit)) return (0, 400);
+        long len = long.Parse(value, CultureInfo.InvariantCulture);
+        return len > MaxRequestBytes ? (0, 413) : ((int)len, 0);
+    }
+
+    private static Task WriteErrorAsync(NetworkStream stream, int status, string error, CancellationToken ct) =>
+        WriteHttpResponseAsync(stream, status, "application/json",
+            Encoding.UTF8.GetBytes($"{{\"ok\":false,\"error\":\"{error}\"}}"), null, false, ct);
+
+    private async Task HandleClientAsync(TcpClient client, ConnectionSlot slot, CancellationToken ct)
     {
         using (client)
         {
+            // Deadline for receiving the request. Socket ReceiveTimeout does not apply to ReadAsync, so
+            // without it an idle connection would hold its task and socket until the app exits.
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(RequestReadTimeout);
+            bool requestRead = false;
+            NetworkStream? stream = null;
             try
             {
-                client.ReceiveTimeout = 10000;
                 client.SendTimeout = 15000;
-                using var stream = client.GetStream();
+                stream = client.GetStream();
 
-                const int maxRequestBytes = 262144;
                 using var reqMs = new MemoryStream();
                 var reqChunk = new byte[8192];
                 int headerEnd = -1;
-                int contentLength = 0;
-
-                while (reqMs.Length < maxRequestBytes)
+                while (headerEnd < 0)
                 {
-                    int read = await stream.ReadAsync(reqChunk, ct).ConfigureAwait(false);
-                    if (read <= 0) break;
-                    reqMs.Write(reqChunk, 0, read);
-                    var rawArr = reqMs.GetBuffer();
-                    int totalLen = (int)reqMs.Length;
-                    if (headerEnd < 0)
+                    if (reqMs.Length >= MaxHeaderBytes)
                     {
-                        headerEnd = FindHeaderEnd(rawArr, totalLen);
-                        if (headerEnd >= 0)
-                        {
-                            var hdrStr = Encoding.ASCII.GetString(rawArr, 0, headerEnd);
-                            foreach (var hln in hdrStr.Split("\r\n").Skip(1))
-                            {
-                                if (hln.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase) &&
-                                    int.TryParse(hln["content-length:".Length..].Trim(), out int cl))
-                                {
-                                    contentLength = Math.Clamp(cl, 0, maxRequestBytes);
-                                    break;
-                                }
-                            }
-                        }
+                        await WriteErrorAsync(stream, 431, "headers_too_large", ct).ConfigureAwait(false);
+                        return;
                     }
-                    if (headerEnd >= 0 && totalLen >= headerEnd + 4 + contentLength)
-                        break;
+                    int read = await stream.ReadAsync(reqChunk, readCts.Token).ConfigureAwait(false);
+                    if (read <= 0) return;
+                    reqMs.Write(reqChunk, 0, read);
+                    headerEnd = FindHeaderEnd(reqMs.GetBuffer(), (int)reqMs.Length);
                 }
 
-                if (headerEnd < 0) return;
-                var fullBuf = reqMs.ToArray();
-                var headerText = Encoding.UTF8.GetString(fullBuf, 0, headerEnd);
-                var bodyOffset = headerEnd + 4;
-                var bodyLen = Math.Min(contentLength, Math.Max(0, fullBuf.Length - bodyOffset));
-                var reqBody = bodyLen > 0 ? fullBuf[bodyOffset..(bodyOffset + bodyLen)] : Array.Empty<byte>();
-
+                var headerText = Encoding.UTF8.GetString(reqMs.GetBuffer(), 0, headerEnd);
                 var lines = headerText.Split("\r\n");
                 if (lines.Length == 0) return;
                 var firstParts = lines[0].Split(' ');
@@ -636,6 +693,29 @@ public sealed class DeskLuxAgentServer : IDisposable
                     return;
                 }
 
+                // The body is read only now, after the caller authenticated on its headers.
+                var (contentLength, lengthError) = ParseContentLength(lines.Skip(1));
+                if (lengthError != 0)
+                {
+                    await WriteErrorAsync(stream, lengthError, lengthError == 413 ? "request_too_large" : "invalid_content_length", ct).ConfigureAwait(false);
+                    return;
+                }
+                var reqBody = Array.Empty<byte>();
+                if (contentLength > 0)
+                {
+                    reqBody = new byte[contentLength];
+                    int have = Math.Min(contentLength, (int)reqMs.Length - (headerEnd + 4));
+                    Array.Copy(reqMs.GetBuffer(), headerEnd + 4, reqBody, 0, have);
+                    while (have < contentLength)
+                    {
+                        int n = await stream.ReadAsync(reqBody.AsMemory(have), readCts.Token).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        have += n;
+                    }
+                    if (have < contentLength) reqBody = reqBody[..have];
+                }
+                requestRead = true;
+
                 // Live Server-Sent Events (SSE)
                 if (routeKey == "api/v1/events" && method == "GET")
                 {
@@ -647,14 +727,35 @@ public sealed class DeskLuxAgentServer : IDisposable
                             null, false, ct).ConfigureAwait(false);
                         return;
                     }
+                    // SSE streams are long-lived and capped separately (MaxSseClients).
+                    slot.Dispose();
                     await HandleSseClientAsync(stream, ct).ConfigureAwait(false);
                     return;
                 }
 
-                var (statusCode, contentType, respBody, extraHeaders) =
-                    await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders, cfg).ConfigureAwait(false);
+                (int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders) resp;
+                try
+                {
+                    resp = await HandleHttpAsync(method, routeKey, queryString, reqBody, reqHeaders, cfg).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // Answer instead of dropping the connection (for example a REST tool that throws).
+                    Trace.WriteLine($"DeskLux agent server: {method} /{routeKey} failed: {ex}");
+                    resp = JsonResp(500, new { ok = false, error = "internal_error", detail = ex.GetType().Name });
+                }
 
-                await WriteHttpResponseAsync(stream, statusCode, contentType, respBody, extraHeaders, method == "HEAD", ct).ConfigureAwait(false);
+                await WriteHttpResponseAsync(stream, resp.StatusCode, resp.ContentType, resp.Body, resp.ExtraHeaders, method == "HEAD", ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!requestRead && stream != null && !ct.IsCancellationRequested)
+            {
+                // The client did not send its request within RequestReadTimeout.
+                try
+                {
+                    using var wcts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await WriteErrorAsync(stream, 408, "request_timeout", wcts.Token).ConfigureAwait(false);
+                }
+                catch { }
             }
             catch { }
         }
@@ -662,7 +763,7 @@ public sealed class DeskLuxAgentServer : IDisposable
 
     private async Task HandleSseClientAsync(NetworkStream stream, CancellationToken ct)
     {
-        if (_sseClients.Count >= 16)
+        if (_sseClients.Count >= MaxSseClients)
         {
             await WriteHttpResponseAsync(
                 stream, 503, "application/json",
@@ -723,7 +824,11 @@ public sealed class DeskLuxAgentServer : IDisposable
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK"
     };

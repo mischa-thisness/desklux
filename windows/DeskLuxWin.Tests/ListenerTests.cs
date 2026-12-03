@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -93,6 +94,100 @@ public sealed class ListenerTests : IDisposable
         Assert.False(second.IsRunning);
         Assert.Contains(port.ToString(), second.BindError);
         Assert.Equal(1, changes);
+    }
+
+    [Theory]
+    [InlineData(new string[0], 0, 0)]
+    [InlineData(new[] { "Content-Length: 12" }, 12, 0)]
+    [InlineData(new[] { "content-length:  7 ", "Content-Length: 7" }, 7, 0)]
+    [InlineData(new[] { "Content-Length: 7", "Content-Length: 8" }, 0, 400)]
+    [InlineData(new[] { "Content-Length: abc" }, 0, 400)]
+    [InlineData(new[] { "Content-Length: -1" }, 0, 400)]
+    [InlineData(new[] { "Content-Length: 999999999999999" }, 0, 400)]
+    [InlineData(new[] { "Content-Length: 262145" }, 0, 413)]
+    public void ContentLengthIsValidated(string[] headers, int length, int error)
+    {
+        Assert.Equal((length, error), DeskLuxAgentServer.ParseContentLength(headers));
+    }
+
+    private static async Task<string> RawRequestAsync(int port, string request, bool closeSend = false)
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port);
+        var stream = tcp.GetStream();
+        if (request.Length > 0) await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(request));
+        if (closeSend) tcp.Client.Shutdown(SocketShutdown.Send);
+        using var ms = new MemoryStream();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await stream.CopyToAsync(ms, cts.Token);
+        return System.Text.Encoding.ASCII.GetString(ms.ToArray());
+    }
+
+    private DeskLuxAgentServer StartServer(out int port)
+    {
+        port = FreeLoopbackPort();
+        Environment.SetEnvironmentVariable("DESKLUX_MCP_PORT", port.ToString());
+        var server = new DeskLuxAgentServer(new DeskLuxCoordinator());
+        server.Start();
+        Assert.True(server.IsRunning, server.BindError);
+        return server;
+    }
+
+    [Fact]
+    public async Task BadRequestsAreAnsweredNotDropped()
+    {
+        using var server = StartServer(out int port);
+        string auth = $"Authorization: Bearer {TestToken}\r\nHost: 127.0.0.1\r\n";
+
+        Assert.StartsWith("HTTP/1.1 400", await RawRequestAsync(port, $"POST /mcp HTTP/1.1\r\n{auth}Content-Length: abc\r\n\r\n"));
+        Assert.StartsWith("HTTP/1.1 413", await RawRequestAsync(port, $"POST /mcp HTTP/1.1\r\n{auth}Content-Length: 999999\r\n\r\n"));
+        // A non-string JSON-RPC method used to throw outside the handler's own error handling.
+        string body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":42}";
+        string resp = await RawRequestAsync(port, $"POST /mcp HTTP/1.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {body.Length}\r\n\r\n{body}");
+        Assert.Matches("^HTTP/1.1 (200|400|500) ", resp);
+    }
+
+    [Fact]
+    public async Task IdleConnectionGetsRequestTimeout()
+    {
+        var previous = DeskLuxAgentServer.RequestReadTimeout;
+        DeskLuxAgentServer.RequestReadTimeout = TimeSpan.FromMilliseconds(300);
+        try
+        {
+            using var server = StartServer(out int port);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string resp = await RawRequestAsync(port, "GET /openapi.json HTTP/1.1\r\n");
+            Assert.StartsWith("HTTP/1.1 408", resp);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            DeskLuxAgentServer.RequestReadTimeout = previous;
+        }
+    }
+
+    [Fact]
+    public async Task ConnectionsBeyondTheLimitGetServerBusy()
+    {
+        using var server = StartServer(out int port);
+        var idle = new List<TcpClient>();
+        try
+        {
+            for (int i = 0; i < DeskLuxAgentServer.MaxConnections; i++)
+            {
+                var c = new TcpClient();
+                await c.ConnectAsync(IPAddress.Loopback, port);
+                idle.Add(c);
+            }
+            await Task.Delay(300);
+            string resp = await RawRequestAsync(port, "");
+            Assert.StartsWith("HTTP/1.1 503", resp);
+            Assert.Contains("server_busy", resp);
+        }
+        finally
+        {
+            foreach (var c in idle) c.Dispose();
+        }
     }
 
     [Fact]

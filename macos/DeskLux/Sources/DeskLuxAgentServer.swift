@@ -100,6 +100,16 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private var sseKeepAlive: DispatchSourceTimer?
     static let maxSseClients = 16
     static let sseKeepAliveSeconds = 20
+    // Listener limits (same values in DeskLuxWin and desklux_mcp.py): concurrent requests, time a
+    // client gets to send its request, and request header / body sizes. Requests run on a dedicated
+    // queue, not the global one, and each holds one of `maxConnections` slots while it runs.
+    static let maxConnections = 32
+    static let requestReadTimeout = 10.0
+    static let maxHeaderBytes = 65536
+    static let maxRequestBytes = 262144
+    private let connectionSlots = DispatchSemaphore(value: DeskLuxAgentServer.maxConnections)
+    private let connectionQueue = DispatchQueue(label: "us.thisness.desklux.agent.connections",
+                                                qos: .userInitiated, attributes: .concurrent)
     private var lastSseFingerprint: String = ""
     private let authThrottle = AuthThrottle()
     static let minRemoteTokenLength = 32
@@ -261,6 +271,21 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return (200, ["ok": true, "alg": "hmac-sha256", "proof": serverProof(token: token, nonce: nonce)])
     }
 
+    /// Content-Length of a request as (length, 0) or (0, HTTP error status). Repeated headers must agree,
+    /// and the value must be plain digits no larger than `maxRequestBytes`.
+    static func parseContentLength<S: Sequence>(_ headerLines: S) -> (length: Int, errorStatus: Int) where S.Element == String {
+        var value: String?
+        for line in headerLines where line.lowercased().hasPrefix("content-length:") {
+            let v = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+            if let value, value != v { return (0, 400) }
+            value = v
+        }
+        guard let value else { return (0, 0) }
+        guard (1...12).contains(value.utf8.count), value.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
+              let length = Int(value) else { return (0, 400) }
+        return length > maxRequestBytes ? (0, 413) : (length, 0)
+    }
+
     static func formatMcpClientConfig(client: String = "http") -> String {
         let cfg = DeskLuxConfig.load()
         let p = cfg.effectiveMcpPort()
@@ -372,6 +397,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             if reported != nil { onStateChanged?() }
         }
 
+        var acceptFailures = 0
         while stateLock.withLock({ running }) {
             var cli = sockaddr_in()
             var cliLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -380,7 +406,28 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     Darwin.accept(fd, $0, &cliLen)
                 }
             }
-            if cfd < 0 { continue }
+            if cfd < 0 {
+                let err = errno
+                if err == EINTR || err == ECONNABORTED { continue }
+                // Persistent failures (for example EMFILE when out of descriptors) must not spin a core.
+                acceptFailures += 1
+                usleep(useconds_t(min(1_000_000, 10_000 << min(acceptFailures, 7))))
+                continue
+            }
+            acceptFailures = 0
+
+            // At most maxConnections requests are handled at once; the rest are told to retry.
+            guard connectionSlots.wait(timeout: .now()) == .success else {
+                var busyTv = timeval(tv_sec: 1, tv_usec: 0)
+                _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &busyTv, socklen_t(MemoryLayout<timeval>.size))
+                var busyNoSig: Int32 = 1
+                _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &busyNoSig, socklen_t(MemoryLayout<Int32>.size))
+                sendHTTP(cfd, status: 503, contentType: "application/json",
+                         body: Data("{\"ok\":false,\"error\":\"server_busy\"}".utf8),
+                         extraHeaders: ["Retry-After": "1"])
+                Darwin.close(cfd)
+                continue
+            }
 
             var noSig: Int32 = 1
             _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
@@ -393,8 +440,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
             let isLoopback = (remoteIP == "127.0.0.1")
 
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(cfd, isLoopback: isLoopback, remoteIP: remoteIP)
+            connectionQueue.async {
+                defer { self.connectionSlots.signal() }
+                self.handleClient(cfd, isLoopback: isLoopback, remoteIP: remoteIP)
             }
         }
     }
@@ -430,7 +478,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 408: reason = "Request Timeout"
+        case 413: reason = "Content Too Large"
         case 429: reason = "Too Many Requests"
+        case 431: reason = "Request Header Fields Too Large"
+        case 500: reason = "Internal Server Error"
         case 503: reason = "Service Unavailable"
         default: reason = "OK"
         }
@@ -554,40 +606,45 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             }
         }
 
-        let maxReqBytes = 262144
+        // The whole request must arrive within requestReadTimeout; SO_RCVTIMEO alone would let a
+        // client that trickles one byte at a time hold this thread indefinitely.
+        let deadline = Date().addingTimeInterval(Self.requestReadTimeout)
+        func receive(_ buf: inout [UInt8], limit: Int = Int.max) -> Int? {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { return nil }
+            var tv = timeval(tv_sec: Int(remaining), tv_usec: Int32((remaining - remaining.rounded(.down)) * 1_000_000))
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            let n = Darwin.recv(fd, &buf, min(buf.count, limit), 0)
+            if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return nil }
+            return n
+        }
+        func sendError(_ status: Int, _ error: String) {
+            sendHTTP(fd, status: status, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"\(error)\"}".utf8))
+        }
+
+        // Headers first; the body is read only after the caller has authenticated on them.
         var raw = Data()
         var buf = [UInt8](repeating: 0, count: 8192)
         var headerEnd: Int?
-        var contentLength = 0
-
-        while raw.count < maxReqBytes {
-            let n = Darwin.recv(fd, &buf, buf.count, 0)
-            if n <= 0 { break }
-            raw.append(buf, count: n)
-            if headerEnd == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
-                headerEnd = range.lowerBound
-                if let hdrStr = String(data: raw[..<range.lowerBound], encoding: .utf8) {
-                    for line in hdrStr.components(separatedBy: "\r\n").dropFirst() {
-                        if line.lowercased().hasPrefix("content-length:") {
-                            let val = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
-                            if let cl = Int(val) {
-                                contentLength = min(max(cl, 0), maxReqBytes)
-                            }
-                            break
-                        }
-                    }
-                }
+        while headerEnd == nil {
+            guard raw.count < Self.maxHeaderBytes else {
+                sendError(431, "headers_too_large")
+                return
             }
-            if let he = headerEnd, raw.count >= he + 4 + contentLength {
-                break
+            guard let n = receive(&buf) else {
+                sendError(408, "request_timeout")
+                return
+            }
+            if n <= 0 { return }
+            raw.append(buf, count: n)
+            if let range = raw.range(of: Data("\r\n\r\n".utf8)) {
+                headerEnd = range.lowerBound
             }
         }
 
         guard let he = headerEnd,
               let headerText = String(data: raw[..<he], encoding: .utf8) else { return }
-        let bodyStart = he + 4
-        let bodyEnd = min(raw.count, bodyStart + contentLength)
-        let reqBody = bodyEnd > bodyStart ? raw[bodyStart..<bodyEnd] : Data()
 
         let lines = headerText.components(separatedBy: "\r\n")
         guard let reqLine = lines.first else { return }
@@ -678,6 +735,18 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return
         }
 
+        // The body is read only now, after the caller authenticated on its headers.
+        let (contentLength, lengthError) = Self.parseContentLength(lines.dropFirst())
+        if lengthError != 0 {
+            sendError(lengthError, lengthError == 413 ? "request_too_large" : "invalid_content_length")
+            return
+        }
+        var reqBody = Data(raw[(he + 4)...].prefix(contentLength))
+        while reqBody.count < contentLength {
+            guard let n = receive(&buf, limit: contentLength - reqBody.count), n > 0 else { break }
+            reqBody.append(buf, count: n)
+        }
+
         if routeKey == "api/v1/events" && method == "GET" {
             guard cfg.agentMcpEnabled else {
                 sendHTTP(fd, status: 503, contentType: "application/json",
@@ -692,8 +761,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return
         }
 
+        let body = reqBody
         let resp = runAsyncBlocking {
-            await self.handleHTTP(method: method, routeKey: routeKey, body: Data(reqBody), cfg: cfg)
+            await self.handleHTTP(method: method, routeKey: routeKey, body: body, cfg: cfg)
         }
         sendHTTP(fd, status: resp.status, contentType: resp.contentType, body: resp.body,
                  extraHeaders: resp.extraHeaders, headOnly: method == "HEAD")

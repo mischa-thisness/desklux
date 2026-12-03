@@ -51,6 +51,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_VERSION = "1.3.0"
 DEFAULT_PORT = 18432
+# Listener limits (same values in DeskLuxWin and DeskLux.app): concurrent connections, live SSE
+# subscribers, seconds a client gets to send its request, and request body / header sizes.
+MAX_HTTP_CONNECTIONS = 32
+MAX_SSE_CLIENTS = 16
+REQUEST_READ_TIMEOUT = 10.0
+MAX_REQUEST_BODY_BYTES = 262144
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1370,9 +1376,12 @@ class DeskLuxAgentCore:
         self._sse_lock = threading.Lock()
         self._sse_queues: List["queue.Queue[Tuple[str, str]]"] = []
 
-    def subscribe_sse(self) -> "queue.Queue[Tuple[str, str]]":
+    def subscribe_sse(self) -> Optional["queue.Queue[Tuple[str, str]]"]:
+        """A new subscriber queue, or None when MAX_SSE_CLIENTS are already connected."""
         q: "queue.Queue[Tuple[str, str]]" = queue.Queue(maxsize=32)
         with self._sse_lock:
+            if len(self._sse_queues) >= MAX_SSE_CLIENTS:
+                return None
             self._sse_queues.append(q)
         return q
 
@@ -1620,6 +1629,9 @@ class DeskLuxAgentCore:
             return self._dispatch_tool(name, args)
         except ConfigUnreadableError as exc:
             return False, _config_unreadable_payload(str(exc))
+        except (ValueError, TypeError) as exc:
+            # For example {"nits": "abc"}: a client error, answered instead of dropping the request.
+            return False, {"ok": False, "error": "invalid_arguments", "detail": str(exc)}
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         if name == "desklux_status":
@@ -2591,9 +2603,30 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
 
     class DeskLuxHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Socket timeout for every read and write: an idle or stalled client cannot hold its thread.
+        timeout = REQUEST_READ_TIMEOUT
+        _response_started = False
 
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def send_response(self, code: int, message: Optional[str] = None) -> None:
+            self._response_started = True
+            super().send_response(code, message)
+
+        def _guarded(self, handler: Any, *args: Any) -> None:
+            """Runs a request handler; an unexpected error becomes a 500 JSON reply, not a dropped socket."""
+            try:
+                handler(*args)
+            except (ConnectionError, socket.timeout, TimeoutError):
+                self.close_connection = True
+            except Exception as exc:
+                self.close_connection = True
+                if not self._response_started:
+                    try:
+                        self._send_json(500, {"ok": False, "error": "internal_error", "detail": type(exc).__name__})
+                    except OSError:
+                        pass
 
         def _send_json(self, code: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None, head_only: bool = False) -> None:
             body = json.dumps(obj, separators=(",", ":")).encode("utf-8") if obj is not None else b""
@@ -2647,18 +2680,26 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
         def _route(self) -> str:
             return urllib.parse.urlsplit(self.path).path.strip("/").lower()
 
-        def _read_body(self) -> bytes:
-            raw_len = self.headers.get("Content-Length")
-            if not raw_len:
+        def _read_body(self) -> Optional[bytes]:
+            """The request body, or None after answering 400 / 413 for a bad or oversized Content-Length."""
+            values = self.headers.get_all("Content-Length") or []
+            if not values:
                 return b""
-            length = max(0, min(262144, int(raw_len)))
+            raw_len = values[0].strip()
+            if any(v.strip() != raw_len for v in values) or not re.fullmatch(r"[0-9]{1,12}", raw_len):
+                self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                return None
+            length = int(raw_len)
+            if length > MAX_REQUEST_BODY_BYTES:
+                self._send_json(413, {"ok": False, "error": "request_too_large", "max_bytes": MAX_REQUEST_BODY_BYTES})
+                return None
             return self.rfile.read(length) if length else b""
 
         def do_HEAD(self) -> None:
-            self._handle_get(head_only=True)
+            self._guarded(self._handle_get, True)
 
         def do_GET(self) -> None:
-            self._handle_get(head_only=False)
+            self._guarded(self._handle_get, False)
 
         def _handle_get(self, head_only: bool) -> None:
             if self._route() == SERVER_PROOF_ROUTE:
@@ -2725,6 +2766,16 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route}, head_only=head_only)
 
         def _handle_sse(self) -> None:
+            q = core.subscribe_sse()
+            if q is None:
+                self._send_json(503, {"ok": False, "error": "too_many_sse_clients"})
+                return
+            try:
+                self._stream_sse(q)
+            finally:
+                core.unsubscribe_sse(q)
+
+        def _stream_sse(self, q: "queue.Queue[Tuple[str, str]]") -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-transform")
@@ -2736,7 +2787,6 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             self.wfile.write(f"event: status\ndata: {initial}\n\n".encode("utf-8"))
             self.wfile.flush()
 
-            q = core.subscribe_sse()
             try:
                 while True:
                     try:
@@ -2748,10 +2798,11 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                         self.wfile.flush()
             except Exception:
                 pass
-            finally:
-                core.unsubscribe_sse(q)
 
         def do_DELETE(self) -> None:
+            self._guarded(self._handle_delete)
+
+        def _handle_delete(self) -> None:
             cfg = self._preflight()
             if cfg is None:
                 return
@@ -2761,6 +2812,10 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             self._send_json(405, {"ok": False, "error": "method_not_allowed"})
 
         def do_POST(self) -> None:
+            self._guarded(self._handle_post)
+
+        def _handle_post(self) -> None:
+            # Authenticate on the headers before the body is read.
             cfg = self._preflight()
             if cfg is None:
                 return
@@ -2770,6 +2825,8 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 return
             route = self._route()
             body = self._read_body()
+            if body is None:
+                return
 
             if route == "mcp":
                 extra = {"Mcp-Session-Id": core.session_id}
@@ -2832,6 +2889,33 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             if sys.platform == "win32" and exclusive is not None:
                 self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
             super().server_bind()
+
+        # At most MAX_HTTP_CONNECTIONS requests (SSE streams included) hold a thread; more get 503.
+        _slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+
+        def process_request(self, request: Any, client_address: Any) -> None:
+            if not self._slots.acquire(blocking=False):
+                body = b'{"ok":false,"error":"server_busy"}'
+                try:
+                    request.settimeout(1.0)
+                    request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
+                                    b"Cache-Control: no-store\r\nRetry-After: 1\r\nContent-Length: "
+                                    + str(len(body)).encode("ascii") + b"\r\nConnection: close\r\n\r\n" + body)
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._slots.release()
+                raise
+
+        def process_request_thread(self, request: Any, client_address: Any) -> None:
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
 
     srv = DeskLuxThreadingHTTPServer((host, port), DeskLuxHandler)
     srv.auth_throttle = throttle  # type: ignore[attr-defined]
