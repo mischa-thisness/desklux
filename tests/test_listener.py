@@ -39,7 +39,26 @@ def run_proxy(mcp, env, base_url, line, capsys):
 
 def test_proof_vector_is_shared_with_the_apps(mcp):
     # Same constant as ListenerTests.ProofMatchesTheSharedVector in DeskLuxWin.Tests.
-    assert mcp.server_proof(TOKEN, NONCE) == "ad669499d1f102c508c265f6e28fd9c2787c49e2f75b0ab42f836f56f6715cc3"
+    assert mcp.server_proof(TOKEN, NONCE, "127.0.0.1", 18432) ==         "b3884e84ea3003b62957f86deb9f85ee7db1e2df7b3f79650405ad8f4a99c660"
+
+
+@pytest.mark.parametrize("url,ip,port,ok", [
+    ("http://127.0.0.1:18432", "127.0.0.1", 18432, True),
+    ("http://127.0.0.1:18432", "::ffff:127.0.0.1", 18432, True),
+    ("http://127.0.0.1:18432", "127.0.0.1", 18433, False),
+    ("http://127.0.0.1:18432", "192.0.2.10", 18432, False),
+    ("http://127.0.0.1:18432", "::1", 18432, False),
+    ("http://localhost:18432", "::1", 18432, True),
+    ("http://localhost:18432", "192.0.2.10", 18432, False),
+    ("http://[::1]:18432", "::1", 18432, True),
+    ("http://192.0.2.10:18432", "192.0.2.10", 18432, True),
+    ("http://192.0.2.10:18432", "127.0.0.1", 18432, False),
+    ("http://127.0.0.1:18432", "not-an-ip", 18432, False),
+    ("http://127.0.0.1:18432", "127.0.0.1", True, False),
+    ("https://desk.example:8443", "127.0.0.1", 18432, True),
+])
+def test_proof_endpoint_must_be_the_address_connected_to(mcp, url, ip, port, ok):
+    assert mcp.proof_endpoint_matches(url, ip, port) is ok
 
 
 @pytest.mark.parametrize("query,status", [
@@ -50,7 +69,7 @@ def test_proof_vector_is_shared_with_the_apps(mcp):
 ])
 def test_proof_response_validates_nonce(mcp, env, query, status):
     cfg = mcp.ensure_valid_config({"agentRemoteToken": TOKEN})
-    assert mcp.server_proof_response(query, cfg)[0] == status
+    assert mcp.server_proof_response(query, cfg, "127.0.0.1", 18432)[0] == status
 
 
 @pytest.mark.parametrize("url,allowed", [
@@ -121,6 +140,45 @@ def test_proxy_never_sends_the_token_to_an_impostor(mcp, env, capsys):
     assert seen_auth == [None], "only the unauthenticated proof request may reach the impostor"
     assert out == [{"jsonrpc": "2.0", "id": 7, "error": {"code": -32001, "message": out[0]["error"]["message"]}}]
     assert "did not prove" in out[0]["error"]["message"]
+
+
+def test_proxy_never_sends_the_token_through_a_relaying_squatter(mcp, env, capsys):
+    """A program on the proxy's port that relays the proof check to the real server (listening on
+    another port or address) gets a valid HMAC for the real server's address, not its own."""
+    import urllib.request
+    real = serve(mcp.make_http_server("127.0.0.1", 0, mcp.DeskLuxAgentCore(port=0)))
+    real_base = f"http://127.0.0.1:{real.server_address[1]}"
+    seen_auth = []
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            seen_auth.append(self.headers.get("Authorization"))
+            with urllib.request.urlopen(real_base + self.path, timeout=5) as resp:
+                data = resp.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            seen_auth.append(self.headers.get("Authorization"))
+            self.send_response(500)
+            self.end_headers()
+
+    relay = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay))
+    try:
+        out = run_proxy(mcp, env, f"http://127.0.0.1:{relay.server_address[1]}",
+                        '{"jsonrpc":"2.0","id":9,"method":"tools/list"}', capsys)
+    finally:
+        for srv in (relay, real):
+            srv.shutdown()
+            srv.server_close()
+    assert seen_auth == [None], "the relayed proof must not unlock the token"
+    assert out[0]["error"]["code"] == -32001 and "did not prove" in out[0]["error"]["message"]
 
 
 def test_proxy_refuses_clear_text_token_to_remote_url(mcp, env, capsys):

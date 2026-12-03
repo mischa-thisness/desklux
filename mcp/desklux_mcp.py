@@ -2520,18 +2520,34 @@ def _is_host_allowed(host_header: Optional[str], token_valid: bool) -> bool:
 
 
 # Server identity proof (GET /api/v1/server-proof?nonce=<hex>). It is answered without the token and
-# returns HMAC-SHA256(token, context + nonce), so a stdio proxy can check that whatever answers on the
-# port holds the same API token before it sends that token. Same format in DeskLuxWin and DeskLux.app.
+# returns HMAC-SHA256(token, context + nonce + "|" + local_ip + "|" + local_port), where local_ip and
+# local_port are the address the server accepted that connection on. A stdio proxy checks the proof
+# and that the address is the one it connected to before it sends the token, so a program squatting
+# on the port cannot relay the check to the real server listening elsewhere (another address or
+# port, e.g. a Tailscale-only bind). Same format in DeskLuxWin and DeskLux.app.
 SERVER_PROOF_ROUTE = "api/v1/server-proof"
-SERVER_PROOF_CONTEXT = "desklux-server-proof-v1:"
+SERVER_PROOF_CONTEXT = "desklux-server-proof-v2:"
 _PROOF_NONCE_RE = re.compile(r"^[0-9a-f]{32,128}$")
 
 
-def server_proof(token: str, nonce: str) -> str:
-    return hmac.new(token.encode("utf-8"), (SERVER_PROOF_CONTEXT + nonce).encode("utf-8"), hashlib.sha256).hexdigest()
+def _parse_ip(text: Any) -> Optional[Any]:
+    """IP address object for text (scope id dropped, IPv4-mapped IPv6 as IPv4), or None."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        ip = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip
 
 
-def server_proof_response(query: str, cfg: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+def server_proof(token: str, nonce: str, local_ip: str, local_port: int) -> str:
+    message = f"{SERVER_PROOF_CONTEXT}{nonce}|{local_ip}|{int(local_port)}"
+    return hmac.new(token.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def server_proof_response(query: str, cfg: Dict[str, Any], local_ip: str, local_port: int) -> Tuple[int, Dict[str, Any]]:
     values = urllib.parse.parse_qs(query).get("nonce") or [""]
     nonce = values[0]
     if not _PROOF_NONCE_RE.match(nonce):
@@ -2539,7 +2555,38 @@ def server_proof_response(query: str, cfg: Dict[str, Any]) -> Tuple[int, Dict[st
     token = effective_remote_token(cfg)
     if not token:
         return 503, {"ok": False, "error": "no_api_token"}
-    return 200, {"ok": True, "alg": "hmac-sha256", "proof": server_proof(token, nonce)}
+    ip = _parse_ip(local_ip)
+    ip_text = str(ip) if ip is not None else str(local_ip)
+    return 200, {"ok": True, "alg": "hmac-sha256", "local_ip": ip_text, "local_port": int(local_port),
+                 "proof": server_proof(token, nonce, ip_text, local_port)}
+
+
+def proof_endpoint_matches(base_url: str, local_ip: Any, local_port: Any) -> bool:
+    """True when the address a proof was issued for is the one base_url connects to.
+
+    Over https the certificate already identifies the server (and a TLS proxy such as tailscale serve
+    reaches the app on another port), so only plain http is checked: same port, and the same IP for
+    an IP-literal URL or a loopback IP for localhost.
+    """
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.scheme.lower() == "https":
+        return True
+    if not isinstance(local_port, int) or isinstance(local_port, bool):
+        return False
+    try:
+        want_port = parts.port or 80
+    except ValueError:
+        return False
+    got = _parse_ip(local_ip)
+    if got is None or local_port != want_port:
+        return False
+    host = (parts.hostname or "").rstrip(".")
+    want = _parse_ip(host)
+    if want is not None:
+        return want == got
+    if host.lower() == "localhost":
+        return got.is_loopback
+    return True
 
 
 def _is_loopback_host(host: Optional[str]) -> bool:
@@ -2592,8 +2639,13 @@ def verify_live_server(base_url: str, token: str, timeout: float = 3.0) -> str:
         return "unreachable"
     except Exception:
         return "failed"
-    proof = data.get("proof") if isinstance(data, dict) else None
-    if isinstance(proof, str) and hmac.compare_digest(proof.encode("utf-8"), server_proof(token, nonce).encode("utf-8")):
+    if not isinstance(data, dict):
+        return "failed"
+    proof, local_ip, local_port = data.get("proof"), data.get("local_ip"), data.get("local_port")
+    if not (isinstance(proof, str) and isinstance(local_ip, str) and isinstance(local_port, int)):
+        return "failed"
+    expected = server_proof(token, nonce, local_ip, local_port)
+    if hmac.compare_digest(proof.encode("utf-8"), expected.encode("utf-8")) and proof_endpoint_matches(base_url, local_ip, local_port):
         return "ok"
     return "failed"
 
@@ -2705,7 +2757,9 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             if self._route() == SERVER_PROOF_ROUTE:
                 # Answered without the token: it is how a client checks this server before sending it.
                 if not self._reject_browser(head_only):
-                    code, payload = server_proof_response(urllib.parse.urlsplit(self.path).query, load_config())
+                    local_ip, local_port = self.connection.getsockname()[:2]
+                    code, payload = server_proof_response(urllib.parse.urlsplit(self.path).query, load_config(),
+                                                          local_ip, local_port)
                     self._send_json(code, payload, head_only=head_only)
                 return
             cfg = self._preflight(head_only=head_only)
@@ -3362,7 +3416,11 @@ def run_self_test() -> int:
                 conn.request("GET", f"/{SERVER_PROOF_ROUTE}?nonce={nonce}")
                 r = conn.getresponse()
                 proof = json.loads(r.read().decode("utf-8"))
-                assert r.status == 200 and proof["proof"] == server_proof("test-secret-token-xyz", nonce), proof
+                assert r.status == 200 and proof["local_ip"] == "127.0.0.1" and proof["local_port"] == port, proof
+                assert proof["proof"] == server_proof("test-secret-token-xyz", nonce, "127.0.0.1", port), proof
+                # A proof issued for another address or port (a squatter relaying the check) is refused
+                assert not proof_endpoint_matches(f"http://127.0.0.1:{port + 1}", "127.0.0.1", port)
+                assert not proof_endpoint_matches(f"http://127.0.0.1:{port}", "192.0.2.10", port)
                 conn.request("GET", f"/{SERVER_PROOF_ROUTE}?nonce=xyz")
                 r = conn.getresponse()
                 r.read()

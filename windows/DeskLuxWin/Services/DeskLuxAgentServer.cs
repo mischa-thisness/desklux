@@ -279,19 +279,34 @@ public sealed class DeskLuxAgentServer : IDisposable
     }
 
     // Server identity proof (GET /api/v1/server-proof?nonce=<hex>), answered without the token:
-    // HMAC-SHA256(token, context + nonce) lets a stdio proxy check that whatever answers on the port
-    // holds the same API token before it sends that token. Same format in desklux_mcp.py and DeskLux.app.
+    // HMAC-SHA256(token, context + nonce + "|" + localIp + "|" + localPort), where localIp/localPort is
+    // the address the server accepted that connection on. A stdio proxy checks the proof and that the
+    // address is the one it connected to before it sends the token, so a program squatting on the
+    // port cannot relay the check to the real server listening elsewhere (another address or port,
+    // e.g. a Tailscale-only bind). Same format in desklux_mcp.py and DeskLux.app.
     internal const string ServerProofRoute = "api/v1/server-proof";
-    internal const string ServerProofContext = "desklux-server-proof-v1:";
+    internal const string ServerProofContext = "desklux-server-proof-v2:";
 
-    internal static string ComputeServerProof(string token, string nonce) =>
+    internal static string ComputeServerProof(string token, string nonce, string localIp, int localPort) =>
         Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes(ServerProofContext + nonce))).ToLowerInvariant();
+            Encoding.UTF8.GetBytes(token),
+            Encoding.UTF8.GetBytes($"{ServerProofContext}{nonce}|{localIp}|{localPort.ToString(CultureInfo.InvariantCulture)}"))).ToLowerInvariant();
 
     internal static bool IsValidProofNonce(string? nonce) =>
         nonce is { Length: >= 32 and <= 128 } && nonce.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
-    internal static (int Status, object Body) ServerProofResponse(string queryString, DeskLuxConfig cfg)
+    /// <summary>IP text without scope id, IPv4-mapped IPv6 as IPv4; null when it is not an IP literal.</summary>
+    private static IPAddress? ParseProofIp(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        int pct = text.IndexOf('%');
+        if (!IPAddress.TryParse(pct >= 0 ? text[..pct] : text, out var ip)) return null;
+        if (ip.IsIPv4MappedToIPv6) return ip.MapToIPv4();
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6) ip.ScopeId = 0;
+        return ip;
+    }
+
+    internal static (int Status, object Body) ServerProofResponse(string queryString, DeskLuxConfig cfg, IPEndPoint? local)
     {
         string? nonce = null;
         foreach (string part in queryString.Split('&'))
@@ -306,7 +321,27 @@ public sealed class DeskLuxAgentServer : IDisposable
             return (400, new { ok = false, error = "invalid_nonce", detail = "nonce must be 32-128 lowercase hex characters" });
         string token = cfg.GetEffectiveRemoteToken();
         if (token.Length == 0) return (503, new { ok = false, error = "no_api_token" });
-        return (200, new { ok = true, alg = "hmac-sha256", proof = ComputeServerProof(token, nonce!) });
+        if (local == null) return (500, new { ok = false, error = "no_local_endpoint" });
+        string localIp = ParseProofIp(local.Address.ToString())?.ToString() ?? local.Address.ToString();
+        return (200, new { ok = true, alg = "hmac-sha256", local_ip = localIp, local_port = local.Port, proof = ComputeServerProof(token, nonce!, localIp, local.Port) });
+    }
+
+    /// <summary>
+    /// True when the address a proof was issued for is the one <paramref name="baseUrl"/> connects to.
+    /// Over https the certificate already identifies the server (and a TLS proxy such as tailscale serve
+    /// reaches the app on another port), so only plain http is checked: same port, and the same IP for
+    /// an IP-literal URL or a loopback IP for localhost.
+    /// </summary>
+    internal static bool ProofEndpointMatches(string baseUrl, string? localIp, int localPort)
+    {
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)) return false;
+        if (uri.Scheme == Uri.UriSchemeHttps) return true;
+        var got = ParseProofIp(localIp);
+        if (got == null || localPort != uri.Port) return false;
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+            return ParseProofIp(uri.Host.Trim('[', ']')) is { } want && want.Equals(got);
+        if (uri.Host.TrimEnd('.').Equals("localhost", StringComparison.OrdinalIgnoreCase)) return IPAddress.IsLoopback(got);
+        return true;
     }
 
     /// <summary>
@@ -337,7 +372,13 @@ public sealed class DeskLuxAgentServer : IDisposable
             if (!resp.IsSuccessStatusCode) return ServerCheck.Failed;
             var node = JsonNode.Parse(await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false));
             string? proof = node?["proof"]?.GetValueKind() == JsonValueKind.String ? node["proof"]!.GetValue<string>() : null;
-            return proof != null && ConstantTimeEquals(proof, ComputeServerProof(token, nonce)) ? ServerCheck.Ok : ServerCheck.Failed;
+            string? localIp = node?["local_ip"]?.GetValueKind() == JsonValueKind.String ? node["local_ip"]!.GetValue<string>() : null;
+            int? localPort = node?["local_port"]?.GetValueKind() == JsonValueKind.Number && node["local_port"]!.AsValue().TryGetValue(out int lp) ? lp : null;
+            if (proof == null || localIp == null || localPort == null) return ServerCheck.Failed;
+            return ConstantTimeEquals(proof, ComputeServerProof(token, nonce, localIp, localPort.Value)) &&
+                   ProofEndpointMatches(baseUrl, localIp, localPort.Value)
+                ? ServerCheck.Ok
+                : ServerCheck.Failed;
         }
         catch (HttpRequestException ex) when (ex.InnerException is not System.Security.Authentication.AuthenticationException)
         {
@@ -653,7 +694,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 // Answered without the token: it is how a client checks this server before sending it.
                 if (routeKey == ServerProofRoute && method is "GET" or "HEAD")
                 {
-                    var (proofStatus, proofBody) = ServerProofResponse(queryString, cfg);
+                    var (proofStatus, proofBody) = ServerProofResponse(queryString, cfg, client.Client.LocalEndPoint as IPEndPoint);
                     await WriteHttpResponseAsync(stream, proofStatus, "application/json",
                         JsonSerializer.SerializeToUtf8Bytes(proofBody, CompactJson), null, method == "HEAD", ct).ConfigureAwait(false);
                     return;

@@ -47,9 +47,27 @@ public sealed class ListenerTests : IDisposable
     [Fact]
     public void ProofMatchesTheSharedVector()
     {
-        // Same value as desklux_mcp.server_proof(TestToken, Nonce); DeskLux.app uses the same format.
-        Assert.Equal("ad669499d1f102c508c265f6e28fd9c2787c49e2f75b0ab42f836f56f6715cc3",
-            DeskLuxAgentServer.ComputeServerProof(TestToken, Nonce));
+        // Same value as desklux_mcp.server_proof(TestToken, Nonce, "127.0.0.1", 18432); DeskLux.app uses the same format.
+        Assert.Equal("b3884e84ea3003b62957f86deb9f85ee7db1e2df7b3f79650405ad8f4a99c660",
+            DeskLuxAgentServer.ComputeServerProof(TestToken, Nonce, "127.0.0.1", 18432));
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:18432", "127.0.0.1", 18432, true)]
+    [InlineData("http://127.0.0.1:18432", "::ffff:127.0.0.1", 18432, true)]
+    [InlineData("http://127.0.0.1:18432", "127.0.0.1", 18433, false)]
+    [InlineData("http://127.0.0.1:18432", "192.0.2.10", 18432, false)]
+    [InlineData("http://127.0.0.1:18432", "::1", 18432, false)]
+    [InlineData("http://localhost:18432", "::1", 18432, true)]
+    [InlineData("http://localhost:18432", "192.0.2.10", 18432, false)]
+    [InlineData("http://[::1]:18432", "::1", 18432, true)]
+    [InlineData("http://192.0.2.10:18432", "192.0.2.10", 18432, true)]
+    [InlineData("http://192.0.2.10:18432", "127.0.0.1", 18432, false)]
+    [InlineData("http://127.0.0.1:18432", "not-an-ip", 18432, false)]
+    [InlineData("https://desk.example:8443", "127.0.0.1", 18432, true)]
+    public void ProofEndpointMustBeTheAddressConnectedTo(string url, string ip, int port, bool ok)
+    {
+        Assert.Equal(ok, DeskLuxAgentServer.ProofEndpointMatches(url, ip, port));
     }
 
     [Theory]
@@ -60,7 +78,8 @@ public sealed class ListenerTests : IDisposable
     [InlineData("", 400)]
     public void ProofResponseValidatesTheNonce(string query, int status)
     {
-        var (code, _) = DeskLuxAgentServer.ServerProofResponse(query, new DeskLuxConfig { AgentRemoteToken = TestToken });
+        var (code, _) = DeskLuxAgentServer.ServerProofResponse(query, new DeskLuxConfig { AgentRemoteToken = TestToken },
+            new IPEndPoint(IPAddress.Loopback, 18432));
         Assert.Equal(status, code);
     }
 
@@ -204,7 +223,25 @@ public sealed class ListenerTests : IDisposable
         Assert.Equal(DeskLuxAgentServer.ServerCheck.Ok, await DeskLuxAgentServer.VerifyLiveServerAsync(http, baseUrl, TestToken));
         Assert.Equal(DeskLuxAgentServer.ServerCheck.Failed, await DeskLuxAgentServer.VerifyLiveServerAsync(http, baseUrl, "some-other-token"));
 
+        // A squatter on another port that relays the check gets a proof for the real server's port.
+        Assert.Equal(DeskLuxAgentServer.ServerCheck.Failed,
+            await DeskLuxAgentServer.VerifyLiveServerAsync(new HttpClient(new RelayHandler(port)), $"http://127.0.0.1:{port + 1}", TestToken));
+
         server.Stop();
         Assert.Equal(DeskLuxAgentServer.ServerCheck.Unreachable, await DeskLuxAgentServer.VerifyLiveServerAsync(http, baseUrl, TestToken));
+    }
+
+    /// <summary>Forwards every request to the real server's port, as a relaying squatter would.</summary>
+    private sealed class RelayHandler : HttpClientHandler
+    {
+        private readonly int _realPort;
+        public RelayHandler(int realPort) => _realPort = realPort;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var b = new UriBuilder(request.RequestUri!) { Port = _realPort };
+            request.RequestUri = b.Uri;
+            return base.SendAsync(request, cancellationToken);
+        }
     }
 }

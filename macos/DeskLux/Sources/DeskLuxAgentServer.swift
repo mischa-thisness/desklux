@@ -242,13 +242,17 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     }
 
     // Server identity proof (GET /api/v1/server-proof?nonce=<hex>), answered without the token:
-    // HMAC-SHA256(token, context + nonce) lets a stdio proxy check that whatever answers on the port
-    // holds the same API token before it sends that token. Same format in DeskLuxWin and desklux_mcp.py.
+    // HMAC-SHA256(token, context + nonce + "|" + localIP + "|" + localPort), where localIP/localPort is
+    // the address the server accepted that connection on. A stdio proxy checks the proof and that the
+    // address is the one it connected to before it sends the token, so a program squatting on the
+    // port cannot relay the check to the real server listening elsewhere (another address or port,
+    // e.g. a Tailscale-only bind). Same format in DeskLuxWin and desklux_mcp.py.
     static let serverProofRoute = "api/v1/server-proof"
-    static let serverProofContext = "desklux-server-proof-v1:"
+    static let serverProofContext = "desklux-server-proof-v2:"
 
-    static func serverProof(token: String, nonce: String) -> String {
-        let mac = HMAC<SHA256>.authenticationCode(for: Data((serverProofContext + nonce).utf8),
+    static func serverProof(token: String, nonce: String, localIP: String, localPort: Int) -> String {
+        let message = "\(serverProofContext)\(nonce)|\(localIP)|\(localPort)"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8),
                                                   using: SymmetricKey(data: Data(token.utf8)))
         return mac.map { String(format: "%02x", $0) }.joined()
     }
@@ -257,7 +261,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         (32...128).contains(nonce.utf8.count) && nonce.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
 
-    static func serverProofResponse(query: String, cfg: DeskLuxConfig) -> (status: Int, body: [String: Any]) {
+    static func serverProofResponse(query: String, cfg: DeskLuxConfig, localIP: String?, localPort: Int) -> (status: Int, body: [String: Any]) {
         var nonce = ""
         for part in query.split(separator: "&") where part.hasPrefix("nonce=") {
             nonce = String(part.dropFirst("nonce=".count))
@@ -268,7 +272,25 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
         let token = cfg.effectiveRemoteToken()
         guard !token.isEmpty else { return (503, ["ok": false, "error": "no_api_token"]) }
-        return (200, ["ok": true, "alg": "hmac-sha256", "proof": serverProof(token: token, nonce: nonce)])
+        guard let localIP else { return (500, ["ok": false, "error": "no_local_endpoint"]) }
+        return (200, ["ok": true, "alg": "hmac-sha256", "local_ip": localIP, "local_port": localPort,
+                      "proof": serverProof(token: token, nonce: nonce, localIP: localIP, localPort: localPort)])
+    }
+
+    /// IPv4 address and port the accepted socket `fd` is bound to (the listener is IPv4 only).
+    static func localEndpoint(of fd: Int32) -> (ip: String, port: Int)? {
+        var local = sockaddr_in()
+        var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &localLen)
+            }
+        }
+        guard rc == 0, local.sin_family == sa_family_t(AF_INET) else { return nil }
+        var addrCopy = local.sin_addr
+        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard let text = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)) else { return nil }
+        return (String(cString: text), Int(UInt16(bigEndian: local.sin_port)))
     }
 
     /// Content-Length of a request as (length, 0) or (0, HTTP error status). Repeated headers must agree,
@@ -703,7 +725,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         // Answered without the token: it is how a client checks this server before sending it.
         if routeKey == Self.serverProofRoute && (method == "GET" || method == "HEAD") {
             let query = rawPath.split(separator: "?", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
-            let proof = Self.serverProofResponse(query: query, cfg: cfg)
+            let local = Self.localEndpoint(of: fd)
+            let proof = Self.serverProofResponse(query: query, cfg: cfg, localIP: local?.ip, localPort: local?.port ?? 0)
             sendHTTP(fd, status: proof.status, contentType: "application/json",
                      body: Data(Self.encodeJSONString(proof.body, pretty: false).utf8),
                      headOnly: method == "HEAD")
