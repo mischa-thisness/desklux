@@ -71,6 +71,240 @@ final class AuthThrottle: @unchecked Sendable {
     }
 }
 
+/// Who is calling the agent API: transport (http, rest), client address, token label and scopes.
+struct AgentCaller: Sendable {
+    let transport: String
+    let client: String
+    let label: String
+    let scopes: Set<String>
+}
+
+/// The caller and tool call running on the current task (read by the confirmation prompt).
+struct AgentCallContext: Sendable {
+    let caller: AgentCaller
+    let tool: String
+    let action: String
+}
+
+/// A sensitive agent action waiting for the user's click in the menu bar app.
+struct AgentConfirmRequest: Sendable {
+    let reason: String
+    let summary: String
+    let tool: String
+    let action: String
+    let transport: String
+    let client: String
+    let token: String
+    let timeoutSeconds: Int
+
+    /// Text shown to the user.
+    var message: String {
+        "\(summary)\n\nRequested by token '\(token)' from \(client) (\(transport), \(tool) \(action)).\n" +
+            "Deny is chosen automatically after \(timeoutSeconds) seconds."
+    }
+}
+
+/// Scoped agent tokens, the audit trail of mutating tool calls and the confirmation rules. Same rules as
+/// AgentAccess in DeskLuxWin and mcp/desklux_mcp.py (see README "Agent access control"):
+/// - agentRemoteToken is the owner token ("default", scope admin). agentTokens adds named tokens with scopes
+///   read, brightness, power, admin. Every authenticated caller may read; brightness/power/admin add write
+///   rights and admin covers all. Entries with a bad or reserved label, a token shorter than
+///   `DeskLuxAgentServer.minRemoteTokenLength` or an unknown scope are ignored (fail closed).
+/// - Every call that needs more than read is appended to agent-audit.jsonl next to config.json (one JSON
+///   object per line, rotated to .1 at `auditLogMaxBytes`) and sent to SSE subscribers as "agent_activity".
+/// - With agentConfirmSensitive (default true) a peer change and a config push wait for a click in the menu
+///   bar app; no answer within `confirmTimeoutSeconds` means deny.
+enum AgentAccess {
+    static let scopes = ["read", "brightness", "power", "admin"]
+    static let adminScopes: Set<String> = ["admin"]
+    static let reservedLabels: Set<String> = ["default", "stdio", "loopback"]
+    static let auditLogName = "agent-audit.jsonl"
+    static let auditLogVersion = 1
+    static let auditLogMaxBytes = 1_048_576
+    static let confirmTimeoutSeconds = 30
+
+    // (default action, actions that only read, scope every other action needs) per tool.
+    private static let toolScopes: [String: (defaultAction: String, readActions: [String], writeScope: String)] = [
+        "desklux_status": ("get", ["*"], "read"),
+        "desklux_diagnostics": ("run", ["*"], "read"),
+        "desklux_brightness": ("get", ["get"], "brightness"),
+        "desklux_preset": ("apply", ["list"], "brightness"),
+        "desklux_display_power": ("status", ["status"], "power"),
+        "desklux_calibration": ("get", ["get"], "admin"),
+        "desklux_peers": ("list", ["list", "ping"], "admin"),
+        "desklux_sync": ("trigger_sync", [], "brightness"),
+        "desklux_schedule": ("get", ["get"], "brightness"),
+        "desklux_config": ("get", ["get"], "admin"),
+    ]
+
+    /// (action, required scope) of a tool call. Unknown tools need admin.
+    static func classifyToolCall(_ name: String, _ args: [String: Any]) -> (action: String, scope: String) {
+        let raw: String? = args["action"].flatMap { $0 is NSNull ? nil : (($0 as? String) ?? "\($0)") }
+        guard let entry = toolScopes[name] else { return (raw ?? "", "admin") }
+        let action = (raw ?? entry.defaultAction).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if entry.readActions.contains("*") || entry.readActions.contains(action) { return (action, "read") }
+        if name == "desklux_sync" && action == "push_config" { return (action, "admin") }
+        return (action, entry.writeScope)
+    }
+
+    static func scopeGranted(_ scopes: Set<String>, _ required: String) -> Bool {
+        required == "read" || scopes.contains("admin") || scopes.contains(required)
+    }
+
+    static func isValidLabel(_ label: String) -> Bool {
+        guard (1...64).contains(label.unicodeScalars.count) else { return false }
+        return label.unicodeScalars.allSatisfy { s in
+            (s >= "A" && s <= "Z") || (s >= "a" && s <= "z") || (s >= "0" && s <= "9") || s == "." || s == "_" || s == "-"
+        }
+    }
+
+    /// Usable entries of agentTokens; malformed ones are skipped.
+    static func namedTokens(_ cfg: DeskLuxConfig) -> [(label: String, token: String, scopes: Set<String>)] {
+        var result: [(label: String, token: String, scopes: Set<String>)] = []
+        for entry in cfg.agentTokens {
+            let label = entry.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let token = entry.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidLabel(label), !reservedLabels.contains(label.lowercased()) else { continue }
+            guard token.count >= DeskLuxAgentServer.minRemoteTokenLength, !entry.scopes.isEmpty else { continue }
+            let clean = entry.scopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            guard clean.allSatisfy({ scopes.contains($0) }) else { continue }
+            result.append((label, token, Set(clean)))
+        }
+        return result
+    }
+
+    /// (label, scopes) for a presented token: the owner token first, then agentTokens; nil when none
+    /// matches. Every candidate is compared in constant time.
+    static func matchToken(_ token: String?, cfg: DeskLuxConfig) -> (label: String, scopes: Set<String>)? {
+        let presented = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !presented.isEmpty else { return nil }
+        var found: (label: String, scopes: Set<String>)?
+        let owner = cfg.effectiveRemoteToken()
+        if !owner.isEmpty && DeskLuxAgentServer.constantTimeEquals(presented, owner) {
+            found = ("default", adminScopes)
+        }
+        for candidate in namedTokens(cfg) {
+            if DeskLuxAgentServer.constantTimeEquals(presented, candidate.token) && found == nil {
+                found = (candidate.label, candidate.scopes)
+            }
+        }
+        return found
+    }
+
+    static var auditLogURL: URL {
+        DeskLuxConfig.configDir.appendingPathComponent(auditLogName, isDirectory: false)
+    }
+
+    static func auditTimestamp() -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        f.timeZone = TimeZone(identifier: "UTC")
+        return f.string(from: Date())
+    }
+
+    private static let auditLock = NSLock()
+
+    /// Appends one JSON line (file mode 0600), rotating the log to .1 first when it would pass
+    /// `auditLogMaxBytes`. Never throws: an unwritable log must not break the tool call.
+    static func appendAuditEntry(_ entry: [String: Any]) {
+        guard let json = try? JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
+        var line = json
+        line.append(0x0A)
+        let url = auditLogURL
+        let fm = FileManager.default
+        auditLock.withLock {
+            do {
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+                if size > 0 && size + line.count > auditLogMaxBytes {
+                    let rotated = url.path + ".1"
+                    try? fm.removeItem(atPath: rotated)
+                    try fm.moveItem(atPath: url.path, toPath: rotated)
+                }
+                if !fm.fileExists(atPath: url.path) {
+                    _ = fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                }
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
+                _ = try handle.seekToEnd()
+                try handle.write(contentsOf: line)
+            } catch {
+                NSLog("DeskLux: agent audit log not written: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The newest audit entries (oldest first), at most `limit`, from the log and its rotated copy.
+    static func readAuditEntries(limit: Int = 20) -> [[String: Any]] {
+        guard limit > 0 else { return [] }
+        var lines: [Substring] = []
+        for path in [auditLogURL.path, auditLogURL.path + ".1"] {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            lines.insert(contentsOf: text.split(separator: "\n"), at: 0)
+            if lines.count >= limit { break }
+        }
+        return lines.suffix(limit).compactMap { line in
+            (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+        }
+    }
+
+    /// One audit line per entry for the menu ("time  token@client  tool action  outcome").
+    static func formatAuditEntries(_ entries: [[String: Any]]) -> String {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let printer = DateFormatter()
+        printer.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var out = ""
+        for e in entries {
+            func str(_ key: String) -> String { e[key] as? String ?? "" }
+            var ts = str("ts")
+            if let date = parser.date(from: ts) { ts = printer.string(from: date) }
+            let outcome = str("outcome")
+            let error = str("error")
+            out += "\(ts)  \(str("token"))@\(str("client"))  \(str("tool").replacingOccurrences(of: "desklux_", with: "")) \(str("action"))  \(outcome)"
+            if outcome != "ok" && !error.isEmpty { out += " (\(error))" }
+            out += "\n"
+        }
+        return out
+    }
+
+    static func confirmationError(_ code: String, reason: String) -> [String: Any] {
+        let hint: String
+        switch code {
+        case "confirmation_denied":
+            hint = "The user declined this action in the DeskLux app."
+        case "confirmation_timeout":
+            hint = "Nobody confirmed this action in the DeskLux app within \(confirmTimeoutSeconds) seconds, so it was refused."
+        case "confirmation_busy":
+            hint = "Another agent action is waiting for the user's confirmation; try again later."
+        default:
+            hint = "This action needs a click in the DeskLux app, and no app window is available to ask. " +
+                "The user can set agentConfirmSensitive=false in config.json to allow it without confirmation."
+        }
+        return ["ok": false, "error": code, "confirmation_required": reason, "hint": hint]
+    }
+}
+
+/// Resumes a confirmation wait exactly once (answer or timeout, whichever comes first).
+private final class ConfirmResume: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String, Never>?
+
+    init(_ continuation: CheckedContinuation<String, Never>) { self.continuation = continuation }
+
+    func resume(_ outcome: String) {
+        let c = lock.withLock { () -> CheckedContinuation<String, Never>? in
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        c?.resume(returning: outcome)
+    }
+}
+
+/// Asks the user to allow a sensitive agent action; call the completion with true to allow.
+typealias AgentConfirmHandler = @Sendable (AgentConfirmRequest, @escaping @Sendable (Bool) -> Void) -> Void
+
 final class DeskLuxAgentServer: @unchecked Sendable {
     static let serverVersion = "1.3.0"
     static let supportedProtocols: Set<String> = [
@@ -200,17 +434,27 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     /// (or DESKLUX_REQUIRE_TOKEN=0), which restores unauthenticated loopback access. Non-loopback
     /// callers always need it. `tokenValid` tells whether the caller proved it holds the token.
     static func authorizeRequest(isLoopback: Bool, token: String?, authHeaderPresent: Bool, cfg: DeskLuxConfig) -> (allowed: Bool, tokenValid: Bool) {
-        let expected = cfg.effectiveRemoteToken()
-        let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let valid = !expected.isEmpty && !tok.isEmpty && constantTimeEquals(tok, expected)
+        let auth = authorizeCaller(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg)
+        return (auth.allowed, auth.tokenValid)
+    }
+
+    /// Like `authorizeRequest`, plus who the caller is: the owner token (agentRemoteToken) is "default" with
+    /// full rights, a named agentTokens entry brings its label and scopes, and unauthenticated loopback (only
+    /// with the auth opt-out) is "loopback" with full rights.
+    static func authorizeCaller(isLoopback: Bool, token: String?, authHeaderPresent: Bool, cfg: DeskLuxConfig)
+        -> (allowed: Bool, tokenValid: Bool, label: String, scopes: Set<String>) {
+        let match = AgentAccess.matchToken(token, cfg: cfg)
+        let valid = match != nil
+        let label = match?.label ?? ""
+        let scopes = match?.scopes ?? []
         if !isLoopback || cfg.isTokenAuthRequired() {
-            return (valid, valid)
+            return (valid, valid, label, scopes)
         }
         // Opt-out: a caller that presents a token while one is configured is still checked strictly.
-        if authHeaderPresent && !expected.isEmpty {
-            return (valid, valid)
+        if authHeaderPresent && (!cfg.effectiveRemoteToken().isEmpty || !AgentAccess.namedTokens(cfg).isEmpty) {
+            return (valid, valid, label, scopes)
         }
-        return (true, false)
+        return (true, false, "loopback", AgentAccess.adminScopes)
     }
 
     /// True for a browser request issued by another site (Sec-Fetch-Site other than none / same-origin).
@@ -742,7 +986,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                      headOnly: method == "HEAD")
             return
         }
-        let auth = Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg)
+        let auth = Self.authorizeCaller(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg)
         if auth.tokenValid { authThrottle.recordSuccess(remoteIP) }
         guard auth.allowed else {
             if authHeaderPresent { authThrottle.recordFailure(remoteIP) }
@@ -786,8 +1030,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
 
         let body = reqBody
+        let caller = AgentCaller(transport: routeKey == "mcp" ? "http" : "rest", client: remoteIP,
+                                 label: auth.label, scopes: auth.scopes)
         let resp = runAsyncBlocking {
-            await self.handleHTTP(method: method, routeKey: routeKey, body: body, cfg: cfg)
+            await self.handleHTTP(method: method, routeKey: routeKey, body: body, cfg: cfg, caller: caller)
         }
         sendHTTP(fd, status: resp.status, contentType: resp.contentType, body: resp.body,
                  extraHeaders: resp.extraHeaders, headOnly: method == "HEAD")
@@ -810,7 +1056,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         method: String,
         routeKey: String,
         body: Data,
-        cfg: DeskLuxConfig
+        cfg: DeskLuxConfig,
+        caller: AgentCaller
     ) async -> (status: Int, contentType: String, body: Data, extraHeaders: [String: String]) {
         if routeKey == ".well-known/agent.json" {
             guard method == "GET" || method == "HEAD" else {
@@ -851,7 +1098,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             guard method == "POST" else {
                 return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
             }
-            return await handleMcpRpcHTTP(body: body, extraHeaders: extra)
+            return await handleMcpRpcHTTP(body: body, extraHeaders: extra, caller: caller)
         }
 
         if method == "GET" || method == "HEAD" {
@@ -865,7 +1112,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             case "api/v1/config":
                 return jsonResp(200, sanitizedConfigDict())
             case "api/v1/diagnostics":
-                let (_, diag) = await executeDiagnostics(["check_peer": true])
+                let (_, diag) = await executeTool(name: "desklux_diagnostics", args: ["check_peer": true], caller: caller)
                 return jsonResp(200, diag)
             default:
                 break
@@ -897,7 +1144,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     }
                     args = obj
                 }
-                let (ok, payload) = await executeTool(name: toolName, args: args)
+                let (ok, payload) = await executeTool(name: toolName, args: args, caller: caller)
                 return jsonResp(ok ? 200 : 400, payload)
             }
         }
@@ -907,7 +1154,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
     // MARK: - MCP JSON-RPC 2.0
 
-    private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) async -> (Int, String, Data, [String: String]) {
+    private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String], caller: AgentCaller) async -> (Int, String, Data, [String: String]) {
         guard !body.isEmpty,
               let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
             return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
@@ -953,7 +1200,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         case "tools/call":
             let toolName = params["name"] as? String ?? ""
             let args = params["arguments"] as? [String: Any] ?? [:]
-            let (ok, payload) = await executeTool(name: toolName, args: args)
+            let (ok, payload) = await executeTool(name: toolName, args: args, caller: caller)
             let prettyText = Self.encodeJSONString(payload, pretty: true)
             let result: [String: Any] = [
                 "content": [["type": "text", "text": prettyText]],
@@ -1101,11 +1348,109 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         ]
     }
 
-    private func executeTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
+    /// The caller and tool call running on the current task (for the confirmation prompt).
+    @TaskLocal static var currentCall: AgentCallContext? = nil
+
+    private var confirmHandlerStorage: AgentConfirmHandler?
+    private var confirmPending = false
+
+    /// Asks the user to approve a sensitive agent action (set by the menu bar app). Nil refuses every such
+    /// action while agentConfirmSensitive is on.
+    var confirmHandler: AgentConfirmHandler? {
+        get { stateLock.withLock { confirmHandlerStorage } }
+        set { stateLock.withLock { confirmHandlerStorage = newValue } }
+    }
+
+    /// Runs one tool call for `caller`. Kill switch, scope check, audit log and confirmation live here so
+    /// /mcp and REST both honour them. Calls that only read are not logged.
+    private func executeTool(name: String, args: [String: Any], caller: AgentCaller) async -> (Bool, [String: Any]) {
+        let (action, scope) = AgentAccess.classifyToolCall(name, args)
+        let result = await executeScoped(name: name, args: args, caller: caller, action: action, scope: scope)
+        if scope != "read" {
+            audit(caller: caller, name: name, action: action, scope: scope, ok: result.0, payload: result.1)
+        }
+        return result
+    }
+
+    private func audit(caller: AgentCaller, name: String, action: String, scope: String, ok: Bool, payload: [String: Any]) {
+        let error = payload["error"] as? String
+        let denied = error == "insufficient_scope" || error == "agent_mcp_disabled" || (error?.hasPrefix("confirmation_") ?? false)
+        let entry: [String: Any] = [
+            "v": AgentAccess.auditLogVersion,
+            "ts": AgentAccess.auditTimestamp(),
+            "app": "macos",
+            "transport": caller.transport,
+            "client": caller.client,
+            "token": caller.label,
+            "tool": name,
+            "action": action,
+            "scope": scope,
+            "outcome": ok ? "ok" : (denied ? "denied" : "error"),
+            "error": ok ? NSNull() : (error ?? "failed"),
+        ]
+        AgentAccess.appendAuditEntry(entry)
+        broadcastSseEvent("agent_activity", jsonData: Self.encodeJSONString(entry, pretty: false))
+    }
+
+    /// Nil when the sensitive action may proceed, else the error payload. Asks the user through
+    /// `confirmHandler` when agentConfirmSensitive is on; no handler, a refusal, another pending request
+    /// or no answer within `AgentAccess.confirmTimeoutSeconds` denies.
+    private func confirmSensitive(reason: String, summary: String) async -> [String: Any]? {
+        guard DeskLuxConfig.load().agentConfirmSensitive else { return nil }
+        guard let handler = confirmHandler else {
+            return AgentAccess.confirmationError("confirmation_unavailable", reason: reason)
+        }
+        let call = Self.currentCall
+        let timeout = AgentAccess.confirmTimeoutSeconds
+        let request = AgentConfirmRequest(
+            reason: reason, summary: summary, tool: call?.tool ?? "", action: call?.action ?? "",
+            transport: call?.caller.transport ?? "", client: call?.caller.client ?? "",
+            token: call?.caller.label ?? "", timeoutSeconds: timeout)
+        let claimed = stateLock.withLock { () -> Bool in
+            if confirmPending { return false }
+            confirmPending = true
+            return true
+        }
+        guard claimed else { return AgentAccess.confirmationError("confirmation_busy", reason: reason) }
+        let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
+            let once = ConfirmResume(continuation)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(timeout)) {
+                once.resume("timeout")
+            }
+            handler(request) { allowed in once.resume(allowed ? "allowed" : "denied") }
+        }
+        stateLock.withLock { confirmPending = false }
+        switch outcome {
+        case "allowed": return nil
+        case "timeout": return AgentAccess.confirmationError("confirmation_timeout", reason: reason)
+        default: return AgentAccess.confirmationError("confirmation_denied", reason: reason)
+        }
+    }
+
+    private func executeScoped(name: String, args: [String: Any], caller: AgentCaller, action: String, scope: String) async -> (Bool, [String: Any]) {
         // Kill switch lives in the shared dispatcher so every transport honours it.
         if let disabled = Self.agentDisabledPayload(DeskLuxConfig.load()) {
             return (false, disabled)
         }
+        if !AgentAccess.scopeGranted(caller.scopes, scope) {
+            return (false, [
+                "ok": false,
+                "error": "insufficient_scope",
+                "tool": name,
+                "action": action,
+                "required_scope": scope,
+                "token": caller.label,
+                "token_scopes": caller.scopes.sorted(),
+                "hint": "This API token does not allow this action. The user grants scopes in agentTokens in config.json.",
+            ])
+        }
+        let context = AgentCallContext(caller: caller, tool: name, action: action)
+        return await Self.$currentCall.withValue(context) {
+            await executeChecked(name: name, args: args)
+        }
+    }
+
+    private func executeChecked(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
         if let badField = Self.firstInvalidNumber(args) {
             return (false, [
                 "ok": false,
@@ -1572,6 +1917,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             if let urlError = MeshTokenGuard.validatePeerURL(url) {
                 return (false, ["ok": false, "error": urlError, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."])
             }
+            if let refused = await confirmSensitive(reason: "peer_change", summary: "Set peer '\(name)' to \(url)") {
+                return (false, refused)
+            }
+            cfg = DeskLuxConfig.load() // the user may have taken a while to answer
             if let idx = cfg.peers.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) {
                 cfg.peers[idx].os = os
                 cfg.peers[idx].url = url
@@ -1592,6 +1941,13 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         if action == "remove" {
             let name = (Self.strArg(args, "name") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return (false, ["ok": false, "error": "missing_name"]) }
+            guard cfg.peers.contains(where: { $0.name.lowercased() == name.lowercased() }) else {
+                return (false, ["ok": false, "action": "remove", "name": name, "removed": 0])
+            }
+            if let refused = await confirmSensitive(reason: "peer_change", summary: "Remove peer '\(name)'") {
+                return (false, refused)
+            }
+            cfg = DeskLuxConfig.load()
             let before = cfg.peers.count
             cfg.peers.removeAll { $0.name.lowercased() == name.lowercased() }
             let removed = before - cfg.peers.count
@@ -1632,6 +1988,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             notifyMutated()
             return (true, ["ok": true, "action": action, "primary_source": src])
         case "push_config":
+            let peerName = cfg.resolveWindowsPeerEndpoint().name
+            if let refused = await confirmSensitive(reason: "config_push", summary: "Push this Mac's settings to peer '\(peerName)'") {
+                return (false, refused)
+            }
+            cfg = DeskLuxConfig.load()
             guard let json = cfg.toJSONString() else { return (false, ["ok": false, "error": "encode_failed"]) }
             let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
             return (ok, ["ok": ok, "action": action, "detail": detail])

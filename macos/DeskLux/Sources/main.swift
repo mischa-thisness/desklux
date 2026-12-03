@@ -49,6 +49,12 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
                 await self?.model.refreshAll(showStatus: false)
             }
         }
+        agentServer.confirmHandler = { request, completion in
+            DispatchQueue.main.async {
+                let allowed = MainActor.assumeIsolated { DeskLuxAppDelegate.askAgentConfirmation(request) }
+                completion(allowed)
+            }
+        }
         agentServer.start()
         osdController = DeskLuxOsdController()
         calibrationStudio = CalibrationStudioController()
@@ -339,6 +345,8 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         menu.addItem(withTitle: "Refresh All 3 Displays", action: #selector(menuRefresh), keyEquivalent: "")
         menu.addItem(withTitle: model.pushConfigButtonLabel, action: #selector(menuPushConfig), keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Recent Agent Activity…", action: #selector(menuAgentActivity), keyEquivalent: "")
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit DeskLux", action: #selector(menuQuit), keyEquivalent: "q")
 
         for item in menu.items {
@@ -413,6 +421,64 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
     @objc private func menuRefresh() { Task { await model.refreshAll(showStatus: true) } }
     @objc private func menuPushConfig() { Task { await model.pushConfigToLegion() } }
     @objc private func menuQuit() { NSApp.terminate(nil) }
+
+    /// The last 20 mutating agent calls from the audit log (agent-audit.jsonl next to config.json).
+    @objc private func menuAgentActivity() {
+        let entries = AgentAccess.readAuditEntries(limit: 20)
+        let alert = NSAlert()
+        alert.messageText = "Recent Agent Activity"
+        let listing = entries.isEmpty ? "No agent changes recorded yet.\n" : AgentAccess.formatAuditEntries(entries)
+        alert.informativeText = listing + "\nFull log: " + AgentAccess.auditLogURL.path
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    /// Asks the user to allow a sensitive agent action (peer change, config push). Deny is the default
+    /// button and is chosen automatically when the countdown ends.
+    static func askAgentConfirmation(_ request: AgentConfirmRequest) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "DeskLux: allow agent action?"
+        alert.informativeText = "An AI agent wants to do something that needs your approval:\n\n" + request.message
+        let countdown = AgentConfirmCountdown(
+            button: alert.addButton(withTitle: "Deny"), secondsLeft: max(1, request.timeoutSeconds))
+        alert.addButton(withTitle: "Allow")
+        let timer = Timer(timeInterval: 1, repeats: true) { t in
+            MainActor.assumeIsolated {
+                if !countdown.tick() {
+                    t.invalidate()
+                    NSApp.abortModal()
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        timer.invalidate()
+        return response == .alertSecondButtonReturn
+    }
+}
+
+/// Counts down the Deny button of the agent confirmation alert.
+@MainActor
+private final class AgentConfirmCountdown {
+    private let button: NSButton
+    private var secondsLeft: Int
+
+    init(button: NSButton, secondsLeft: Int) {
+        self.button = button
+        self.secondsLeft = secondsLeft
+        button.title = "Deny (\(secondsLeft))"
+    }
+
+    /// False once the time is up.
+    func tick() -> Bool {
+        secondsLeft -= 1
+        guard secondsLeft > 0 else { return false }
+        button.title = "Deny (\(secondsLeft))"
+        return true
+    }
 }
 
 // Headless CLI fast-path (runs without spawning AppKit GUI or menu bar icon)
