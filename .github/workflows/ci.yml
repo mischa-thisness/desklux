@@ -85,7 +85,8 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed="$(git diff --name-only $range)"
+          # --no-renames lists both paths of a rename, so renaming code to *.md still counts as code.
+          changed="$(git diff --name-only --no-renames $range)"
           printf '%s\n' "$changed"
           if [ -z "$changed" ] || printf '%s\n' "$changed" | grep -vE '(\.md$|^docs/)' | grep -q .; then
             code=true
