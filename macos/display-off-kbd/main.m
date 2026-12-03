@@ -18,16 +18,124 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <libproc.h>
+#import <limits.h>
 #import <signal.h>
 #import <spawn.h>
 #import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
 #import <unistd.h>
 
 extern char **environ;
 
-static NSString *const kPidFile = @"/tmp/display-off-kbd.pid";
-static NSString *const kKeepAwakeFile = @"/tmp/display-off-kbd.keepawake";
-static NSString *const kLogFile = @"/tmp/display-off-kbd.log";
+// Pid, keep-awake and log files live in a private per-user directory (<per-user temp dir>/DeskLux,
+// mode 0700), not in /tmp, and are opened with O_NOFOLLOW: another account cannot plant a pid file
+// for us to signal or a symlink that makes us overwrite one of our own files.
+static NSString *const kPidName = @"display-off-kbd.pid";
+static NSString *const kKeepAwakeName = @"display-off-kbd.keepawake";
+static NSString *const kLogName = @"display-off-kbd.log";
+static const off_t kLogMaxBytes = 256 * 1024;
+
+/// <per-user temp dir>/DeskLux, created with mode 0700 and owned by this user, or nil (then no
+/// state or log file is written at all).
+static NSString *privateStateDir(void) {
+    static NSString *dir = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char buf[PATH_MAX];
+        size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, buf, sizeof(buf));
+        NSString *base = (n > 0 && n <= sizeof(buf)) ? [NSString stringWithUTF8String:buf] : nil;
+        if (base.length == 0) base = NSTemporaryDirectory();
+        if (base.length == 0) return;
+        NSString *candidate = [base stringByAppendingPathComponent:@"DeskLux"];
+        const char *path = candidate.fileSystemRepresentation;
+        if (mkdir(path, 0700) != 0 && errno != EEXIST) return;
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return;
+        if ((st.st_mode & 077) != 0 && chmod(path, 0700) != 0) return;
+        dir = candidate;
+    });
+    return dir;
+}
+
+/// Opens a file in the private state directory without following a symlink. Only a regular file
+/// owned by this user with a single link is accepted; new files get mode 0600.
+static int openStateFile(NSString *name, int flags) {
+    NSString *dir = privateStateDir();
+    if (!dir) return -1;
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    int fd = open(path.fileSystemRepresentation, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static pid_t readPidFile(NSString *name) {
+    int fd = openStateFile(name, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    char *end = NULL;
+    long v = strtol(buf, &end, 10);
+    if (end == buf || v <= 1 || v > INT_MAX) return 0;
+    return (pid_t)v;
+}
+
+static void writePidFile(NSString *name) {
+    int fd = openStateFile(name, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) return;
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+    if (len > 0 && write(fd, buf, (size_t)len) < 0) {
+        // Best effort: without a pid file the next run cannot replace this guard, nothing worse.
+    }
+    close(fd);
+}
+
+static void removeStateFile(NSString *name) {
+    NSString *dir = privateStateDir();
+    if (!dir) return;
+    unlink([dir stringByAppendingPathComponent:name].fileSystemRepresentation);
+}
+
+/// The log, appended to (or emptied with `truncate`); it starts over once it passes kLogMaxBytes.
+static FILE *openLogFile(BOOL truncate) {
+    int fd = openStateFile(kLogName, O_WRONLY | O_CREAT | O_APPEND);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (truncate || (fstat(fd, &st) == 0 && st.st_size > kLogMaxBytes)) {
+        if (ftruncate(fd, 0) != 0) {
+            close(fd);
+            return NULL;
+        }
+    }
+    FILE *fp = fdopen(fd, "a");
+    if (!fp) close(fd);
+    return fp;
+}
+
+/// True only for another running display-off-kbd. A stale pid file (guard killed, PID reused) or
+/// one written by someone else must never make us signal an unrelated process.
+static BOOL pidIsDisplayOffKbd(pid_t pid) {
+    if (pid <= 1 || pid == getpid()) return NO;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    char selfPath[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, path, (uint32_t)sizeof(path)) <= 0) return NO;
+    if (proc_pidpath(getpid(), selfPath, (uint32_t)sizeof(selfPath)) <= 0) return NO;
+    const char *a = strrchr(path, '/');
+    const char *b = strrchr(selfPath, '/');
+    return strcmp(a ? a + 1 : path, b ? b + 1 : selfPath) == 0;
+}
 
 typedef NS_ENUM(NSInteger, WakeAssertionKind) {
     WakeKindNone = 0,
@@ -376,8 +484,7 @@ static BOOL acquireKeepAwakeAssertion(void) {
     );
     if (rc == kIOReturnSuccess && aid != kIOPMNullAssertionID) {
         gKeepAwakeAssertion = aid;
-        NSString *myPid = [NSString stringWithFormat:@"%d\n", getpid()];
-        [myPid writeToFile:kKeepAwakeFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        writePidFile(kKeepAwakeName);
         logMsg(@"Acquired PreventUserIdleSystemSleep assertion (id=%u) — machine stays awake while displays sleep", aid);
         return YES;
     }
@@ -392,9 +499,8 @@ static void releaseKeepAwakeAssertion(void) {
         IOReturn rc = IOPMAssertionRelease(aid);
         logMsg(@"Released PreventUserIdleSystemSleep assertion (id=%u, rc=0x%x)", aid, rc);
     }
-    NSString *existing = [NSString stringWithContentsOfFile:kKeepAwakeFile encoding:NSUTF8StringEncoding error:nil];
-    if (existing && existing.intValue == getpid()) {
-        [[NSFileManager defaultManager] removeItemAtPath:kKeepAwakeFile error:nil];
+    if (readPidFile(kKeepAwakeName) == getpid()) {
+        removeStateFile(kKeepAwakeName);
     }
 }
 
@@ -453,9 +559,8 @@ static void releaseAllAndExit(BOOL wake, NSString *reason) {
     releaseKeepAwakeAssertion();
 
     // Remove PID file only if it still points to us
-    NSString *existing = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
-    if (existing && existing.intValue == getpid()) {
-        [[NSFileManager defaultManager] removeItemAtPath:kPidFile error:nil];
+    if (readPidFile(kPidName) == getpid()) {
+        removeStateFile(kPidName);
     }
 
     logMsg(@"Released all seized pointer devices (%@). Displays: %@", reason ?: @"done", displayStatesSummary());
@@ -531,8 +636,8 @@ static void hidKeyboardCallback(void *ctx, IOReturn result, void *sender, IOHIDV
                   || (usagePage == 0x00FF && usage == 0x03);
 
     if (isRealKey && intVal == 1) {
-        NSString *prod = dev ? hidStringProp(dev, CFSTR(kIOHIDProductKey)) : @"unknown";
-        triggerKeyboardWake([NSString stringWithFormat:@"IOHID keyboard '%@' UP=0x%x U=0x%x", prod, usagePage, usage]);
+        // Which key woke the displays is not logged.
+        triggerKeyboardWake(@"IOHID keyboard key-down");
     }
 }
 
@@ -644,8 +749,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (CFAbsoluteTimeGetCurrent() - gStartTime < 0.60) {
             return event;
         }
-        int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-        triggerKeyboardWake([NSString stringWithFormat:@"CGEventTap type=%u keycode=%lld", (unsigned)type, keycode]);
+        triggerKeyboardWake(type == kCGEventKeyDown ? @"CGEventTap keyDown" : @"CGEventTap flagsChanged");
         // Swallow the waking keyDown so pressing Space/Enter doesn't type into focused app;
         // let flagsChanged pass through so modifiers don't stick.
         return (type == kCGEventKeyDown) ? NULL : event;
@@ -797,15 +901,16 @@ static dispatch_source_t installSignalSource(int sig, BOOL wakeOnExit) {
 }
 
 static void stopExistingInstance(BOOL wake) {
-    NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
-    if (pidStr.length > 0) {
-        pid_t oldPid = (pid_t)pidStr.intValue;
-        if (oldPid > 1 && oldPid != getpid() && kill(oldPid, 0) == 0) {
+    pid_t oldPid = readPidFile(kPidName);
+    if (oldPid > 0) {
+        if (pidIsDisplayOffKbd(oldPid)) {
             kill(oldPid, wake ? SIGTERM : SIGUSR1);
             usleep(200000);
+        } else if (oldPid != getpid()) {
+            logMsg(@"Ignoring stale pid file: pid %d is not display-off-kbd", (int)oldPid);
         }
-        [[NSFileManager defaultManager] removeItemAtPath:kPidFile error:nil];
-        [[NSFileManager defaultManager] removeItemAtPath:kKeepAwakeFile error:nil];
+        removeStateFile(kPidName);
+        removeStateFile(kKeepAwakeName);
     }
     if (wake) {
         wakeDisplaysNow();
@@ -878,6 +983,30 @@ static int runSelfTest(void) {
     printf("[%s] freshness case E (stale 20s old assertion): %d\n", cE ? "PASS" : "FAIL", cE);
     if (!cE) failures++;
 
+    // Private state directory and pid checks
+    NSString *dir = privateStateDir();
+    struct stat dst;
+    BOOL dirOk = dir && lstat(dir.fileSystemRepresentation, &dst) == 0 && S_ISDIR(dst.st_mode)
+              && dst.st_uid == getuid() && (dst.st_mode & 077) == 0;
+    printf("[%s] private state dir is owner-only: %s\n", dirOk ? "PASS" : "FAIL", dir ? dir.UTF8String : "(none)");
+    if (!dirOk) failures++;
+
+    BOOL selfPidOk = !pidIsDisplayOffKbd(getpid()) && !pidIsDisplayOffKbd(1) && !pidIsDisplayOffKbd(getppid());
+    printf("[%s] pid check refuses self, launchd and the parent shell\n", selfPidOk ? "PASS" : "FAIL");
+    if (!selfPidOk) failures++;
+
+    if (dir) {
+        NSString *link = [dir stringByAppendingPathComponent:@"self-test.link"];
+        unlink(link.fileSystemRepresentation);
+        BOOL linkOk = symlink("/dev/null", link.fileSystemRepresentation) == 0;
+        int fd = linkOk ? openStateFile(@"self-test.link", O_WRONLY | O_CREAT | O_APPEND) : -1;
+        BOOL noFollowOk = linkOk && fd < 0;
+        if (fd >= 0) close(fd);
+        unlink(link.fileSystemRepresentation);
+        printf("[%s] state files are never opened through a symlink\n", noFollowOk ? "PASS" : "FAIL");
+        if (!noFollowOk) failures++;
+    }
+
     // Live WindowServer assertion readback
     gMouseOnlyProducts = [NSMutableSet setWithSet:mice];
     TickleSnapshot *live = readCurrentWindowServerTickle();
@@ -920,11 +1049,9 @@ int main(int argc, const char *argv[]) {
         }
 
         if (statusCmd) {
-            NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
-            pid_t pid = pidStr ? (pid_t)pidStr.intValue : 0;
-            BOOL running = (pid > 1 && kill(pid, 0) == 0);
-            NSString *kaStr = [NSString stringWithContentsOfFile:kKeepAwakeFile encoding:NSUTF8StringEncoding error:nil];
-            BOOL kaActive = (running && kaStr && (pid_t)kaStr.intValue == pid);
+            pid_t pid = readPidFile(kPidName);
+            BOOL running = pidIsDisplayOffKbd(pid);
+            BOOL kaActive = (running && readPidFile(kKeepAwakeName) == pid);
             printf("{\"guard_running\":%s,\"pid\":%d,\"keep_awake\":%s,\"all_displays_asleep\":%s,\"displays\":\"%s\"}\n",
                    running ? "true" : "false",
                    running ? (int)pid : 0,
@@ -935,7 +1062,7 @@ int main(int argc, const char *argv[]) {
         }
 
         if (wakeCmd) {
-            gLogFP = fopen(kLogFile.UTF8String, "a");
+            gLogFP = openLogFile(NO);
             stopExistingInstance(YES);
             if (gLogFP) fclose(gLogFP);
             return 0;
@@ -991,7 +1118,7 @@ int main(int argc, const char *argv[]) {
         // Replace any prior guard cleanly without waking displays
         stopExistingInstance(NO);
 
-        gLogFP = fopen(kLogFile.UTF8String, "w");
+        gLogFP = openLogFile(YES);
         gActive = YES;
         gKeepAwake = keepAwake;
         gWokenByKeyboard = NO;
@@ -1004,8 +1131,7 @@ int main(int argc, const char *argv[]) {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
-        NSString *myPid = [NSString stringWithFormat:@"%d\n", getpid()];
-        [myPid writeToFile:kPidFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        writePidFile(kPidName);
 
         dispatch_source_t sigTerm = installSignalSource(SIGTERM, YES);
         dispatch_source_t sigInt  = installSignalSource(SIGINT,  YES);

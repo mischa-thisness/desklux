@@ -26,8 +26,10 @@ import os
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -66,7 +68,7 @@ WARPKM_BIN = HOME / ".local" / "bin" / "warpkm"
 HS_BIN = Path("/opt/homebrew/bin/hs")
 TAILSCALE_BIN = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
 SWITCH_AUDIO = Path("/opt/homebrew/bin/SwitchAudioSource")
-LOG_FILE = Path("/tmp/desk-off.log")
+LOG_NAME = "desk-off.log"
 
 # display-off.exe on the Windows peer: the install folder written by windows/install.ps1, else the
 # hand-copied ~/.local/bin location older installs used. Run through the mesh with shell "cmd".
@@ -95,11 +97,68 @@ def win_display_off_cmd(args: list[str]) -> str:
     return f'if exist "{exe}" ("{exe}" {joined}) else ("{legacy}" {joined})'
 
 
+def private_state_dir(base: str | None = None) -> Path | None:
+    """<per-user temp dir>/DeskLux, shared with display-off-kbd: created 0700 and owned by this user.
+
+    Logs used to go to /tmp, where another account could pre-create the file or plant a symlink
+    that made us append to one of our own files. Returns None (no log) if the folder is unsafe.
+    """
+    if base is None:
+        try:
+            base = os.confstr("CS_DARWIN_USER_TEMP_DIR")
+        except (AttributeError, OSError, ValueError):
+            base = None
+        base = base or tempfile.gettempdir()
+    path = Path(base) / "DeskLux"
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if hasattr(os, "getuid"):
+            if st.st_uid != os.getuid():
+                return None
+            if st.st_mode & 0o077:
+                os.chmod(path, 0o700)
+    except OSError:
+        return None
+    return path
+
+
+def open_private_log(path: Path):
+    """Opens path for appending without following a symlink (mode 0600 when created), or None."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except OSError:
+        os.close(fd)
+        return None
+
+
 def log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     line = f"[{ts}] {msg}\n"
+    state_dir = private_state_dir()
+    if state_dir is None:
+        return
+    fh = open_private_log(state_dir / LOG_NAME)
+    if fh is None:
+        return
     try:
-        with LOG_FILE.open("a", encoding="utf-8") as fh:
+        with fh:
             fh.write(line)
     except OSError:
         pass
