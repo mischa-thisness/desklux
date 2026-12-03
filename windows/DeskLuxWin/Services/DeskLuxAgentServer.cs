@@ -1872,6 +1872,12 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (action == "upsert_anchor")
         {
             double refNits = GetDouble(args, "reference_nits") ?? _coord.Config.TargetNits;
+            if (GetDouble(args, "reference_nits").HasValue)
+            {
+                // The anchor is stored as TargetNits, which trigger_sync applies later, so it must be within the agent bounds.
+                var (refAllowed, refErr) = CheckNitsSafety(refNits, GetBool(args, "force", false));
+                if (!refAllowed) return (false, refErr!);
+            }
             int? legWmi = GetInt(args, "legion_wmi");
             int? swSdr = GetInt(args, "swift_sdr_percent");
             double? retNits = GetDouble(args, "retina_measured_nits");

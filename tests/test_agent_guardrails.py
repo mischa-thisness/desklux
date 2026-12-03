@@ -113,6 +113,14 @@ def test_upsert_anchor_is_bounded(core, mcp):
     assert ok, res
 
 
+def test_upsert_anchor_reference_nits_stays_within_agent_bounds(core, mcp):
+    # The native apps store the anchor as targetNits, so an anchor above agent_max_nits would lift the ceiling.
+    ok, res = call_tool(core, "desklux_calibration", {"action": "upsert_anchor", "display": "retina", "reference_nits": 500, "retina_measured_nits": 600})
+    assert not ok and res["error"] == "nits_out_of_agent_bounds"
+    ok, res = call_tool(core, "desklux_calibration", {"action": "upsert_anchor", "display": "retina", "reference_nits": 500, "retina_measured_nits": 600, "force": True})
+    assert not ok and res.get("force_ignored") is True
+
+
 def test_dry_run_honours_power_and_lock_gates(core, mcp):
     set_cfg(mcp, agentAllowDisplayPower=False)
     ok, res = call_tool(core, "desklux_display_power", {"action": "displays_off_awake", "dry_run": True})

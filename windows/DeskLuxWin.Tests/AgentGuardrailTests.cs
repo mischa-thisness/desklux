@@ -102,6 +102,17 @@ public sealed class AgentGuardrailTests : IDisposable
     }
 
     [Fact]
+    public async Task AnchorReferenceNitsStaysWithinAgentBounds()
+    {
+        // The anchor becomes TargetNits, which trigger_sync applies later: it must not lift the nits ceiling.
+        double before = DeskLuxConfig.Load().TargetNits;
+        var (status, err) = await SendRaw("api/v1/calibration", "{\"action\":\"upsert_anchor\",\"display\":\"retina\",\"reference_nits\":500,\"retina_measured_nits\":600}");
+        Assert.Equal(400, status);
+        Assert.Equal("nits_out_of_agent_bounds", err!["error"]!.GetValue<string>());
+        Assert.Equal(before, DeskLuxConfig.Load().TargetNits);
+    }
+
+    [Fact]
     public void CurveWalkStopsAtRawCeiling()
     {
         var factory = new DeskLuxConfig().Displays.Swift.SdrCurve;

@@ -1789,6 +1789,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
         if action == "upsert_anchor" {
             let refNits = Self.doubleArg(args, "reference_nits") ?? cfg.targetNits
+            if Self.doubleArg(args, "reference_nits") != nil {
+                // The anchor is stored as targetNits, which trigger_sync applies later, so it must be within the agent bounds.
+                if let err = checkNitsSafety(refNits, cfg: cfg, force: Self.boolArg(args, "force") ?? false) { return (false, err) }
+            }
             var legWmi = Self.intArg(args, "legion_wmi")
             var swSdr = Self.intArg(args, "swift_sdr_percent")
             var retNits = Self.doubleArg(args, "retina_measured_nits")
@@ -1820,6 +1824,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 if let refused = await confirmSensitive(reason: "config_push", summary: "Save a calibration anchor and push this Mac's settings to peer '\(peerName)'") {
                     return (false, refused)
                 }
+                cfg = DeskLuxConfig.load()  // the user may have changed settings while the prompt was open
             }
             let (ok, msg, _) = await coordinator.saveCalibrationPoint(
                 config: cfg,

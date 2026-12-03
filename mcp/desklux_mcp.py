@@ -2431,6 +2431,11 @@ class DeskLuxAgentCore:
 
         if action == "upsert_anchor":
             ref_nits = float(args.get("reference_nits") if args.get("reference_nits") is not None else cfg["targetNits"])
+            if args.get("reference_nits") is not None:
+                # The native apps also store the anchor as targetNits, which trigger_sync applies later.
+                err = self._check_nits_bounds(cfg, ref_nits, bool(args.get("force", False)))
+                if err:
+                    return False, err
             leg_wmi = args.get("legion_wmi")
             sw_sdr = args.get("swift_sdr_percent")
             ret_n = args.get("retina_measured_nits")
