@@ -21,7 +21,7 @@
 - `desklux_peers`: `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations and mesh sync routes
 - `desklux_sync`: `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config`
 - `desklux_schedule`: `get`, `set`, `enable`, `disable`, `apply_now`, or `clear` time-of-day/circadian brightness schedules
-- `desklux_config`: `get` (tokens redacted) or `set` whitelisted preferences and AI agent guardrails
+- `desklux_config`: `get` (tokens redacted) or `set` whitelisted preferences (agent guardrails are read-only; `agent*` keys are refused)
 - `desklux_diagnostics` (read-only): Non-destructive check of Win32 CCD/HDR, DDC/CI, WMI, BetterDisplay loopback TCP, peer mesh reachability, power helpers, and config validity
 
 ## MCP Resources (4)

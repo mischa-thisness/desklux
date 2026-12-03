@@ -112,6 +112,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agentMaxNits": 450,
     "agentAllowDisplayPower": True,
     "agentAllowLock": False,
+    "agentAllowForce": False,
     "nitsSteps": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500],
     "presets": {
         "night": 90,
@@ -231,7 +232,7 @@ def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
 # Agent guardrails must be real JSON booleans. A string such as "false" would be truthy here
 # (while the C# and Swift loaders reject it), so a non-boolean value makes the file invalid and
 # the loader keeps the last good config or fails closed instead of silently enabling access.
-AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentRequireAuth", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock")
+AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentRequireAuth", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock", "agentAllowForce")
 
 
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -415,6 +416,7 @@ def _fail_closed_config() -> Dict[str, Any]:
     cfg["agentMcpEnabled"] = False
     cfg["agentAllowDisplayPower"] = False
     cfg["agentAllowLock"] = False
+    cfg["agentAllowForce"] = False
     cfg["agentAllowRemote"] = False
     return cfg
 
@@ -828,6 +830,61 @@ def interp_inverse(curve: List[List[float]], y: float) -> float:
     return pts[-1][0]
 
 
+# Agent guardrails (agentMinNits/agentMaxNits/agentAllow*) are changed only by the user editing
+# config.json. Calibration curves submitted through the agent API may move each point by at most
+# AGENT_CURVE_MAX_DEVIATION raw points from the stored curve and may not raise the raw output at
+# agentMaxNits more than that above the factory curve, so a curve rewrite cannot lift the nits ceiling.
+GUARDRAIL_BOUNDS_HINT = (
+    "Stay within agent_min_nits..agent_max_nits. Only the user can widen these bounds or allow force=true "
+    "(agentAllowForce), by editing config.json; desklux_config cannot change them."
+)
+AGENT_CURVE_MAX_DEVIATION = 25.0
+CURVE_CHANGE_HINT = (
+    "Agents may adjust calibration curves in small steps only. Larger changes must be made by the user "
+    "in the DeskLux app or in config.json."
+)
+
+
+def validate_agent_curve(
+    new_curve: List[List[float]],
+    stored_curve: List[List[float]],
+    factory_curve: List[List[float]],
+    max_nits: float,
+    allow_force: bool,
+) -> Optional[Dict[str, Any]]:
+    """Error payload when an agent-submitted calibration curve is unsafe, else None."""
+    pts = sorted(([float(p[0]), float(p[1])] for p in new_curve), key=lambda p: p[0])
+    for a, b in zip(pts, pts[1:]):
+        if b[1] < a[1]:
+            return {"ok": False, "error": "curve_not_monotonic", "nits": b[0], "hint": "Raw values must not decrease as nits increase."}
+    if allow_force:
+        return None
+    for x, y in pts:
+        ref = interp_forward(stored_curve, x)
+        if abs(y - ref) > AGENT_CURVE_MAX_DEVIATION:
+            return {
+                "ok": False,
+                "error": "curve_deviation_too_large",
+                "nits": x,
+                "raw": y,
+                "stored_raw": round(ref, 1),
+                "max_deviation": AGENT_CURVE_MAX_DEVIATION,
+                "hint": CURVE_CHANGE_HINT,
+            }
+    ceiling = min(100.0, interp_forward(factory_curve, max_nits) + AGENT_CURVE_MAX_DEVIATION)
+    at_max = interp_forward(pts, max_nits)
+    if at_max > ceiling + 1e-9:
+        return {
+            "ok": False,
+            "error": "curve_exceeds_raw_ceiling",
+            "agent_max_nits": max_nits,
+            "raw_at_max_nits": round(at_max, 1),
+            "raw_ceiling": round(ceiling, 1),
+            "hint": CURVE_CHANGE_HINT,
+        }
+    return None
+
+
 def nits_to_legion_wmi(cfg: Dict[str, Any], nits: float) -> int:
     leg = cfg.get("displays", {}).get("legion", {})
     raw = interp_forward(leg.get("wmiCurve") or DEFAULT_CONFIG["displays"]["legion"]["wmiCurve"], nits)
@@ -1216,7 +1273,7 @@ TOOLS_LIST: List[Dict[str, Any]] = [
     _tool_def(
         "desklux_brightness",
         "Control Display Brightness (Nits / % / Ramp / Match)",
-        "Get, set_nits, set_percent, step, smoothly ramp, or match_all luminance across all displays or a specific display (swift, retina, legion), enforcing agent_min_nits/agent_max_nits unless force=true.",
+        "Get, set_nits, set_percent, step, smoothly ramp, or match_all luminance across all displays or a specific display (swift, retina, legion), enforcing agent_min_nits/agent_max_nits (force=true is honoured only when the user set agentAllowForce in config.json).",
         {
             "action": {"type": "string", "enum": ["get", "set_nits", "set_percent", "step", "ramp", "match_all"]},
             "target": {"type": "string", "description": "all | swift | retina | legion | local | peer"},
@@ -1327,7 +1384,7 @@ TOOLS_LIST: List[Dict[str, Any]] = [
     _tool_def(
         "desklux_config",
         "Read or Update Sanitized Configuration & Guardrails",
-        "Inspect current configuration (with tokens redacted) or update whitelisted preferences and AI agent safety bounds.",
+        "Inspect current configuration (with tokens redacted) or update whitelisted preferences. Agent guardrails (agent_* keys) are read-only here.",
         {
             "action": {"type": "string", "enum": ["get", "set"]},
             "updates": {"type": "object"},
@@ -1424,6 +1481,7 @@ class DeskLuxAgentCore:
                 "max_nits": cfg["agentMaxNits"],
                 "allow_display_power": bool(cfg.get("agentAllowDisplayPower", True)),
                 "allow_lock": bool(cfg.get("agentAllowLock", False)),
+                "allow_force": cfg.get("agentAllowForce") is True,
             },
         }
 
@@ -1485,6 +1543,7 @@ class DeskLuxAgentCore:
                 "max_nits": cfg["agentMaxNits"],
                 "allow_display_power": bool(cfg.get("agentAllowDisplayPower", True)),
                 "allow_lock": bool(cfg.get("agentAllowLock", False)),
+                "allow_force": cfg.get("agentAllowForce") is True,
             },
         }
 
@@ -1591,18 +1650,24 @@ class DeskLuxAgentCore:
         }
 
     def _check_nits_bounds(self, cfg: Dict[str, Any], nits: float, force: bool) -> Optional[Dict[str, Any]]:
-        if force:
+        # force bypasses the bounds only when the user opted in by hand (agentAllowForce in
+        # config.json); desklux_config cannot change that key or the bounds themselves.
+        force_allowed = cfg.get("agentAllowForce") is True
+        if force and force_allowed:
             return None
         lo, hi = float(cfg["agentMinNits"]), float(cfg["agentMaxNits"])
         if nits < lo or nits > hi:
-            return {
+            err: Dict[str, Any] = {
                 "ok": False,
                 "error": "nits_out_of_agent_bounds",
                 "requested_nits": nits,
                 "agent_min_nits": lo,
                 "agent_max_nits": hi,
-                "hint": "Pass force=true only if the user explicitly requested brightness outside the safety bounds, or update agent_min_nits/agent_max_nits via desklux_config.",
+                "hint": GUARDRAIL_BOUNDS_HINT,
             }
+            if force:
+                err["force_ignored"] = True
+            return err
         return None
 
     @staticmethod
@@ -1840,14 +1905,15 @@ class DeskLuxAgentCore:
                 "agent_allow_lock": bool(cfg.get("agentAllowLock", False)),
             }
 
-        if not cfg.get("agentAllowDisplayPower", True) and not dry_run:
+        # The gates apply to dry runs too, so a dry run reports what the real call would do.
+        if not cfg.get("agentAllowDisplayPower", True):
             return False, {
                 "ok": False,
                 "error": "display_power_disabled_by_config",
                 "hint": "Set agentAllowDisplayPower=true in ~/.config/desk-brightness/config.json to allow AI agents to sleep/wake displays.",
             }
 
-        if lock_ws and not cfg.get("agentAllowLock", False) and not dry_run:
+        if lock_ws and not cfg.get("agentAllowLock", False):
             return False, {
                 "ok": False,
                 "error": "workstation_lock_disabled_by_config",
@@ -1949,14 +2015,19 @@ class DeskLuxAgentCore:
                 return pts
 
             updated: List[str] = []
-            if leg_wmi is not None:
-                val = max(0, min(100, int(leg_wmi)))
-                cfg["displays"]["legion"]["wmiCurve"] = upsert(cfg["displays"]["legion"]["wmiCurve"], ref_nits, val)
-                updated.append(f"legion={val}%")
-            if sw_sdr is not None:
-                val = max(0, min(100, int(sw_sdr)))
-                cfg["displays"]["swift"]["sdrCurve"] = upsert(cfg["displays"]["swift"]["sdrCurve"], ref_nits, val)
-                updated.append(f"swift={val}%")
+            allow_force = cfg.get("agentAllowForce") is True
+            for disp, curve_key, raw in (("legion", "wmiCurve", leg_wmi), ("swift", "sdrCurve", sw_sdr)):
+                if raw is None:
+                    continue
+                val = max(0, min(100, int(raw)))
+                stored = cfg["displays"][disp][curve_key]
+                next_curve = upsert(stored, ref_nits, val)
+                bad = validate_agent_curve(next_curve, stored, DEFAULT_CONFIG["displays"][disp][curve_key], float(cfg["agentMaxNits"]), allow_force)
+                if bad:
+                    bad["display"] = disp
+                    return False, bad
+                cfg["displays"][disp][curve_key] = next_curve
+                updated.append(f"{disp}={val}%")
             if ret_n is not None and ref_nits >= 20:
                 scale = max(0.6, min(1.6, round(float(ret_n) / ref_nits, 3)))
                 cfg["displays"]["retina"]["nitsScale"] = scale
@@ -1980,12 +2051,20 @@ class DeskLuxAgentCore:
             if len(parsed) < 2:
                 return False, {"ok": False, "error": "invalid_curve_points"}
             parsed.sort(key=lambda p: p[0])
-            if display == "swift":
-                cfg["displays"]["swift"]["sdrCurve"] = parsed
-            elif display == "legion":
-                cfg["displays"]["legion"]["wmiCurve"] = parsed
-            else:
+            curve_key = {"swift": "sdrCurve", "legion": "wmiCurve"}.get(display)
+            if curve_key is None:
                 return False, {"ok": False, "error": "curve_only_supported_for_swift_or_legion"}
+            bad = validate_agent_curve(
+                parsed,
+                cfg["displays"][display][curve_key],
+                DEFAULT_CONFIG["displays"][display][curve_key],
+                float(cfg["agentMaxNits"]),
+                cfg.get("agentAllowForce") is True,
+            )
+            if bad:
+                bad["display"] = display
+                return False, bad
+            cfg["displays"][display][curve_key] = parsed
             save_config(cfg)
             self.broadcast_sse("status")
             return True, {"ok": True, "action": "set_curve", "display": display, "points": len(parsed), "calibration": self.build_calibration_snapshot()}
@@ -2212,13 +2291,21 @@ class DeskLuxAgentCore:
 
         if action == "set":
             updates = args.get("updates") if isinstance(args.get("updates"), dict) else args
+            # Guardrails (every agent* key) are not agent-settable: an agent must not be able to
+            # widen its own limits. They change only when the user edits config.json.
+            guarded = sorted(k for k in updates if isinstance(k, str) and k.lower().startswith("agent"))
+            if guarded:
+                return False, {
+                    "ok": False,
+                    "error": "guardrail_not_agent_settable",
+                    "keys": guarded,
+                    "hint": "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json.",
+                }
             changed: List[str] = []
             bool_map = {
                 "lock_to_swift_max": "lockToSwiftMax",
                 "follow_laptop_keys": "followLaptopKeys",
                 "sync_peer": "syncPeer",
-                "agent_allow_display_power": "agentAllowDisplayPower",
-                "agent_allow_lock": "agentAllowLock",
             }
             for snake, camel in bool_map.items():
                 if snake in updates and updates[snake] is not None:
@@ -2234,17 +2321,6 @@ class DeskLuxAgentCore:
                 if snake in updates and updates[snake] is not None:
                     cfg[camel] = str(updates[snake]).strip()
                     changed.append(snake)
-            if "agent_min_nits" in updates and updates["agent_min_nits"] is not None:
-                cfg["agentMinNits"] = max(15.0, min(500.0, round(float(updates["agent_min_nits"]))))
-                changed.append("agent_min_nits")
-            if "agent_max_nits" in updates and updates["agent_max_nits"] is not None:
-                cfg["agentMaxNits"] = max(float(cfg["agentMinNits"]), min(500.0, round(float(updates["agent_max_nits"]))))
-                changed.append("agent_max_nits")
-            if "agent_mcp_port" in updates and updates["agent_mcp_port"] is not None:
-                p = int(updates["agent_mcp_port"])
-                if 1024 <= p <= 65535:
-                    cfg["agentMcpPort"] = p
-                    changed.append("agent_mcp_port")
             cfg = ensure_valid_config(cfg)
             save_config(cfg)
             self.broadcast_sse("status")
@@ -2381,7 +2457,7 @@ class DeskLuxAgentCore:
                             "Controls synchronized nits-calibrated brightness, calibration curves, lighting presets, schedules, "
                             "peer workstation sync, and keep-awake display power across Windows and macOS. "
                             "Call desklux_status first when current display luminance is unknown, and respect configured "
-                            "agent_min_nits / agent_max_nits safety guardrails unless the user explicitly asks to override."
+                            "agent_min_nits / agent_max_nits safety guardrails; only the user can change them or allow force=true."
                         ),
                     },
                 }
@@ -3176,6 +3252,31 @@ def run_self_test() -> int:
             assert ok and br_step["next_nits"] == 205
             ok, br_ramp = call_tool("desklux_brightness", {"action": "ramp", "nits": 150, "steps": 3, "duration_ms": 150})
             assert ok and br_ramp["to_nits"] == 150
+
+            # Guardrails: not agent-settable, force needs the hand-set agentAllowForce, curves move in small steps
+            ok, g_set = call_tool("desklux_config", {"action": "set", "updates": {"agent_max_nits": 500, "agent_allow_lock": True}})
+            assert (not ok) and g_set["error"] == "guardrail_not_agent_settable", "Agent widened its own guardrails!"
+            g_cfg = load_config()
+            assert g_cfg["agentMaxNits"] == 300 and g_cfg["agentAllowLock"] is False
+            ok, f_err = call_tool("desklux_brightness", {"action": "set_nits", "nits": 450, "force": True})
+            assert (not ok) and f_err.get("force_ignored") is True, "force bypassed the bounds without agentAllowForce"
+            ok, c_err = call_tool("desklux_calibration", {"action": "set_curve", "display": "legion", "curve": [[15, 100], [500, 100]]})
+            assert (not ok) and c_err["error"] == "curve_deviation_too_large", "Curve rewrite lifted the nits ceiling"
+            ok, c_err = call_tool("desklux_calibration", {"action": "set_curve", "display": "legion", "curve": [[15, 20], [500, 90]]})
+            assert ok, c_err
+            ok, c_err = call_tool("desklux_calibration", {"action": "set_curve", "display": "legion", "curve": [[15, 30], [200, 20], [500, 90]]})
+            assert (not ok) and c_err["error"] == "curve_not_monotonic"
+            g_cfg = load_config()
+            g_cfg["agentAllowDisplayPower"] = False
+            save_config(g_cfg)
+            ok, d_err = call_tool("desklux_display_power", {"action": "displays_off_awake", "scope": "local", "dry_run": True})
+            assert (not ok) and d_err["error"] == "display_power_disabled_by_config", "dry_run skipped the power gate"
+            g_cfg["agentAllowDisplayPower"] = True
+            save_config(g_cfg)
+            ok, d_err = call_tool("desklux_display_power", {"action": "desk_off", "lock": True, "dry_run": True})
+            assert (not ok) and d_err["error"] == "workstation_lock_disabled_by_config", "dry_run skipped the lock gate"
+            ok, _ = call_tool("desklux_calibration", {"action": "reset", "display": "legion"})
+            assert ok
 
             ok, pr_save = call_tool("desklux_preset", {"action": "save", "preset": "coding", "nits": 195})
             assert ok and pr_save["nits"] == 195

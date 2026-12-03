@@ -30,6 +30,6 @@ Use this skill whenever the user wants to inspect or adjust multi-monitor lumina
 
 ## Safety Guardrails
 
-- **Respect `agent_min_nits` / `agent_max_nits` (defaults `15`–`450` nits):** Never pass `force: true` to bypass luminance safety bounds unless the user explicitly requested it.
+- **Respect `agent_min_nits` / `agent_max_nits` (defaults `15`–`450` nits):** Stay inside them. `force: true` only works when the user has set `agentAllowForce: true` in `config.json`, and agents cannot change any `agent*` guardrail through `desklux_config`; if a request needs wider bounds, ask the user to change them in `config.json`.
 - **Treat Display Power & Locking Carefully:** Only invoke `displays_off_awake` or `desk_off` when explicitly requested by the user (use `dry_run: true` when testing). Never expect workstation lock (`lock: true`) to succeed unless the user has explicitly enabled `agentAllowLock: true`.
 - **No Secrets Leakage:** Never expose `agentRemoteToken` or peer mesh tokens; `desklux://config` and `desklux_config(action="get")` redact secrets automatically.

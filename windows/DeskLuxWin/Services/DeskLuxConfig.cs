@@ -160,6 +160,8 @@ public sealed class DeskLuxConfig
     public double AgentMaxNits { get; set; } = 450;
     public bool AgentAllowDisplayPower { get; set; } = true;
     public bool AgentAllowLock { get; set; } = false;
+    /// <summary>Lets agents use force=true and larger curve changes. Never settable through the agent API.</summary>
+    public bool AgentAllowForce { get; set; } = false;
 
     public List<double> NitsSteps { get; set; } = new() { 40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500 };
     public Dictionary<string, double> Presets { get; set; } = new(StringComparer.OrdinalIgnoreCase)
@@ -429,6 +431,7 @@ public sealed class DeskLuxConfig
             AgentMcpEnabled = false,
             AgentAllowDisplayPower = false,
             AgentAllowLock = false,
+            AgentAllowForce = false,
             AgentAllowRemote = false
         };
         fallback.EnsureValid();

@@ -93,7 +93,7 @@ DeskLuxWin.exe --mcp-config [http|stdio|claude|vscode|python]
 | `desklux_peers` | No | No | `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations and mesh sync routes |
 | `desklux_sync` | No | No | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config` |
 | `desklux_schedule` | No | No | `get`, `set`, `enable`, `disable`, `apply_now`, or `clear` time-of-day / circadian schedules |
-| `desklux_config` | No | No | `get` (secrets redacted) or `set` whitelisted preferences and AI agent guardrails |
+| `desklux_config` | No | No | `get` (secrets redacted) or `set` whitelisted preferences (agent guardrails are read-only) |
 | `desklux_diagnostics` | Yes | No | Non-destructive check of CCD/HDR, DDC/CI, WMI, BetterDisplay loopback TCP, peer mesh reachability, power helpers, and config validity |
 
 ### 4 Live Resources (`resources/read`)
@@ -142,14 +142,15 @@ curl -N -H "$AUTH" http://127.0.0.1:18432/api/v1/events
 
 ## Safety & Security Guardrails
 
-- **Luminance Bounds (`agentMinNits` default `15`, `agentMaxNits` default `450`):** Prevents extreme brightness jumps unless the caller explicitly passes `"force": true`.
+- **Luminance Bounds (`agentMinNits` default `15`, `agentMaxNits` default `450`):** Prevents extreme brightness jumps. `"force": true` is honoured only when the user set `"agentAllowForce": true` (default `false`). Agent-submitted calibration curves must stay monotonic, within 25 raw points of the stored curve, and may not lift the raw output at `agentMaxNits` more than 25 points above the factory curve.
+- **Guardrails Are Not Agent-Settable:** `desklux_config set` refuses every `agent*` key with `guardrail_not_agent_settable`; they change only when the user edits `config.json`.
 - **Loopback-Only by Default (`127.0.0.1:18432`):** All HTTP endpoints reject browser `Origin:` headers with `403 browser_origin_forbidden`, cross-site `Sec-Fetch-Site` values with `403 browser_request_forbidden`, and (DNS-rebinding defence) a DNS-name `Host` other than `localhost` from callers without the token with `403 host_not_allowed`, and send `Cache-Control: no-store`.
 - **Token Required on Every Request:** Callers send `Authorization: Bearer <token>` (or `X-DeskLux-Token`), checked in constant time; loopback callers are not exempt. The token is `"agentRemoteToken"` (or `DESKLUX_MCP_TOKEN`) and is generated on first start when empty. `"agentRequireAuth": false` (or `DESKLUX_REQUIRE_TOKEN=0`) is the explicit opt-out that restores unauthenticated loopback access; remote callers always need the token.
 - **Remote Access:** `"agentAllowRemote": true` plus an IP-literal `"agentBindAddress"` (for example the Tailscale address) lets remote agents connect with the same token, which must then be at least 32 characters; otherwise the server stays on `127.0.0.1`. `desklux_mcp.py --http` uses `agentBindAddress` when `--host` is not given, and refuses a non-loopback `--host` with a shorter token. Traffic is plain HTTP: prefer `tailscale serve` (TLS) in front of the loopback listener.
 - **Port Ownership:** The port is bound exclusively on Windows, so no second program can listen alongside the server. When the port is taken, the app tooltips say "Agent API off", `desklux_diagnostics` shows `agent_server.bind_error`, and the apps retry every 30 s; `desklux_mcp.py --http` exits with an error.
 - **Connection Limits:** At most 32 concurrent requests (`503 server_busy`), 16 SSE streams (`503 too_many_sse_clients`), 10 s to send a request (`408`), 64 KB of headers (`431`) and 256 KB of body (`413`); bad `Content-Length` values get `400`, unexpected handler errors `500 internal_error`.
 - **Failed-Auth Back-Off:** After 5 wrong tokens from one source, further requests from it get `429 too_many_auth_failures` with `Retry-After` (1, 2, 4 ... up to 60 s) until a correct token clears the record.
-- **Display Power & Lock Gates:** `"agentAllowDisplayPower"` (default `true`) controls monitor sleep/wake; `"agentAllowLock"` defaults strictly to `false` so agents cannot lock your desktop unless opted in.
+- **Display Power & Lock Gates:** `"agentAllowDisplayPower"` (default `true`) controls monitor sleep/wake; `"agentAllowLock"` defaults strictly to `false` so agents cannot lock your desktop unless opted in. Both gates apply to `dry_run` calls as well.
 - **Master Kill Switch:** Set `"agentMcpEnabled": false` in `~/.config/desk-brightness/config.json` to immediately return `503 agent_mcp_disabled` on `/mcp` and `/api/v1/*`. The check also runs inside the shared tool dispatcher, so the stdio servers (`desklux_mcp.py`, `DeskLuxWin.exe --mcp`) refuse `tools/call` and `resources/read` with `agent_mcp_disabled` when they fall back to standalone mode. Discovery (`initialize`, `tools/list`, `/openapi.json`, `/.well-known/agent.json`) stays available.
 - **Fails Closed on a Broken Config:** If `config.json` cannot be read or parsed, it is left untouched (never replaced with defaults). A process that already loaded a good config keeps using it; a process with no good copy runs with agent control, display power, lock and remote access all disabled until the file is fixed.
 

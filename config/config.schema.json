@@ -158,6 +158,11 @@
       "type": "boolean",
       "default": false
     },
+    "agentAllowForce": {
+      "description": "Let agents pass force=true to go outside agentMinNits..agentMaxNits and to change calibration curves without the small-step limit. Like every agent* key it can only be changed by editing this file, never through the agent API.",
+      "type": "boolean",
+      "default": false
+    },
     "nitsSteps": {
       "description": "Ladder used by step up/down.",
       "type": "array",

@@ -60,6 +60,7 @@
   "agentMaxNits": 450,
   "agentAllowDisplayPower": true,
   "agentAllowLock": false,
+  "agentAllowForce": false,
   "nitsSteps": [
     40,
     60,

@@ -615,6 +615,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "max_nits": cfg.agentMaxNits,
                 "allow_display_power": cfg.agentAllowDisplayPower,
                 "allow_lock": cfg.agentAllowLock,
+                "allow_force": cfg.agentAllowForce,
             ],
         ]
         return Self.encodeJSONString(payload, pretty: false)
@@ -1006,8 +1007,14 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         broadcastSseStatus(force: true)
     }
 
+    static let guardrailBoundsHint =
+        "Stay within agent_min_nits..agent_max_nits. Only the user can widen these bounds or allow force=true " +
+        "(agentAllowForce), by editing config.json; desklux_config cannot change them."
+
     private func checkNitsSafety(_ nits: Double, cfg: DeskLuxConfig, force: Bool) -> [String: Any]? {
-        if force { return nil }
+        // force bypasses the bounds only when the user opted in by hand (agentAllowForce in config.json);
+        // desklux_config cannot change that key or the bounds themselves.
+        if force && cfg.agentAllowForce { return nil }
         if nits < cfg.agentMinNits || nits > cfg.agentMaxNits {
             return [
                 "ok": false,
@@ -1015,7 +1022,53 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "requested_nits": nits,
                 "agent_min_nits": cfg.agentMinNits,
                 "agent_max_nits": cfg.agentMaxNits,
-                "hint": "Pass force=true only if the user explicitly asked to exceed configured bounds, or update agent_min_nits/agent_max_nits via desklux_config.",
+                "force_ignored": force,
+                "hint": Self.guardrailBoundsHint,
+            ]
+        }
+        return nil
+    }
+
+    static let agentCurveMaxDeviation = 25.0
+    static let curveChangeHint =
+        "Agents may adjust calibration curves in small steps only. Larger changes must be made by the user in the DeskLux app or in config.json."
+
+    /// Error payload when an agent-submitted calibration curve is unsafe, otherwise nil. Raw values must not
+    /// decrease as nits increase; unless agentAllowForce is set, every point stays within agentCurveMaxDeviation
+    /// raw points of the stored curve and the raw output at agentMaxNits stays within that distance of the
+    /// factory curve, so a curve rewrite cannot lift the nits ceiling. Mirrors ValidateAgentCurve in C#.
+    static func validateAgentCurve(_ next: [[Double]], stored: [[Double]], factory: [[Double]], maxNits: Double, allowForce: Bool) -> [String: Any]? {
+        let pts = next.filter { $0.count >= 2 }.sorted { $0[0] < $1[0] }
+        if pts.count > 1 {
+            for i in 1..<pts.count where pts[i][1] < pts[i - 1][1] {
+                return ["ok": false, "error": "curve_not_monotonic", "nits": pts[i][0], "hint": "Raw values must not decrease as nits increase."]
+            }
+        }
+        if allowForce { return nil }
+        for p in pts {
+            let reference = DeskLuxConfig.interpolateForward(stored, x: p[0])
+            if abs(p[1] - reference) > agentCurveMaxDeviation {
+                return [
+                    "ok": false,
+                    "error": "curve_deviation_too_large",
+                    "nits": p[0],
+                    "raw": p[1],
+                    "stored_raw": (reference * 10).rounded() / 10,
+                    "max_deviation": agentCurveMaxDeviation,
+                    "hint": curveChangeHint,
+                ]
+            }
+        }
+        let ceiling = min(100.0, DeskLuxConfig.interpolateForward(factory, x: maxNits) + agentCurveMaxDeviation)
+        let atMax = DeskLuxConfig.interpolateForward(pts, x: maxNits)
+        if atMax > ceiling + 1e-9 {
+            return [
+                "ok": false,
+                "error": "curve_exceeds_raw_ceiling",
+                "agent_max_nits": maxNits,
+                "raw_at_max_nits": (atMax * 10).rounded() / 10,
+                "raw_ceiling": (ceiling * 10).rounded() / 10,
+                "hint": curveChangeHint,
             ]
         }
         return nil
@@ -1273,10 +1326,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             ])
         }
 
-        if !cfg.agentAllowDisplayPower && !dryRun {
+        // The gates apply to dry runs too, so a dry run never reaches desk-off or the peer past a closed gate.
+        if !cfg.agentAllowDisplayPower {
             return (false, ["ok": false, "error": "display_power_disabled_by_config"])
         }
-        if lockWs && !cfg.agentAllowLock && !dryRun {
+        if lockWs && !cfg.agentAllowLock {
             return (false, ["ok": false, "error": "workstation_lock_disabled_by_config"])
         }
 
@@ -1344,6 +1398,23 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 if display == "swift" && swSdr == nil { swSdr = Int(rawVal.rounded()) }
                 if display == "retina" && retNits == nil { retNits = rawVal }
             }
+            // Check the curves the coordinator would store (same rounding, trim and merge rules) before saving anything.
+            let factory = DeskLuxConfig()
+            let anchorNits = min(max(refNits.rounded(), 15.0), 500.0)
+            if let wmi = legWmi {
+                var nextCurve = cfg.displays.legion.wmiCurve
+                DeskLuxConfig.upsertCurvePoint(&nextCurve, nits: anchorNits, rawValue: Double(min(max(wmi - cfg.displays.legion.trimOffset, 0), 100)))
+                if let bad = Self.validateAgentCurve(nextCurve, stored: cfg.displays.legion.wmiCurve, factory: factory.displays.legion.wmiCurve, maxNits: cfg.agentMaxNits, allowForce: cfg.agentAllowForce) {
+                    return (false, bad)
+                }
+            }
+            if let pct = swSdr {
+                var nextCurve = cfg.displays.swift.sdrCurve
+                DeskLuxConfig.upsertCurvePoint(&nextCurve, nits: anchorNits, rawValue: Double(min(max(pct, 0), 100)))
+                if let bad = Self.validateAgentCurve(nextCurve, stored: cfg.displays.swift.sdrCurve, factory: factory.displays.swift.sdrCurve, maxNits: cfg.agentMaxNits, allowForce: cfg.agentAllowForce) {
+                    return (false, bad)
+                }
+            }
             let (ok, msg, _) = await coordinator.saveCalibrationPoint(
                 config: cfg,
                 referenceNits: refNits,
@@ -1368,9 +1439,17 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             }
             guard parsed.count >= 2 else { return (false, ["ok": false, "error": "invalid_curve_points"]) }
             parsed.sort { $0[0] < $1[0] }
+            guard display == "swift" || display == "legion" else {
+                return (false, ["ok": false, "error": "curve_only_supported_for_swift_or_legion"])
+            }
+            let factory = DeskLuxConfig()
+            let storedCurve = display == "swift" ? cfg.displays.swift.sdrCurve : cfg.displays.legion.wmiCurve
+            let factoryCurve = display == "swift" ? factory.displays.swift.sdrCurve : factory.displays.legion.wmiCurve
+            if let bad = Self.validateAgentCurve(parsed, stored: storedCurve, factory: factoryCurve, maxNits: cfg.agentMaxNits, allowForce: cfg.agentAllowForce) {
+                return (false, bad)
+            }
             if display == "swift" { cfg.displays.swift.sdrCurve = parsed }
-            else if display == "legion" { cfg.displays.legion.wmiCurve = parsed }
-            else { return (false, ["ok": false, "error": "curve_only_supported_for_swift_or_legion"]) }
+            else { cfg.displays.legion.wmiCurve = parsed }
             cfg.save()
             notifyMutated()
             return (true, ["ok": true, "action": "set_curve", "display": display, "points": parsed.count, "calibration": buildCalibrationSnapshot()])
@@ -1627,19 +1706,25 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return (false, ["ok": false, "error": "invalid_action", "action": action])
         }
         let updates = (args["updates"] as? [String: Any]) ?? args
+        // Guardrails (every agent* key) are not agent-settable: an agent must not be able to widen
+        // its own limits. They change only when the user edits config.json.
+        let guarded = updates.keys.filter { $0.lowercased().hasPrefix("agent") }.sorted()
+        if !guarded.isEmpty {
+            return (false, [
+                "ok": false,
+                "error": "guardrail_not_agent_settable",
+                "keys": guarded,
+                "hint": "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json.",
+            ])
+        }
         var changed: [String] = []
         if let v = Self.boolArg(updates, "lock_to_swift_max") { cfg.lockToSwiftMax = v; changed.append("lock_to_swift_max") }
         if let v = Self.boolArg(updates, "follow_laptop_keys") { cfg.followLaptopKeys = v; changed.append("follow_laptop_keys") }
         if let v = Self.boolArg(updates, "sync_peer") { cfg.syncPeer = v; changed.append("sync_peer") }
-        if let v = Self.boolArg(updates, "agent_allow_display_power") { cfg.agentAllowDisplayPower = v; changed.append("agent_allow_display_power") }
-        if let v = Self.boolArg(updates, "agent_allow_lock") { cfg.agentAllowLock = v; changed.append("agent_allow_lock") }
         if let v = Self.strArg(updates, "primary_source"), !v.isEmpty { cfg.primarySource = v.lowercased(); changed.append("primary_source") }
         if let v = Self.strArg(updates, "local_name") { cfg.localName = v.trimmingCharacters(in: .whitespacesAndNewlines); changed.append("local_name") }
         if let v = Self.strArg(updates, "sonos_ip") { cfg.sonosIp = v.trimmingCharacters(in: .whitespacesAndNewlines); changed.append("sonos_ip") }
         if let v = Self.strArg(updates, "sonos_interface") { cfg.sonosInterface = v.trimmingCharacters(in: .whitespacesAndNewlines); changed.append("sonos_interface") }
-        if let v = Self.doubleArg(updates, "agent_min_nits") { cfg.agentMinNits = min(max(v.rounded(), 15.0), 500.0); changed.append("agent_min_nits") }
-        if let v = Self.doubleArg(updates, "agent_max_nits") { cfg.agentMaxNits = min(max(v.rounded(), cfg.agentMinNits), 500.0); changed.append("agent_max_nits") }
-        if let v = Self.intArg(updates, "agent_mcp_port"), (1024...65535).contains(v) { cfg.agentMcpPort = v; changed.append("agent_mcp_port") }
 
         cfg.save()
         coordinator.legionBridge.reloadCredentials(config: cfg)
@@ -1785,6 +1870,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "max_nits": cfg.agentMaxNits,
                 "allow_display_power": cfg.agentAllowDisplayPower,
                 "allow_lock": cfg.agentAllowLock,
+                "allow_force": cfg.agentAllowForce,
             ],
         ]
     }
@@ -1941,7 +2027,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "Read live brightness (nits & %), BetterDisplay/DDC/WMI link health, power state, peer RTT, sync mode, schedule, and safety guardrails.",
                 ["refresh": ["type": "boolean"], "include_peer": ["type": "boolean"]], readOnly: true),
         toolDef("desklux_brightness", "Control Display Brightness (Nits / % / Ramp / Match)",
-                "Get, set_nits, set_percent, step, ramp, or match_all luminance across all displays or a specific display, enforcing safety bounds unless force=true.",
+                "Get, set_nits, set_percent, step, ramp, or match_all luminance across all displays or a specific display, enforcing safety bounds (force=true is honoured only when the user set agentAllowForce in config.json).",
                 [
                     "action": ["type": "string", "enum": ["get", "set_nits", "set_percent", "step", "ramp", "match_all"]],
                     "target": ["type": "string"],
@@ -2021,7 +2107,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "force": ["type": "boolean"],
                 ], required: ["action"]),
         toolDef("desklux_config", "Read or Update Sanitized Configuration & Guardrails",
-                "Inspect current configuration (with tokens redacted) or update whitelisted preferences and AI agent safety bounds.",
+                "Inspect current configuration (with tokens redacted) or update whitelisted preferences. Agent guardrails (agent_* keys) are read-only here.",
                 [
                     "action": ["type": "string", "enum": ["get", "set"]],
                     "updates": ["type": "object"],

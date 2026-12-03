@@ -561,6 +561,8 @@ struct DeskLuxConfig: Codable, Sendable {
     var agentMaxNits: Double
     var agentAllowDisplayPower: Bool
     var agentAllowLock: Bool
+    /// Lets agents use force=true and larger curve changes. Never settable through the agent API.
+    var agentAllowForce: Bool
 
     var nitsSteps: [Double]
     var presets: [String: Double]
@@ -594,7 +596,7 @@ struct DeskLuxConfig: Codable, Sendable {
         case version, targetNits, lockToSwiftMax, followLaptopKeys, syncPeer
         case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
         case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentRequireAuth, agentAllowRemote, agentBindAddress
-        case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock
+        case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock, agentAllowForce
         case nitsSteps, presets, displays
     }
 
@@ -625,6 +627,7 @@ struct DeskLuxConfig: Codable, Sendable {
         agentMaxNits: Double = 450,
         agentAllowDisplayPower: Bool = true,
         agentAllowLock: Bool = false,
+        agentAllowForce: Bool = false,
         nitsSteps: [Double] = DeskLuxConfig.defaultSteps,
         presets: [String: Double] = DeskLuxConfig.defaultPresets,
         displays: DisplaysConfig = DisplaysConfig()
@@ -652,6 +655,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentMaxNits = min(max(agentMaxNits, self.agentMinNits), 500.0)
         self.agentAllowDisplayPower = agentAllowDisplayPower
         self.agentAllowLock = agentAllowLock
+        self.agentAllowForce = agentAllowForce
         self.nitsSteps = nitsSteps.sorted()
         self.presets = presets
         self.displays = displays
@@ -688,6 +692,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentMaxNits = min(max(maxN, self.agentMinNits), 500.0)
         self.agentAllowDisplayPower = try c.contains(.agentAllowDisplayPower) ? c.decode(Bool.self, forKey: .agentAllowDisplayPower) : true
         self.agentAllowLock = try c.decodeIfPresent(Bool.self, forKey: .agentAllowLock) ?? false
+        self.agentAllowForce = try c.decodeIfPresent(Bool.self, forKey: .agentAllowForce) ?? false
         let steps = try c.decodeIfPresent([Double].self, forKey: .nitsSteps) ?? Self.defaultSteps
         self.nitsSteps = (steps.count >= 2 ? steps : Self.defaultSteps).sorted()
         let pr = try c.decodeIfPresent([String: Double].self, forKey: .presets) ?? Self.defaultPresets
@@ -725,6 +730,7 @@ struct DeskLuxConfig: Codable, Sendable {
         try c.encode(agentMaxNits, forKey: .agentMaxNits)
         try c.encode(agentAllowDisplayPower, forKey: .agentAllowDisplayPower)
         try c.encode(agentAllowLock, forKey: .agentAllowLock)
+        try c.encode(agentAllowForce, forKey: .agentAllowForce)
         try c.encode(nitsSteps.sorted(), forKey: .nitsSteps)
         try c.encode(presets, forKey: .presets)
         try c.encode(displays, forKey: .displays)
@@ -911,7 +917,8 @@ struct DeskLuxConfig: Codable, Sendable {
             agentMcpEnabled: false,
             agentAllowRemote: false,
             agentAllowDisplayPower: false,
-            agentAllowLock: false
+            agentAllowLock: false,
+            agentAllowForce: false
         )
         if let lastGood = ConfigFileState.shared.lastGood,
            let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: stripByteOrderMark(lastGood)) {

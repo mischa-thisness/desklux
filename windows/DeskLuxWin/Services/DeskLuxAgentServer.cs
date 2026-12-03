@@ -552,7 +552,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                 min_nits = cfg.AgentMinNits,
                 max_nits = cfg.AgentMaxNits,
                 allow_display_power = cfg.AgentAllowDisplayPower,
-                allow_lock = cfg.AgentAllowLock
+                allow_lock = cfg.AgentAllowLock,
+                allow_force = cfg.AgentAllowForce
             }
         };
         return JsonSerializer.Serialize(payload, CompactJson);
@@ -1265,10 +1266,16 @@ public sealed class DeskLuxAgentServer : IDisposable
         }
     }
 
+    internal const string GuardrailBoundsHint =
+        "Stay within agent_min_nits..agent_max_nits. Only the user can widen these bounds or allow force=true " +
+        "(agentAllowForce), by editing config.json; desklux_config cannot change them.";
+
     private (bool Allowed, object? ErrorPayload) CheckNitsSafety(double requestedNits, bool force)
     {
         var cfg = _coord.Config;
-        if (force) return (true, null);
+        // force bypasses the bounds only when the user opted in by hand (agentAllowForce in config.json);
+        // desklux_config cannot change that key or the bounds themselves.
+        if (force && cfg.AgentAllowForce) return (true, null);
         if (requestedNits < cfg.AgentMinNits || requestedNits > cfg.AgentMaxNits)
         {
             return (false, new
@@ -1278,10 +1285,64 @@ public sealed class DeskLuxAgentServer : IDisposable
                 requested_nits = requestedNits,
                 agent_min_nits = cfg.AgentMinNits,
                 agent_max_nits = cfg.AgentMaxNits,
-                hint = "Pass force=true only if the user explicitly requested brightness outside the safety bounds, or update agent_min_nits/agent_max_nits via desklux_config."
+                force_ignored = force,
+                hint = GuardrailBoundsHint
             });
         }
         return (true, null);
+    }
+
+    internal const double AgentCurveMaxDeviation = 25.0;
+    internal const string CurveChangeHint =
+        "Agents may adjust calibration curves in small steps only. Larger changes must be made by the user in the DeskLux app or in config.json.";
+
+    /// <summary>
+    /// Error payload when an agent-submitted calibration curve is unsafe, otherwise null. Raw values must not
+    /// decrease as nits increase; unless agentAllowForce is set, every point stays within
+    /// <see cref="AgentCurveMaxDeviation"/> raw points of the stored curve and the raw output at agentMaxNits
+    /// stays within that distance of the factory curve, so a curve rewrite cannot lift the nits ceiling.
+    /// </summary>
+    internal static object? ValidateAgentCurve(List<double[]> next, List<double[]> stored, List<double[]> factory, double maxNits, bool allowForce)
+    {
+        var pts = next.Where(p => p is { Length: >= 2 }).OrderBy(p => p[0]).ToList();
+        for (int i = 1; i < pts.Count; i++)
+        {
+            if (pts[i][1] < pts[i - 1][1])
+                return new { ok = false, error = "curve_not_monotonic", nits = pts[i][0], hint = "Raw values must not decrease as nits increase." };
+        }
+        if (allowForce) return null;
+        foreach (var p in pts)
+        {
+            double reference = DeskLuxConfig.InterpolateForward(stored, p[0]);
+            if (Math.Abs(p[1] - reference) > AgentCurveMaxDeviation)
+            {
+                return new
+                {
+                    ok = false,
+                    error = "curve_deviation_too_large",
+                    nits = p[0],
+                    raw = p[1],
+                    stored_raw = Math.Round(reference, 1),
+                    max_deviation = AgentCurveMaxDeviation,
+                    hint = CurveChangeHint
+                };
+            }
+        }
+        double ceiling = Math.Min(100.0, DeskLuxConfig.InterpolateForward(factory, maxNits) + AgentCurveMaxDeviation);
+        double atMax = DeskLuxConfig.InterpolateForward(pts, maxNits);
+        if (atMax > ceiling + 1e-9)
+        {
+            return new
+            {
+                ok = false,
+                error = "curve_exceeds_raw_ceiling",
+                agent_max_nits = maxNits,
+                raw_at_max_nits = Math.Round(atMax, 1),
+                raw_ceiling = Math.Round(ceiling, 1),
+                hint = CurveChangeHint
+            };
+        }
+        return null;
     }
 
     private string? NormalizeDisplayTarget(string? raw)
@@ -1557,7 +1618,8 @@ public sealed class DeskLuxAgentServer : IDisposable
             });
         }
 
-        if (!_coord.Config.AgentAllowDisplayPower && !dryRun)
+        // The gates apply to dry runs too, so a dry run never reaches desk-off or the peer past a closed gate.
+        if (!_coord.Config.AgentAllowDisplayPower)
         {
             return (false, new
             {
@@ -1567,7 +1629,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             });
         }
 
-        if (lockWs && !_coord.Config.AgentAllowLock && !dryRun)
+        if (lockWs && !_coord.Config.AgentAllowLock)
         {
             return (false, new
             {
@@ -1645,6 +1707,25 @@ public sealed class DeskLuxAgentServer : IDisposable
                 if (display == "swift" && !swSdr.HasValue) swSdr = (int)Math.Round(rawVal.Value);
                 if (display == "retina" && !retNits.HasValue) retNits = rawVal.Value;
             }
+            // Check the curves the coordinator would store (same rounding, trim and merge rules) before saving anything.
+            var factory = new DeskLuxConfig();
+            double anchorNits = Math.Clamp(Math.Round(refNits), 15, 500);
+            if (legWmi.HasValue)
+            {
+                var leg = _coord.Config.Displays.Legion;
+                var nextCurve = leg.WmiCurve.Select(p => (double[])p.Clone()).ToList();
+                DeskLuxConfig.UpsertCurvePoint(nextCurve, anchorNits, Math.Clamp(legWmi.Value - leg.TrimOffset, 0, 100));
+                if (ValidateAgentCurve(nextCurve, leg.WmiCurve, factory.Displays.Legion.WmiCurve, _coord.Config.AgentMaxNits, _coord.Config.AgentAllowForce) is { } bad)
+                    return (false, bad);
+            }
+            if (swSdr.HasValue)
+            {
+                var sw = _coord.Config.Displays.Swift;
+                var nextCurve = sw.SdrCurve.Select(p => (double[])p.Clone()).ToList();
+                DeskLuxConfig.UpsertCurvePoint(nextCurve, anchorNits, Math.Clamp(swSdr.Value, 0, 100));
+                if (ValidateAgentCurve(nextCurve, sw.SdrCurve, factory.Displays.Swift.SdrCurve, _coord.Config.AgentMaxNits, _coord.Config.AgentAllowForce) is { } bad)
+                    return (false, bad);
+            }
             var (ok, msg) = await _coord.SaveCalibrationPointAsync(refNits, legWmi, retNits, swSdr, pushToMac: pushToPeer).ConfigureAwait(false);
             NotifyStateMutated();
             return (ok, new { ok, action = "upsert_anchor", reference_nits = refNits, message = msg, calibration = BuildCalibrationSnapshot() });
@@ -1669,9 +1750,16 @@ public sealed class DeskLuxAgentServer : IDisposable
                 return (false, new { ok = false, error = "invalid_curve_points" });
             parsedCurve.Sort((a, b) => a[0].CompareTo(b[0]));
 
+            if (display is not ("swift" or "legion"))
+                return (false, new { ok = false, error = "curve_only_supported_for_swift_or_legion" });
+            var factory = new DeskLuxConfig();
+            var storedCurve = display == "swift" ? _coord.Config.Displays.Swift.SdrCurve : _coord.Config.Displays.Legion.WmiCurve;
+            var factoryCurve = display == "swift" ? factory.Displays.Swift.SdrCurve : factory.Displays.Legion.WmiCurve;
+            if (ValidateAgentCurve(parsedCurve, storedCurve, factoryCurve, _coord.Config.AgentMaxNits, _coord.Config.AgentAllowForce) is { } badCurve)
+                return (false, badCurve);
+
             if (display == "swift") _coord.Config.Displays.Swift.SdrCurve = parsedCurve;
-            else if (display == "legion") _coord.Config.Displays.Legion.WmiCurve = parsedCurve;
-            else return (false, new { ok = false, error = "curve_only_supported_for_swift_or_legion" });
+            else _coord.Config.Displays.Legion.WmiCurve = parsedCurve;
 
             _coord.Config.Save();
             NotifyStateMutated();
@@ -2013,21 +2101,32 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (action == "set")
         {
             var updates = args["updates"] as JsonObject ?? args;
+            // Guardrails (every agent* key) are not agent-settable: an agent must not be able to widen
+            // its own limits. They change only when the user edits config.json.
+            var guarded = updates.Select(kv => kv.Key)
+                .Where(k => k.StartsWith("agent", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToArray();
+            if (guarded.Length > 0)
+            {
+                return (false, new
+                {
+                    ok = false,
+                    error = "guardrail_not_agent_settable",
+                    keys = guarded,
+                    hint = "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json."
+                });
+            }
             var changed = new List<string>();
             var cfg = _coord.Config;
 
             if (GetNullableBool(updates, "lock_to_swift_max") is bool b1) { cfg.LockToSwiftMax = b1; changed.Add("lock_to_swift_max"); }
             if (GetNullableBool(updates, "follow_laptop_keys") is bool b2) { cfg.FollowLaptopKeys = b2; changed.Add("follow_laptop_keys"); }
             if (GetNullableBool(updates, "sync_peer") is bool b3) { cfg.SyncPeer = b3; changed.Add("sync_peer"); }
-            if (GetNullableBool(updates, "agent_allow_display_power") is bool b4) { cfg.AgentAllowDisplayPower = b4; changed.Add("agent_allow_display_power"); }
-            if (GetNullableBool(updates, "agent_allow_lock") is bool b5) { cfg.AgentAllowLock = b5; changed.Add("agent_allow_lock"); }
             if (GetString(updates, "primary_source") is string ps && !string.IsNullOrWhiteSpace(ps)) { cfg.PrimarySource = ps.Trim().ToLowerInvariant(); changed.Add("primary_source"); }
             if (GetString(updates, "local_name") is string ln) { cfg.LocalName = ln.Trim(); changed.Add("local_name"); }
             if (GetString(updates, "sonos_ip") is string sip) { cfg.SonosIp = sip.Trim(); changed.Add("sonos_ip"); }
             if (GetString(updates, "sonos_interface") is string sif) { cfg.SonosInterface = sif.Trim(); changed.Add("sonos_interface"); }
-            if (GetDouble(updates, "agent_min_nits") is double minN) { cfg.AgentMinNits = Math.Clamp(Math.Round(minN), 15.0, 500.0); changed.Add("agent_min_nits"); }
-            if (GetDouble(updates, "agent_max_nits") is double maxN) { cfg.AgentMaxNits = Math.Clamp(Math.Round(maxN), cfg.AgentMinNits, 500.0); changed.Add("agent_max_nits"); }
-            if (GetInt(updates, "agent_mcp_port") is int mp && mp is >= 1024 and <= 65535) { cfg.AgentMcpPort = mp; changed.Add("agent_mcp_port"); }
 
             cfg.EnsureValid();
             cfg.Save();
@@ -2228,7 +2327,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                 min_nits = cfg.AgentMinNits,
                 max_nits = cfg.AgentMaxNits,
                 allow_display_power = cfg.AgentAllowDisplayPower,
-                allow_lock = cfg.AgentAllowLock
+                allow_lock = cfg.AgentAllowLock,
+                allow_force = cfg.AgentAllowForce
             }
         };
     }
@@ -2332,7 +2432,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }, readOnly: true),
 
         ToolDef("desklux_brightness", "Control Display Brightness (Nits / % / Ramp / Match)",
-            "Get, set_nits, set_percent, step, smoothly ramp, or match_all luminance across all displays or a specific display (swift, retina, legion), enforcing agent_min_nits/agent_max_nits unless force=true.",
+            "Get, set_nits, set_percent, step, smoothly ramp, or match_all luminance across all displays or a specific display (swift, retina, legion), enforcing agent_min_nits/agent_max_nits (force=true is honoured only when the user set agentAllowForce in config.json).",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set_nits", "set_percent", "step", "ramp", "match_all") },
@@ -2426,7 +2526,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }, required: new[] { "action" }),
 
         ToolDef("desklux_config", "Read or Update Sanitized Configuration & Guardrails",
-            "Inspect current configuration (with tokens redacted) or update whitelisted preferences and AI agent safety bounds.",
+            "Inspect current configuration (with tokens redacted) or update whitelisted preferences. Agent guardrails (agent_* keys) are read-only here.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },

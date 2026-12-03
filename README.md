@@ -100,7 +100,7 @@ For **VS Code** (`.vscode/mcp.json`), use `--print-config vscode`, which emits `
 | `desklux_peers` | No | `list`, live `ping` (RTT), `upsert`, or `remove` peer workstations & mesh routes |
 | `desklux_sync` | No | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, `push_config` |
 | `desklux_schedule` | No | `get`, `set`, `enable`, `disable`, `apply_now`, `clear` circadian / time-of-day brightness schedules |
-| `desklux_config` | No | `get` (tokens redacted) or `set` whitelisted preferences & AI agent safety bounds |
+| `desklux_config` | No | `get` (tokens redacted) or `set` whitelisted preferences (agent guardrails are read-only) |
 | `desklux_diagnostics` | Yes | Non-destructive verification of CCD/HDR, DDC/CI, WMI, BetterDisplay loopback, peer reachability, power helpers, config |
 
 - **4 Live Resources (`resources/read`):** `desklux://status`, `desklux://displays`, `desklux://calibration`, `desklux://config` *(secret tokens automatically redacted)*.
@@ -285,8 +285,9 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 3. **AI Agent & MCP Guardrails:**
    - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp`, `/api/v1/*` and the stdio MCP servers' standalone mode. If `config.json` cannot be read and the process has no earlier good copy, agent control is treated as disabled until the file is fixed.
    - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.
-   - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes unless `"force": true` is passed.
-   - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking.
+   - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes. `"force": true` is honoured only when `"agentAllowForce"` (default `false`) is `true`, which also lets agents change calibration curves by more than the small-step limit.
+   - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking, applied to `dry_run` calls too.
+   - Every `agent*` setting is read-only through the agent API: `desklux_config set` refuses them with `guardrail_not_agent_settable`. Change them by editing this file.
    - `"agentRemoteToken"` (default `""`, env `DESKLUX_MCP_TOKEN`): API token every caller must send as `Authorization: Bearer <token>` (or `X-DeskLux-Token`). When it is empty, `DeskLux.app`, `DeskLuxWin.exe` and `desklux_mcp.py --http` generate a random 43-character token on first start and save it here; the stdio MCP servers and `--print-config` / `--mcp-config` read it from this file. To rotate it, clear the value (or set a new one) and re-run the client config generator.
    - `"agentRequireAuth"` (default `true`, env `DESKLUX_REQUIRE_TOKEN=1/0`): Require the token from loopback callers too. Setting it to `false` restores the old unauthenticated loopback access (any local process, other user account, container or port forward can then drive the API); remote callers always need the token.
    - `"agentAllowRemote"` (default `false`) & `"agentBindAddress"` (default `""`): Listen beyond loopback for Tailscale/LAN agents. Remote mode only starts with an explicit IP-literal bind address (for example this machine's Tailscale `100.x` address; `"0.0.0.0"` for every interface must be chosen on purpose) and a token of at least 32 characters; otherwise the server stays on `127.0.0.1`. Traffic is plain HTTP, so prefer `tailscale serve` (TLS) in front of the loopback listener; see [SECURITY.md](SECURITY.md). Upgrading: `agentAllowRemote: true` without `agentBindAddress` used to listen on every interface and now stays on loopback until you set the address.
