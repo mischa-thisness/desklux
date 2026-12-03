@@ -164,6 +164,29 @@
       "type": "boolean",
       "default": false
     },
+    "agentConfirmSensitive": {
+      "description": "Ask the user in the DeskLux app before an agent changes or removes a peer, pushes config to a peer, or locks the workstation. Deny is chosen after 30 seconds, and when no app window can ask (the standalone Python server) the action is refused. false allows these actions without a click.",
+      "type": "boolean",
+      "default": true
+    },
+    "agentTokens": {
+      "description": "Extra named API tokens with limited rights, in addition to agentRemoteToken (which keeps full rights). Every token may read; scopes add write rights: brightness (brightness, presets, sync, schedules), power (display sleep/wake/desk-off/lock), admin (everything, including peers, calibration, config and config push). An entry with a label outside [A-Za-z0-9._-]{1,64}, a reserved label (default, stdio, loopback), a token shorter than 32 characters or an unknown scope is ignored. The label is written to agent-audit.jsonl. Never commit a real token.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "label": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+          "token": { "type": "string", "minLength": 32 },
+          "scopes": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "enum": ["read", "brightness", "power", "admin"] }
+          }
+        }
+      },
+      "default": []
+    },
     "nitsSteps": {
       "description": "Ladder used by step up/down.",
       "type": "array",

@@ -204,6 +204,7 @@ def test_ping_contacts_only_configured_trusted_peers(core, mcp, monkeypatch):
     monkeypatch.setattr(mcp, "_ping_peer_mesh", lambda url, timeout=2.0: calls.append(url) or (False, 7, "boom: secret text"))
     ok, res = call_tool(core, "desklux_peers", {"action": "ping", "name": "nobody"})
     assert not ok and res["error"] == "peer_not_found"
+    core.confirm_handler = lambda req: True  # the user approves the peer change in the app
     ok, _ = call_tool(core, "desklux_peers", {"action": "upsert", "name": "studio", "url": "https://studio.example.ts.net:8443"})
     assert ok
     ok, res = call_tool(core, "desklux_peers", {"action": "ping", "name": "studio"})

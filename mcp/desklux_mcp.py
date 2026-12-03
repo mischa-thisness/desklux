@@ -114,6 +114,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agentAllowDisplayPower": True,
     "agentAllowLock": False,
     "agentAllowForce": False,
+    "agentConfirmSensitive": True,
+    "agentTokens": [],
     "nitsSteps": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500],
     "presets": {
         "night": 90,
@@ -233,7 +235,8 @@ def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
 # Agent guardrails must be real JSON booleans. A string such as "false" would be truthy here
 # (while the C# and Swift loaders reject it), so a non-boolean value makes the file invalid and
 # the loader keeps the last good config or fails closed instead of silently enabling access.
-AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentRequireAuth", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock", "agentAllowForce")
+AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentRequireAuth", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock",
+                             "agentAllowForce", "agentConfirmSensitive")
 
 
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -241,6 +244,7 @@ def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     for key in AGENT_GUARDRAIL_BOOL_KEYS:
         if not isinstance(merged.get(key), bool):
             raise ValueError(f"'{key}' must be true or false")
+    _check_agent_tokens_shape(merged.get("agentTokens"))
     for derived in DERIVED_CONFIG_KEYS:
         merged.pop(derived, None)
     port = int(merged.get("agentMcpPort") or DEFAULT_PORT)
@@ -487,7 +491,12 @@ def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out = copy.deepcopy(cfg)
     if out.get("agentRemoteToken"):
         out["agentRemoteToken"] = "***REDACTED***"
+    if isinstance(out.get("agentTokens"), list):
+        # Labels and scopes are shown; every token value (and other secret-like key) is redacted.
+        out["agentTokens"] = [sanitize_config(t) if isinstance(t, dict) else "***REDACTED***" for t in out["agentTokens"]]
     for key in list(out.keys()):
+        if key == "agentTokens" and isinstance(out[key], list):
+            continue
         if "token" in key.lower() or "secret" in key.lower() or "password" in key.lower():
             if out[key]:
                 out[key] = "***REDACTED***"
@@ -630,6 +639,201 @@ class AuthThrottle:
     def record_success(self, ip: str) -> None:
         with self._lock:
             self._entries.pop(ip, None)
+
+
+# ── Scoped agent tokens, audit trail and UI confirmation ────────────────────────
+# Same rules in DeskLuxWin and DeskLux.app (see README "Agent access control").
+#  * agentRemoteToken is the owner token ("default", scope admin). agentTokens adds named tokens:
+#    {"label": "...", "token": "...", "scopes": [...]} with scopes read, brightness, power, admin.
+#    Every authenticated caller may read; brightness/power/admin add write rights, admin covers all.
+#    An entry with a bad label, a token under MIN_REMOTE_TOKEN_LENGTH characters or an unknown scope
+#    is ignored (fail closed).
+#  * Every tool call that needs more than read is appended to agent-audit.jsonl next to config.json
+#    (one JSON object per line, AUDIT_LOG_VERSION fields, rotated to .1 at AUDIT_LOG_MAX_BYTES) and
+#    sent to SSE subscribers as an "agent_activity" event.
+#  * With agentConfirmSensitive (default true) a peer URL change, a config push and a workstation lock
+#    wait for a click in the app; no answer within CONFIRM_TIMEOUT_SECONDS, or no app UI, means deny.
+
+AGENT_SCOPES = ("read", "brightness", "power", "admin")
+ADMIN_SCOPES = frozenset({"admin"})
+RESERVED_TOKEN_LABELS = ("default", "stdio", "loopback")
+_TOKEN_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+AUDIT_LOG_NAME = "agent-audit.jsonl"
+AUDIT_LOG_VERSION = 1
+AUDIT_LOG_MAX_BYTES = 1048576
+CONFIRM_TIMEOUT_SECONDS = 30.0
+
+# (default action, actions that only read, scope every other action needs) per tool.
+_TOOL_SCOPES: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+    "desklux_status": ("get", ("*",), "read"),
+    "desklux_diagnostics": ("run", ("*",), "read"),
+    "desklux_brightness": ("get", ("get",), "brightness"),
+    "desklux_preset": ("apply", ("list",), "brightness"),
+    "desklux_display_power": ("status", ("status",), "power"),
+    "desklux_calibration": ("get", ("get",), "admin"),
+    "desklux_peers": ("list", ("list", "ping"), "admin"),
+    "desklux_sync": ("trigger_sync", (), "brightness"),
+    "desklux_schedule": ("get", ("get",), "brightness"),
+    "desklux_config": ("get", ("get",), "admin"),
+}
+_ADMIN_ACTIONS = {("desklux_sync", "push_config")}
+
+
+class AgentCaller:
+    """Who is calling the agent API: transport (http, rest, stdio), client address, token label, scopes."""
+
+    __slots__ = ("transport", "client", "label", "scopes")
+
+    def __init__(self, transport: str, client: str, label: str, scopes: Any) -> None:
+        self.transport = transport
+        self.client = client
+        self.label = label
+        self.scopes = frozenset(scopes)
+
+
+LOCAL_STDIO_CALLER = AgentCaller("stdio", "local", "stdio", ADMIN_SCOPES)
+
+
+def _check_agent_tokens_shape(value: Any) -> None:
+    """agentTokens must be a list of objects with string label/token and a list of string scopes
+    (the typed C# and Swift loaders reject anything else, so the whole file is then invalid)."""
+    if not isinstance(value, list):
+        raise ValueError("'agentTokens' must be a list")
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("'agentTokens' entries must be objects")
+        for key in ("label", "token"):
+            if key in item and not isinstance(item[key], str):
+                raise ValueError(f"'agentTokens[].{key}' must be a string")
+        scopes = item.get("scopes", [])
+        if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
+            raise ValueError("'agentTokens[].scopes' must be a list of strings")
+
+
+def named_agent_tokens(cfg: Dict[str, Any]) -> List[Tuple[str, str, frozenset]]:
+    """Usable (label, token, scopes) entries of agentTokens; malformed entries are skipped."""
+    out: List[Tuple[str, str, frozenset]] = []
+    raw = cfg.get("agentTokens")
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        token = str(item.get("token") or "").strip()
+        scopes = item.get("scopes")
+        if not _TOKEN_LABEL_RE.match(label) or label.lower() in RESERVED_TOKEN_LABELS:
+            continue
+        if len(token) < MIN_REMOTE_TOKEN_LENGTH:
+            continue
+        if not isinstance(scopes, list) or not scopes:
+            continue
+        clean = [str(s).strip().lower() for s in scopes]
+        if any(s not in AGENT_SCOPES for s in clean):
+            continue
+        out.append((label, token, frozenset(clean)))
+    return out
+
+
+def match_agent_token(token: str, cfg: Dict[str, Any]) -> Optional[Tuple[str, frozenset]]:
+    """(label, scopes) for a presented token: the owner token first, then agentTokens; None if no match.
+    Every candidate is compared in constant time."""
+    if not token:
+        return None
+    found: Optional[Tuple[str, frozenset]] = None
+    if _token_matches(token, effective_remote_token(cfg)):
+        found = ("default", ADMIN_SCOPES)
+    for label, candidate, scopes in named_agent_tokens(cfg):
+        if _token_matches(token, candidate) and found is None:
+            found = (label, scopes)
+    return found
+
+
+def classify_tool_call(name: str, args: Dict[str, Any]) -> Tuple[str, str]:
+    """(action, required scope) of a tool call. Unknown tools need admin."""
+    entry = _TOOL_SCOPES.get(name)
+    if entry is None:
+        return str(args.get("action") or ""), "admin"
+    default_action, read_actions, write_scope = entry
+    action = str(args.get("action") or default_action).strip().lower()
+    if "*" in read_actions or action in read_actions:
+        return action, "read"
+    if (name, action) in _ADMIN_ACTIONS:
+        return action, "admin"
+    return action, write_scope
+
+
+def scope_granted(scopes: Any, required: str) -> bool:
+    return required == "read" or "admin" in scopes or required in scopes
+
+
+def audit_log_path() -> Path:
+    return get_config_path().parent / AUDIT_LOG_NAME
+
+
+_AUDIT_LOCK = threading.Lock()
+
+
+def audit_timestamp() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def append_audit_entry(entry: Dict[str, Any]) -> None:
+    """Appends one JSON line to the audit log, rotating it first when it would pass AUDIT_LOG_MAX_BYTES.
+    Never raises: an unwritable log must not break the tool call."""
+    line = (json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    path = audit_log_path()
+    with _AUDIT_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if size and size + len(line) > AUDIT_LOG_MAX_BYTES:
+                os.replace(path, path.with_name(path.name + ".1"))
+            fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def read_audit_entries(limit: int = 20) -> List[Dict[str, Any]]:
+    """The newest audit entries (oldest first), at most limit, from the log and its rotated copy."""
+    path = audit_log_path()
+    lines: List[str] = []
+    for p in (path, path.with_name(path.name + ".1")):
+        try:
+            chunk = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        lines = chunk + lines
+        if len(lines) >= limit:
+            break
+    out: List[Dict[str, Any]] = []
+    for ln in lines[-max(0, int(limit)):] if limit > 0 else []:
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def confirmation_error(code: str, reason: str) -> Dict[str, Any]:
+    hints = {
+        "confirmation_denied": "The user declined this action in the DeskLux app.",
+        "confirmation_timeout": f"Nobody confirmed this action in the DeskLux app within {int(CONFIRM_TIMEOUT_SECONDS)} seconds, so it was refused.",
+        "confirmation_busy": "Another agent action is waiting for the user's confirmation; try again later.",
+        "confirmation_unavailable": "This action needs a click in the DeskLux app, and no app window is available to ask "
+                                    "(for example the standalone Python server). The user can set agentConfirmSensitive=false "
+                                    "in config.json to allow it without confirmation.",
+    }
+    return {"ok": False, "error": code, "confirmation_required": reason, "hint": hints.get(code, "")}
 
 
 def host_os_key() -> str:
@@ -1547,6 +1751,11 @@ class DeskLuxAgentCore:
         self.session_id = f"desklux-py-{uuid.uuid4().hex[:12]}"
         self._sse_lock = threading.Lock()
         self._sse_queues: List["queue.Queue[Tuple[str, str]]"] = []
+        # Asked to approve a sensitive agent action: called with a request dict, returns True to allow.
+        # None (the standalone server has no window) refuses every such action while agentConfirmSensitive is on.
+        self.confirm_handler: Optional[Any] = None
+        self._confirm_lock = threading.Lock()
+        self._call = threading.local()
 
     def subscribe_sse(self) -> Optional["queue.Queue[Tuple[str, str]]"]:
         """A new subscriber queue, or None when MAX_SSE_CLIENTS are already connected."""
@@ -1563,7 +1772,10 @@ class DeskLuxAgentCore:
                 self._sse_queues.remove(q)
 
     def broadcast_sse(self, event_name: str = "status") -> None:
-        data = json.dumps(self.build_sse_status(), separators=(",", ":"))
+        self.broadcast_sse_event(event_name, self.build_sse_status())
+
+    def broadcast_sse_event(self, event_name: str, payload: Dict[str, Any]) -> None:
+        data = json.dumps(payload, separators=(",", ":"))
         with self._sse_lock:
             for q in list(self._sse_queues):
                 try:
@@ -1800,11 +2012,99 @@ class DeskLuxAgentCore:
 
     # --- 10 Tools ---
 
-    def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
-        # Kill switch lives in the shared dispatcher so stdio, /mcp and REST all honour it.
+    def execute_tool(self, name: str, args: Dict[str, Any], caller: Optional[AgentCaller] = None) -> Tuple[bool, Dict[str, Any]]:
+        """Runs one tool call for caller (default: the local stdio client, scope admin).
+
+        Kill switch, scope check, audit log and confirmation live here so stdio, /mcp and REST all
+        honour them. Calls that only read are not logged."""
+        caller = caller or LOCAL_STDIO_CALLER
+        action, scope = classify_tool_call(name, args)
+        ok, payload = self._execute_scoped(name, args, caller, action, scope)
+        if scope != "read":
+            self._audit(caller, name, action, scope, ok, payload)
+        return ok, payload
+
+    def _execute_scoped(self, name: str, args: Dict[str, Any], caller: AgentCaller, action: str, scope: str) -> Tuple[bool, Dict[str, Any]]:
         disabled = agent_disabled_payload(load_config())
         if disabled is not None:
             return False, disabled
+        if not scope_granted(caller.scopes, scope):
+            return False, {
+                "ok": False,
+                "error": "insufficient_scope",
+                "tool": name,
+                "action": action,
+                "required_scope": scope,
+                "token": caller.label,
+                "token_scopes": sorted(caller.scopes),
+                "hint": "This API token does not allow this action. The user grants scopes in agentTokens in config.json.",
+            }
+        previous = (getattr(self._call, "caller", None), getattr(self._call, "tool", ""), getattr(self._call, "action", ""))
+        self._call.caller, self._call.tool, self._call.action = caller, name, action
+        try:
+            return self._run_tool(name, args)
+        finally:
+            self._call.caller, self._call.tool, self._call.action = previous
+
+    def _audit(self, caller: AgentCaller, name: str, action: str, scope: str, ok: bool, payload: Dict[str, Any]) -> None:
+        error = payload.get("error") if isinstance(payload, dict) else None
+        denied = error in ("insufficient_scope", "agent_mcp_disabled") or str(error or "").startswith("confirmation_")
+        entry = {
+            "v": AUDIT_LOG_VERSION,
+            "ts": audit_timestamp(),
+            "app": "python",
+            "transport": caller.transport,
+            "client": caller.client,
+            "token": caller.label,
+            "tool": name,
+            "action": action,
+            "scope": scope,
+            "outcome": "ok" if ok else ("denied" if denied else "error"),
+            "error": None if ok else (str(error) if error else "failed"),
+        }
+        append_audit_entry(entry)
+        self.broadcast_sse_event("agent_activity", entry)
+
+    def confirm_sensitive(self, reason: str, summary: str) -> Optional[Dict[str, Any]]:
+        """None when the action may proceed, else the error payload. Asks the user (confirm_handler) when
+        agentConfirmSensitive is on; no handler, a refusal or no answer within CONFIRM_TIMEOUT_SECONDS denies."""
+        if load_config().get("agentConfirmSensitive", True) is False:
+            return None
+        handler = self.confirm_handler
+        if handler is None:
+            return confirmation_error("confirmation_unavailable", reason)
+        caller = getattr(self._call, "caller", None) or LOCAL_STDIO_CALLER
+        request = {
+            "reason": reason,
+            "summary": summary,
+            "tool": getattr(self._call, "tool", ""),
+            "action": getattr(self._call, "action", ""),
+            "transport": caller.transport,
+            "client": caller.client,
+            "token": caller.label,
+            "timeout_seconds": CONFIRM_TIMEOUT_SECONDS,
+        }
+        if not self._confirm_lock.acquire(blocking=False):
+            return confirmation_error("confirmation_busy", reason)
+        try:
+            answer: Dict[str, Any] = {}
+
+            def ask() -> None:
+                try:
+                    answer["allowed"] = handler(request) is True
+                except Exception:
+                    answer["allowed"] = False
+
+            worker = threading.Thread(target=ask, name="desklux-confirm", daemon=True)
+            worker.start()
+            worker.join(CONFIRM_TIMEOUT_SECONDS)
+            if "allowed" not in answer:
+                return confirmation_error("confirmation_timeout", reason)
+            return None if answer["allowed"] else confirmation_error("confirmation_denied", reason)
+        finally:
+            self._confirm_lock.release()
+
+    def _run_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         try:
             validate_numeric_args(args)
             return self._dispatch_tool(name, args)
@@ -2066,6 +2366,11 @@ class DeskLuxAgentCore:
                 "dry_run": True,
             }
 
+        if lock_ws and action != "displays_wake":
+            refused = self.confirm_sensitive("lock", "Turn off the displays and lock this workstation")
+            if refused is not None:
+                return False, refused
+
         # Every display-power action runs the platform desk-off script, as the native apps do.
         my_os = host_os_key()
         argv, argv_err = build_desk_off_argv(
@@ -2263,6 +2568,10 @@ class DeskLuxAgentCore:
             url_error = validate_peer_url(url)
             if url_error:
                 return False, {"ok": False, "error": url_error, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."}
+            refused = self.confirm_sensitive("peer_change", f"Set peer '{name}' to {url}")
+            if refused is not None:
+                return False, refused
+            cfg = load_config()  # the user may have taken a while to answer
             updated = False
             for p in cfg["peers"]:
                 if isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower():
@@ -2287,9 +2596,19 @@ class DeskLuxAgentCore:
             name = str(args.get("name") or "").strip()
             if not name:
                 return False, {"ok": False, "error": "missing_name"}
-            before = len(cfg["peers"])
-            cfg["peers"] = [p for p in cfg["peers"] if not (isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower())]
-            removed = before - len(cfg["peers"])
+
+            def drop(peers: List[Any]) -> List[Any]:
+                return [p for p in peers if not (isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower())]
+
+            removed = len(cfg["peers"]) - len(drop(cfg["peers"]))
+            if removed > 0:
+                refused = self.confirm_sensitive("peer_change", f"Remove peer '{name}'")
+                if refused is not None:
+                    return False, refused
+                cfg = load_config()
+                before = len(cfg["peers"])
+                cfg["peers"] = drop(cfg["peers"])
+                removed = before - len(cfg["peers"])
             if removed > 0:
                 save_config(cfg)
                 self.broadcast_sse("status")
@@ -2325,6 +2644,9 @@ class DeskLuxAgentCore:
             return True, {"ok": True, "action": action, "primary_source": src}
 
         if action == "push_config":
+            refused = self.confirm_sensitive("config_push", f"Push this machine's settings to peer '{resolve_primary_peer(cfg)[0]}'")
+            if refused is not None:
+                return False, refused
             if _no_hardware():
                 return True, {"ok": True, "action": action, "detail": "dry_mode_skipped"}
             ok, _, _ = _run_local_cli(["sync-config"], timeout=8.0)
@@ -2575,7 +2897,7 @@ class DeskLuxAgentCore:
 
     # --- JSON-RPC 2.0 MCP Processor ---
 
-    def process_jsonrpc(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def process_jsonrpc(self, req: Dict[str, Any], caller: Optional[AgentCaller] = None) -> Optional[Dict[str, Any]]:
         method = str(req.get("method") or "")
         has_id = "id" in req
         req_id = req.get("id")
@@ -2621,7 +2943,7 @@ class DeskLuxAgentCore:
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 t_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                ok, payload = self.execute_tool(tool_name, t_args)
+                ok, payload = self.execute_tool(tool_name, t_args, caller)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2691,20 +3013,27 @@ def _token_matches(token: str, expected: str) -> bool:
 
 
 def _authorize(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> Tuple[bool, bool]:
-    """Returns (allowed, token_valid).
+    """Returns (allowed, token_valid); see _authorize_caller."""
+    allowed, valid, _, _ = _authorize_caller(remote_ip, headers, cfg)
+    return allowed, valid
 
-    The token is required from every caller, loopback included, unless agentRequireAuth is false
-    (or DESKLUX_REQUIRE_TOKEN=0), which restores unauthenticated loopback access. Non-loopback
-    callers always need it.
+
+def _authorize_caller(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> Tuple[bool, bool, str, frozenset]:
+    """Returns (allowed, token_valid, token_label, scopes).
+
+    The token (agentRemoteToken, or a named agentTokens entry) is required from every caller,
+    loopback included, unless agentRequireAuth is false (or DESKLUX_REQUIRE_TOKEN=0), which restores
+    unauthenticated loopback access with full rights. Non-loopback callers always need it.
     """
-    expected = effective_remote_token(cfg)
     presented, token = _presented_token(headers)
-    valid = _token_matches(token, expected)
+    match = match_agent_token(token, cfg)
+    valid = match is not None
+    label, scopes = match if match is not None else ("", frozenset())
     if not _is_loopback_ip(remote_ip) or token_auth_required(cfg):
-        return valid, valid
-    if presented and expected:
-        return valid, valid
-    return True, False
+        return valid, valid, label, scopes
+    if presented and (effective_remote_token(cfg) or named_agent_tokens(cfg)):
+        return valid, valid, label, scopes
+    return True, False, "loopback", ADMIN_SCOPES
 
 
 ALLOWED_SEC_FETCH_SITES = ("none", "same-origin")
@@ -2884,6 +3213,8 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
         # Socket timeout for every read and write: an idle or stalled client cannot hold its thread.
         timeout = REQUEST_READ_TIMEOUT
         _response_started = False
+        _token_label = ""
+        _token_scopes: frozenset = frozenset()
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -2942,7 +3273,7 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 self._send_json(429, {"ok": False, "error": "too_many_auth_failures", "retry_after": wait},
                                 {"Retry-After": str(wait)}, head_only=head_only)
                 return None
-            allowed, token_valid = _authorize(remote_ip, self.headers, cfg)
+            allowed, token_valid, self._token_label, self._token_scopes = _authorize_caller(remote_ip, self.headers, cfg)
             if not allowed:
                 if _presented_token(self.headers)[0]:
                     throttle.record_failure(remote_ip)
@@ -2957,6 +3288,10 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
 
         def _route(self) -> str:
             return urllib.parse.urlsplit(self.path).path.strip("/").lower()
+
+        def _caller(self, transport: str) -> AgentCaller:
+            remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            return AgentCaller(transport, str(remote_ip), self._token_label, self._token_scopes)
 
         def _read_body(self) -> Optional[bytes]:
             """The request body, or None after answering 400 / 413 for a bad or oversized Content-Length."""
@@ -3040,7 +3375,7 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 self._send_json(200, sanitize_config(cfg), head_only=head_only)
                 return
             if route == "api/v1/diagnostics":
-                _, diag = core.execute_tool("desklux_diagnostics", {"check_peer": True})
+                _, diag = core.execute_tool("desklux_diagnostics", {"check_peer": True}, self._caller("rest"))
                 self._send_json(200, diag, head_only=head_only)
                 return
             self._send_json(404, {"ok": False, "error": "not_found", "path": "/" + route}, head_only=head_only)
@@ -3121,7 +3456,7 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 if not isinstance(req, dict):
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request object"}}, extra)
                     return
-                resp = core.process_jsonrpc(req)
+                resp = core.process_jsonrpc(req, self._caller("http"))
                 if resp is None:
                     self._send_json(202, None, extra)
                     return
@@ -3151,7 +3486,7 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": "invalid_json", "detail": str(exc)})
                     return
-                ok, payload = core.execute_tool(tool_name, args)
+                ok, payload = core.execute_tool(tool_name, args, self._caller("rest"))
                 self._send_json(200 if ok else 400, payload)
                 return
 
@@ -3469,8 +3804,21 @@ def run_self_test() -> int:
             ok, cal_rst = call_tool("desklux_calibration", {"action": "reset", "display": "legion"})
             assert ok
 
-            ok, peer_up = call_tool("desklux_peers", {"action": "upsert", "name": "studio-mac", "os": "macos", "url": "https://studio-mac.example.ts.net:8443", "tailscale_ip": "100.64.0.10"})
+            # Peer changes need a click in the app (agentConfirmSensitive): without a window they are refused
+            peer_args = {"action": "upsert", "name": "studio-mac", "os": "macos", "url": "https://studio-mac.example.ts.net:8443", "tailscale_ip": "100.64.0.10"}
+            ok, c_err = call_tool("desklux_peers", peer_args)
+            assert (not ok) and c_err["error"] == "confirmation_unavailable" and load_config()["peers"] == []
+            asked: List[Dict[str, Any]] = []
+            core.confirm_handler = lambda req: asked.append(req) or False
+            ok, c_err = call_tool("desklux_peers", peer_args)
+            assert (not ok) and c_err["error"] == "confirmation_denied" and load_config()["peers"] == []
+            assert asked[0]["reason"] == "peer_change" and asked[0]["token"] == "stdio" and "studio-mac" in asked[0]["summary"]
+            core.confirm_handler = lambda req: True
+            ok, peer_up = call_tool("desklux_peers", peer_args)
             assert ok and len(peer_up["peers"]) == 1
+            audit = read_audit_entries(10)
+            assert [e["error"] for e in audit[-3:]] == ["confirmation_unavailable", "confirmation_denied", None], audit
+            assert audit[-1]["tool"] == "desklux_peers" and audit[-1]["action"] == "upsert" and audit[-1]["outcome"] == "ok"
             assert peer_up["mesh_token_trusted"] is False and "hint" in peer_up
             # Mesh token origin binding: the token goes only to trusted https origins, never to a URL set via the API
             os.environ["DESKLUX_MESH_TOKEN"] = "test-mesh-token-not-a-secret"
@@ -3670,6 +4018,38 @@ def run_self_test() -> int:
                 finally:
                     os.environ.pop("DESKLUX_REQUIRE_TOKEN", None)
                 cfg_opt["agentRequireAuth"] = True
+                save_config(cfg_opt)
+
+                # Named scoped tokens: a read token may read but not write; every write is audited with its label
+                read_tok, bright_tok = "test-read-token-" + "r" * 24, "test-brightness-token-" + "b" * 18
+                cfg_opt["agentTokens"] = [
+                    {"label": "dashboard", "token": read_tok, "scopes": ["read"]},
+                    {"label": "lights-agent", "token": bright_tok, "scopes": ["brightness"]},
+                    {"label": "too-short", "token": "test-short", "scopes": ["admin"]},
+                ]
+                save_config(cfg_opt)
+                set_body = json.dumps({"action": "set_nits", "nits": 200}).encode("utf-8")
+                for tok, want_status, want_err in ((read_tok, 400, "insufficient_scope"), (bright_tok, 200, None), ("test-short", 401, None)):
+                    conn.request("POST", "/api/v1/brightness", body=set_body,
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"})
+                    r = conn.getresponse()
+                    res = json.loads(r.read() or b"{}")
+                    assert r.status == want_status, f"Scoped token: expected {want_status}, got {r.status} {res}"
+                    if want_err:
+                        assert res["error"] == want_err and res["required_scope"] == "brightness" and res["token"] == "dashboard"
+                conn.request("POST", "/api/v1/power", body=b'{"action":"displays_wake","dry_run":true}',
+                             headers={"Content-Type": "application/json", "Authorization": f"Bearer {bright_tok}"})
+                r = conn.getresponse()
+                assert r.status == 400 and json.loads(r.read())["required_scope"] == "power"
+                conn.request("GET", "/api/v1/status", headers={"Authorization": f"Bearer {read_tok}"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200, "A read-scope token could not read status"
+                recent = read_audit_entries(3)
+                assert [(e["token"], e["transport"], e["client"], e["outcome"]) for e in recent[-3:]] == [
+                    ("dashboard", "rest", "127.0.0.1", "denied"), ("lights-agent", "rest", "127.0.0.1", "ok"),
+                    ("lights-agent", "rest", "127.0.0.1", "denied")], recent
+                cfg_opt["agentTokens"] = []
                 save_config(cfg_opt)
 
                 # Origin header rejected with 403
@@ -3892,6 +4272,8 @@ def run_self_test() -> int:
                                  + (["defaults_match_schema"] if schema_checked else []),
                 "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed", "non_boolean_guardrail_fails_closed"],
                 "peer_checks": ["mesh_token_only_to_trusted_https_origin", "http_peer_url_rejected", "ping_requires_https"],
+                "access_checks": ["confirmation_unavailable_denies", "confirmation_denied", "confirmation_approved",
+                                  "scoped_token_read_only", "scoped_token_brightness", "short_named_token_ignored", "audit_log"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
             return 0

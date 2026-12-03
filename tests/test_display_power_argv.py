@@ -132,8 +132,11 @@ def test_fallback_runs_the_platform_script(mcp, monkeypatch, os_key, args, expec
     monkeypatch.setattr(mcp.subprocess, "run", fake_run)
 
     core = mcp.DeskLuxAgentCore(port=0)
+    asked = []
+    core.confirm_handler = lambda req: asked.append(req["reason"]) or True  # a lock waits for the user's click
     ok, res = core._exec_display_power(args)
     assert ok and res["ok"] and res["result"] == {"ok": True}
+    assert asked == (["lock"] if args.get("lock") else [])
     assert len(calls) == 1
     cmd = calls[0]
     assert cmd[0] == sys.executable

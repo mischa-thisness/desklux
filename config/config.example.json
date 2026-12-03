@@ -61,6 +61,8 @@
   "agentAllowDisplayPower": true,
   "agentAllowLock": false,
   "agentAllowForce": false,
+  "agentConfirmSensitive": true,
+  "agentTokens": [],
   "nitsSteps": [
     40,
     60,

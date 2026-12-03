@@ -99,6 +99,18 @@ public sealed class PeerEntryConfig
     public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
+/// <summary>One entry of agentTokens: a named API token and the scopes it grants.</summary>
+public sealed class AgentTokenConfig
+{
+    public string Label { get; set; } = "";
+    public string Token { get; set; } = "";
+    public List<string> Scopes { get; set; } = new();
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
+}
+
 public sealed class ScheduleEntryConfig
 {
     public string Time { get; set; } = "08:00"; // HH:MM (24h local time)
@@ -162,6 +174,10 @@ public sealed class DeskLuxConfig
     public bool AgentAllowLock { get; set; } = false;
     /// <summary>Lets agents use force=true and larger curve changes. Never settable through the agent API.</summary>
     public bool AgentAllowForce { get; set; } = false;
+    /// <summary>Peer changes, config push and lock wait for a click in the tray app (deny after 30 s).</summary>
+    public bool AgentConfirmSensitive { get; set; } = true;
+    /// <summary>Extra named API tokens with limited scopes (read, brightness, power, admin).</summary>
+    public List<AgentTokenConfig> AgentTokens { get; set; } = new();
 
     public List<double> NitsSteps { get; set; } = new() { 40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500 };
     public Dictionary<string, double> Presets { get; set; } = new(StringComparer.OrdinalIgnoreCase)
@@ -456,6 +472,8 @@ public sealed class DeskLuxConfig
         Displays.Legion ??= new LegionDisplayConfig();
         Displays.Retina ??= new RetinaDisplayConfig();
         Peers ??= new List<PeerEntryConfig>();
+        AgentTokens ??= new List<AgentTokenConfig>();
+        AgentTokens.RemoveAll(t => t == null);
         Schedule ??= new ScheduleConfig();
         Schedule.Entries ??= new List<ScheduleEntryConfig>();
         // Derived value that older builds wrote into the file; never persisted.
@@ -680,7 +698,16 @@ public sealed class DeskLuxConfig
     public string ToSanitizedJson()
     {
         var node = JsonNode.Parse(ToJson()) as JsonObject ?? new JsonObject();
+        // Named tokens keep their labels and scopes; each token value is redacted.
+        var agentTokens = node["agentTokens"] as JsonArray;
+        node.Remove("agentTokens");
         RedactSecrets(node);
+        if (agentTokens != null)
+        {
+            foreach (var entry in agentTokens)
+                if (entry is JsonObject entryObj) RedactSecrets(entryObj);
+            node["agentTokens"] = agentTokens;
+        }
         if (node["peers"] is JsonArray peers)
         {
             foreach (var peer in peers)
@@ -703,6 +730,7 @@ public sealed class DeskLuxConfig
             {
                 null => false,
                 JsonValue v when v.TryGetValue<string>(out string? s) => !string.IsNullOrWhiteSpace(s),
+                JsonArray a => a.Count > 0,
                 _ => true
             };
             if (hasValue) obj[key] = "***REDACTED***";

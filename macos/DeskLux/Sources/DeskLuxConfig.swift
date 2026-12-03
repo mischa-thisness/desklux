@@ -336,6 +336,41 @@ struct DisplaysConfig: Codable, Sendable {
     }
 }
 
+/// One entry of agentTokens: a named API token and the scopes it grants (read, brightness, power, admin).
+struct AgentTokenConfig: Codable, Sendable {
+    var label: String
+    var token: String
+    var scopes: [String]
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case label, token, scopes
+    }
+
+    init(label: String = "", token: String = "", scopes: [String] = []) {
+        self.label = label
+        self.token = token
+        self.scopes = scopes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        self.token = try c.decodeIfPresent(String.self, forKey: .token) ?? ""
+        self.scopes = try c.decodeIfPresent([String].self, forKey: .scopes) ?? []
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(label, forKey: .label)
+        try c.encode(token, forKey: .token)
+        try c.encode(scopes, forKey: .scopes)
+        try ConfigExtras.encode(extras, to: encoder)
+    }
+}
+
 struct PeerEntryConfig: Codable, Sendable {
     var name: String
     var os: String
@@ -563,6 +598,10 @@ struct DeskLuxConfig: Codable, Sendable {
     var agentAllowLock: Bool
     /// Lets agents use force=true and larger curve changes. Never settable through the agent API.
     var agentAllowForce: Bool
+    /// Peer changes, config push and lock wait for a click in the menu bar app (deny after 30 s).
+    var agentConfirmSensitive: Bool
+    /// Extra named API tokens with limited scopes (read, brightness, power, admin).
+    var agentTokens: [AgentTokenConfig]
 
     var nitsSteps: [Double]
     var presets: [String: Double]
@@ -597,6 +636,7 @@ struct DeskLuxConfig: Codable, Sendable {
         case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
         case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentRequireAuth, agentAllowRemote, agentBindAddress
         case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock, agentAllowForce
+        case agentConfirmSensitive, agentTokens
         case nitsSteps, presets, displays
     }
 
@@ -628,6 +668,8 @@ struct DeskLuxConfig: Codable, Sendable {
         agentAllowDisplayPower: Bool = true,
         agentAllowLock: Bool = false,
         agentAllowForce: Bool = false,
+        agentConfirmSensitive: Bool = true,
+        agentTokens: [AgentTokenConfig] = [],
         nitsSteps: [Double] = DeskLuxConfig.defaultSteps,
         presets: [String: Double] = DeskLuxConfig.defaultPresets,
         displays: DisplaysConfig = DisplaysConfig()
@@ -656,6 +698,8 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentAllowDisplayPower = agentAllowDisplayPower
         self.agentAllowLock = agentAllowLock
         self.agentAllowForce = agentAllowForce
+        self.agentConfirmSensitive = agentConfirmSensitive
+        self.agentTokens = agentTokens
         self.nitsSteps = nitsSteps.sorted()
         self.presets = presets
         self.displays = displays
@@ -693,6 +737,8 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentAllowDisplayPower = try c.contains(.agentAllowDisplayPower) ? c.decode(Bool.self, forKey: .agentAllowDisplayPower) : true
         self.agentAllowLock = try c.decodeIfPresent(Bool.self, forKey: .agentAllowLock) ?? false
         self.agentAllowForce = try c.decodeIfPresent(Bool.self, forKey: .agentAllowForce) ?? false
+        self.agentConfirmSensitive = try c.contains(.agentConfirmSensitive) ? c.decode(Bool.self, forKey: .agentConfirmSensitive) : true
+        self.agentTokens = try c.decodeIfPresent([AgentTokenConfig].self, forKey: .agentTokens) ?? []
         let steps = try c.decodeIfPresent([Double].self, forKey: .nitsSteps) ?? Self.defaultSteps
         self.nitsSteps = (steps.count >= 2 ? steps : Self.defaultSteps).sorted()
         let pr = try c.decodeIfPresent([String: Double].self, forKey: .presets) ?? Self.defaultPresets
@@ -731,6 +777,8 @@ struct DeskLuxConfig: Codable, Sendable {
         try c.encode(agentAllowDisplayPower, forKey: .agentAllowDisplayPower)
         try c.encode(agentAllowLock, forKey: .agentAllowLock)
         try c.encode(agentAllowForce, forKey: .agentAllowForce)
+        try c.encode(agentConfirmSensitive, forKey: .agentConfirmSensitive)
+        try c.encode(agentTokens, forKey: .agentTokens)
         try c.encode(nitsSteps.sorted(), forKey: .nitsSteps)
         try c.encode(presets, forKey: .presets)
         try c.encode(displays, forKey: .displays)
@@ -1075,6 +1123,13 @@ struct DeskLuxConfig: Codable, Sendable {
             copy.agentRemoteToken = "***REDACTED***"
         }
         copy.extras = ConfigExtras.redactingSecrets(copy.extras)
+        // Named tokens keep their labels and scopes; each token value is redacted.
+        copy.agentTokens = copy.agentTokens.map { entry -> AgentTokenConfig in
+            var redacted = entry
+            if !redacted.token.isEmpty { redacted.token = "***REDACTED***" }
+            redacted.extras = ConfigExtras.redactingSecrets(entry.extras)
+            return redacted
+        }
         copy.peers = copy.peers.map { peer -> PeerEntryConfig in
             var redacted = peer
             redacted.extras = ConfigExtras.redactingSecrets(peer.extras)
