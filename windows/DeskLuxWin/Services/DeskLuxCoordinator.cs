@@ -23,6 +23,11 @@ public sealed class DisplaysOffResult
     public bool KeepAwake { get; set; } = true;
     public bool MuteSonos { get; set; }
     public bool LockWorkstation { get; set; }
+    /// <summary>
+    /// Per-host lock outcome when a lock was requested, null otherwise. "local" is requested, dry_run,
+    /// failed or not_run; "peer" is lock_unsupported_on_macos or not_run (the Mac is never locked).
+    /// </summary>
+    public Dictionary<string, string>? Lock { get; set; }
     public bool DryRun { get; set; }
     public bool IncludePeer { get; set; }
     public string Scope { get; set; } = "all";
@@ -366,6 +371,23 @@ public sealed class DeskLuxCoordinator : IDisposable
 
         bool includeLocal = normScope is "all" or "local";
         bool syncRemote = normScope is "all" or "peer" && (normScope == "peer" || Config.SyncPeer);
+        if (lockWorkstation && !includeLocal)
+        {
+            // Nothing that can be locked is in scope: refuse rather than report ok with the Mac unlocked.
+            return new DisplaysOffResult
+            {
+                Ok = false,
+                KeepAwake = keepAwake,
+                MuteSonos = muteSonos,
+                LockWorkstation = true,
+                Lock = BuildLockOutcome(true, includeLocal, syncRemote, ok: false, dryRun),
+                DryRun = dryRun,
+                IncludePeer = syncRemote,
+                Scope = normScope,
+                Detail = PeerLockUnsupported,
+                TotalMs = 1
+            };
+        }
         string? script = HelperPaths.Find(HelperPaths.DeskOffScript);
         var python = HelperPaths.FindPython();
 
@@ -404,6 +426,7 @@ public sealed class DeskLuxCoordinator : IDisposable
                     ? (keepAwake ? "All mesh displays off · machines awake" : "Desk off complete")
                     : (keepAwake ? $"{scopeText} displays off · awake" : $"{scopeText} displays off")))
             : (string.IsNullOrWhiteSpace(stderr) ? "desk-off.py failed" : stderr.Trim());
+        if (ok && lockWorkstation && syncRemote) detail += $" · {peerHost} not locked (unsupported on macOS)";
 
         return new DisplaysOffResult
         {
@@ -411,12 +434,31 @@ public sealed class DeskLuxCoordinator : IDisposable
             KeepAwake = keepAwake,
             MuteSonos = muteSonos,
             LockWorkstation = lockWorkstation,
+            Lock = BuildLockOutcome(lockWorkstation, includeLocal, syncRemote, ok, dryRun),
             DryRun = dryRun,
             IncludePeer = syncRemote,
             Scope = normScope,
             Detail = detail,
             RawJson = stdout,
             TotalMs = Math.Max(1, (int)sw.ElapsedMilliseconds)
+        };
+    }
+
+    /// <summary>Error code for a lock request that only the macOS peer could satisfy (it has no lock path).</summary>
+    public const string PeerLockUnsupported = "lock_unsupported_on_macos";
+
+    /// <summary>
+    /// Per-host lock outcome, the same shape desk-off.py prints in its "lock" object. Null when no lock was
+    /// requested. Only this Windows host is ever locked; the macOS peer is reported as unsupported.
+    /// </summary>
+    internal static Dictionary<string, string>? BuildLockOutcome(bool lockWorkstation, bool includeLocal, bool includePeer, bool ok, bool dryRun)
+    {
+        if (!lockWorkstation) return null;
+        string local = !includeLocal ? "not_run" : !ok ? "failed" : dryRun ? "dry_run" : "requested";
+        return new Dictionary<string, string>
+        {
+            ["local"] = local,
+            ["peer"] = includePeer ? PeerLockUnsupported : "not_run"
         };
     }
 

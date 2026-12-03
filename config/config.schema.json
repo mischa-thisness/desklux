@@ -155,6 +155,7 @@
       "default": true
     },
     "agentAllowLock": {
+      "description": "Let agents pass lock=true to desk_off / displays_off_awake. Only Windows can lock: macOS answers lock_unsupported_on_macos, and from Windows the macOS peer is reported as not locked.",
       "type": "boolean",
       "default": false
     },

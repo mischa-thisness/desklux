@@ -1332,6 +1332,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "local_power": parsed,
                 "agent_allow_display_power": cfg.agentAllowDisplayPower,
                 "agent_allow_lock": cfg.agentAllowLock,
+                "lock_supported": false,
             ])
         }
 
@@ -1341,6 +1342,18 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
         if lockWs && !cfg.agentAllowLock {
             return (false, ["ok": false, "error": "workstation_lock_disabled_by_config"])
+        }
+        // desk-off and display-off-kbd cannot lock the macOS session, and the Windows peer is not
+        // asked to lock from here. Refuse instead of reporting ok with the session still open; this is
+        // checked before the dry-run path so a dry run reports what the real call would do.
+        if lockWs && action != "displays_wake" {
+            return (false, [
+                "ok": false,
+                "action": action,
+                "scope": scope,
+                "error": "lock_unsupported_on_macos",
+                "hint": "DeskLux on macOS cannot lock the session. Call again without lock, and use macOS's 'Require password after screen saver begins or display is turned off' setting to lock on display sleep.",
+            ])
         }
 
         if action == "displays_wake" {
@@ -2147,7 +2160,6 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "action": ["type": "string", "enum": ["status", "displays_off_awake", "displays_wake", "desk_off"]],
                     "scope": ["type": "string", "enum": ["all", "local", "peer"]],
                     "mute_sonos": ["type": "boolean"],
-                    "lock": ["type": "boolean"],
                     "delay_ms": ["type": "integer"],
                     "dry_run": ["type": "boolean"],
                 ], required: ["action"], destructive: true, idempotent: false),

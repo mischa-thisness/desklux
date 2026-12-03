@@ -11,6 +11,8 @@ Execution order prevents external monitor Auto-Input-Switch wake races:
        (fast-skips if Tailscale reports peer is offline/asleep)
   2. Immediately after the macOS peer finishes (or skips/times out):
      - Turn off local Windows display(s) via display-off.exe [--keep-awake] [--now|--delay] [--lock]
+     --lock locks only this Windows workstation; the macOS peer cannot be locked and is reported
+     as "lock_unsupported_on_macos" in the JSON "lock" object.
 """
 from __future__ import annotations
 
@@ -70,6 +72,9 @@ MAC_DESK_OFF = (
 MAC_DESK_OFF_FLAGS = "--no-legion --no-mute --delay 250 --json"
 MAC_DESK_OFF_BASE = f"{MAC_DESK_OFF} {MAC_DESK_OFF_FLAGS}"
 MAC_DESK_WAKE_FLAGS = "--wake --no-legion --json"
+# The Mac's desk-off cannot lock the macOS session, so --lock is never sent to the peer; the
+# result's "lock" object says per host what happened instead of implying the Mac was locked.
+PEER_LOCK_UNSUPPORTED = "lock_unsupported_on_macos"
 
 # ── Peer command construction ────────────────────────────────────────────────────
 # The mesh /v1/exec endpoint runs any bash string for whoever holds the mesh token, so the
@@ -505,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--wake", action="store_true", help="Release keep-awake guards and wake all mesh displays")
     ap.add_argument("--keep-awake", action="store_true", help="Hold OS system-awake assertions on both machines while displays stay off")
     ap.add_argument("--displays-only", action="store_true", help="Turn off all displays while keeping machines awake and audio unmuted")
-    ap.add_argument("--lock", action="store_true", help="Also lock Windows workstation before powering displays off")
+    ap.add_argument("--lock", action="store_true", help="Also lock the Windows workstation before powering displays off (the macOS peer is not locked; see the JSON 'lock' field)")
     ap.add_argument("--no-mute", action="store_true", help="Skip muting Sonos Beam")
     ap.add_argument("--no-mac", "--no-peer", dest="no_mac", action="store_true", help="Skip turning off macOS peer displays")
     ap.add_argument("--no-legion", "--no-local", dest="no_legion", action="store_true", help="Skip turning off local Windows displays")
@@ -547,6 +552,15 @@ def main() -> int:
         else:
             print("Mesh displays woken." if out["ok"] else f"Wake error: {json.dumps(out)}")
         return 0 if out["ok"] else 1
+
+    if args.lock and args.no_legion and not args.no_mac:
+        # Only the Mac would be touched and it cannot be locked: refuse before doing anything.
+        err = {"ok": False, "error": PEER_LOCK_UNSUPPORTED, "lock": {"local": "not_run", "peer": PEER_LOCK_UNSUPPORTED}}
+        if args.json:
+            print(json.dumps(err, indent=2))
+        else:
+            print("desk-off: --lock cannot lock the macOS peer; run without --lock or include the local host.", file=sys.stderr)
+        return 2
 
     t0 = time.monotonic()
     log(
@@ -592,6 +606,15 @@ def main() -> int:
     else:
         overall_ok = True
 
+    if args.lock:
+        if args.no_legion:
+            local_lock = "not_run"
+        elif not results.get("local", {}).get("ok"):
+            local_lock = "failed"
+        else:
+            local_lock = "dry_run" if args.dry_run else "requested"
+        results["lock"] = {"local": local_lock, "peer": "not_run" if args.no_mac else PEER_LOCK_UNSUPPORTED}
+
     results["ok"] = overall_ok
     results["total_ms"] = int((time.monotonic() - t0) * 1000)
     log(f"desk-off finished in {results['total_ms']}ms: {json.dumps(results)}")
@@ -621,6 +644,8 @@ def main() -> int:
                 parts.append("Local: dry-run ok" if lc.get("ok") else "Local: dry-run err")
             else:
                 parts.append("Local: off (awake)" if (lc.get("ok") and args.keep_awake) else ("Local: off" if lc.get("ok") else "Local: err"))
+        if results.get("lock", {}).get("peer") == PEER_LOCK_UNSUPPORTED:
+            parts.append("Peer: not locked (unsupported on macOS)")
         print(" | ".join(parts) + f" ({results['total_ms']} ms)")
     return 0 if overall_ok else 1
 

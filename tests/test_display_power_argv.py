@@ -51,7 +51,8 @@ def test_generated_argv_parses_and_means_what_was_asked(
     argv, err = mcp.build_desk_off_argv(
         os_key, action, scope, keep_awake=keep_awake, mute_sonos=mute, lock=lock, delay_ms=310, sync_peer=sync_peer
     )
-    if lock and os_key == "macos" and action != "displays_wake":
+    if lock and action != "displays_wake" and (os_key == "macos" or scope == "peer"):
+        # macOS cannot lock, and from Windows the peer is the Mac, so a peer-only lock is refused.
         assert argv is None and err == "lock_unsupported_on_macos"
         return
     assert err is None and argv is not None
@@ -200,3 +201,58 @@ def test_windows_script_peer_desk_off_command_parses_on_macos(win_desk_off, mac_
         assert ns.no_legion is True and ns.no_mute is True
     wake = _parse(mac_desk_off.build_parser(), shlex.split(win_desk_off.MAC_DESK_WAKE_FLAGS))
     assert wake.wake is True and wake.no_legion is True
+
+
+def test_windows_peer_only_lock_is_refused(mcp, monkeypatch):
+    """From Windows the peer is the Mac, which cannot lock: refuse instead of reporting ok."""
+    cfg = mcp.load_config()
+    cfg["agentAllowDisplayPower"] = True
+    cfg["agentAllowLock"] = True
+    mcp.save_config(cfg)
+    monkeypatch.setattr(mcp, "host_os_key", lambda: "windows")
+    monkeypatch.setattr(mcp.subprocess, "run", lambda *a, **k: pytest.fail("must not run"))
+    core = mcp.DeskLuxAgentCore(port=0)
+    for dry_run in (True, False):
+        ok, res = core._exec_display_power({"action": "desk_off", "scope": "peer", "lock": True, "dry_run": dry_run})
+        assert not ok and res["error"] == "lock_unsupported_on_macos"
+
+
+def _run_win_desk_off(win_desk_off, monkeypatch, capsys, argv):
+    monkeypatch.setattr(sys, "argv", ["desk-off.py", *argv])
+    monkeypatch.setattr(win_desk_off, "log", lambda msg: None)
+    monkeypatch.setattr(win_desk_off, "mute_sonos_beam", lambda dry_run: {"ok": True, "skipped": True})
+    monkeypatch.setattr(win_desk_off, "sleep_mac_displays", lambda *a, **k: {"ok": True, "peer": "mac"})
+    monkeypatch.setattr(win_desk_off, "sleep_legion_displays", lambda **k: {"ok": True, "lock": k.get("lock")})
+    code = win_desk_off.main()
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_windows_script_reports_lock_per_host(win_desk_off, monkeypatch, capsys):
+    """--lock locks only Windows; the result must say the Mac peer was not locked."""
+    code, out = _run_win_desk_off(win_desk_off, monkeypatch, capsys, ["--lock", "--json"])
+    assert code == 0 and out["ok"] is True
+    assert out["local"]["lock"] is True
+    assert out["lock"] == {"local": "requested", "peer": "lock_unsupported_on_macos"}
+
+    code, out = _run_win_desk_off(win_desk_off, monkeypatch, capsys, ["--lock", "--no-peer", "--json"])
+    assert code == 0 and out["lock"] == {"local": "requested", "peer": "not_run"}
+
+    code, out = _run_win_desk_off(win_desk_off, monkeypatch, capsys, ["--json"])
+    assert code == 0 and "lock" not in out
+
+
+def test_windows_script_refuses_peer_only_lock(win_desk_off, monkeypatch, capsys):
+    monkeypatch.setattr(win_desk_off, "sleep_mac_displays", lambda *a, **k: pytest.fail("must not run"))
+    monkeypatch.setattr(sys, "argv", ["desk-off.py", "--lock", "--no-local", "--json"])
+    code = win_desk_off.main()
+    out = json.loads(capsys.readouterr().out)
+    assert code == 2 and out["ok"] is False and out["error"] == "lock_unsupported_on_macos"
+
+
+def test_windows_script_never_sends_lock_to_the_mac(win_desk_off, mac_desk_off):
+    """The Mac's desk-off has no --lock; sending one would make argparse exit 2 on the peer."""
+    import shlex
+
+    assert "--lock" not in shlex.split(win_desk_off.MAC_DESK_OFF_FLAGS)
+    with pytest.raises(SystemExit):
+        mac_desk_off.build_parser().parse_args(["--lock"])

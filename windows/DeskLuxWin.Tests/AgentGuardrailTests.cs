@@ -129,6 +129,30 @@ public sealed class AgentGuardrailTests : IDisposable
     }
 
     [Theory]
+    [InlineData("desk_off")]
+    [InlineData("displays_off_awake")]
+    public async Task PeerOnlyLockIsRefusedBecauseTheMacCannotLock(string action)
+    {
+        Configure(c => { c.AgentAllowDisplayPower = true; c.AgentAllowLock = true; });
+        var (status, body) = await SendRaw("api/v1/power", "{\"action\":\"" + action + "\",\"scope\":\"peer\",\"lock\":true,\"dry_run\":true}");
+        Assert.Equal(400, status);
+        Assert.Equal("lock_unsupported_on_macos", body!["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void LockOutcomeNamesEachHost()
+    {
+        Assert.Null(DeskLuxCoordinator.BuildLockOutcome(false, true, true, ok: true, dryRun: false));
+        var all = DeskLuxCoordinator.BuildLockOutcome(true, true, true, ok: true, dryRun: false)!;
+        Assert.Equal("requested", all["local"]);
+        Assert.Equal("lock_unsupported_on_macos", all["peer"]);
+        var localOnly = DeskLuxCoordinator.BuildLockOutcome(true, true, false, ok: true, dryRun: true)!;
+        Assert.Equal("dry_run", localOnly["local"]);
+        Assert.Equal("not_run", localOnly["peer"]);
+        Assert.Equal("failed", DeskLuxCoordinator.BuildLockOutcome(true, true, true, ok: false, dryRun: false)!["local"]);
+    }
+
+    [Theory]
     [InlineData("api/v1/brightness", "{\"action\":\"set_nits\",\"nits\":\"NaN\"}", "nits")]
     [InlineData("api/v1/brightness", "{\"action\":\"set_nits\",\"nits\":\"200\"}", "nits")]
     [InlineData("api/v1/brightness", "{\"action\":\"set_nits\",\"nits\":true}", "nits")]

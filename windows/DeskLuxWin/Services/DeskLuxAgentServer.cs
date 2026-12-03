@@ -1662,6 +1662,19 @@ public sealed class DeskLuxAgentServer : IDisposable
 
         if (action is "displays_off_awake" or "desk_off")
         {
+            if (lockWs && scope == "peer")
+            {
+                // Only this Windows host can lock; the macOS peer cannot, so a peer-only lock would lock
+                // nothing. Refused before the dry-run path so a dry run reports what the real call would.
+                return (false, new
+                {
+                    ok = false,
+                    action,
+                    scope,
+                    error = DeskLuxCoordinator.PeerLockUnsupported,
+                    hint = "The macOS peer cannot be locked. Call again without lock, or use scope local/all to lock this Windows workstation."
+                });
+            }
             bool keepAwake = action == "displays_off_awake" || GetBool(args, "keep_awake", false);
             bool muteSonos = GetBool(args, "mute_sonos", action == "desk_off");
             var res = await _coord.TurnOffDisplaysAsync(

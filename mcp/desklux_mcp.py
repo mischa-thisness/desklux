@@ -1189,6 +1189,9 @@ def build_desk_off_argv(
     elif action in ("displays_off_awake", "desk_off"):
         if lock and os_key != "windows":
             return None, f"lock_unsupported_on_{os_key}"
+        if lock and not include_local:
+            # The Windows script never locks its macOS peer, so a peer-only lock would lock nothing.
+            return None, "lock_unsupported_on_macos"
         argv = ["--json", "--delay", str(max(0, int(delay_ms)))]
         if keep_awake:
             argv.append("--keep-awake")
@@ -2042,8 +2045,9 @@ class DeskLuxAgentCore:
         if scope not in DISPLAY_POWER_SCOPES:
             return False, {"ok": False, "error": "invalid_scope", "scope": scope, "allowed": list(DISPLAY_POWER_SCOPES)}
 
-        if lock_ws and action != "displays_wake" and host_os_key() == "macos":
+        if lock_ws and action != "displays_wake" and (host_os_key() == "macos" or scope == "peer"):
             # Checked before the dry-run return so a dry run reports what the real call would.
+            # Only Windows can lock; from Windows the peer is the Mac, so scope "peer" cannot lock.
             return False, {"ok": False, "action": action, "scope": scope, "error": "lock_unsupported_on_macos"}
 
         keep_awake = action == "displays_off_awake" or bool(args.get("keep_awake", False))
@@ -2088,6 +2092,9 @@ class DeskLuxAgentCore:
             parsed = json.loads(out) if out else None
             if isinstance(parsed, dict):
                 payload["result"] = parsed
+                if isinstance(parsed.get("lock"), dict):
+                    # Per-host lock outcome from desk-off.py (the macOS peer is never locked).
+                    payload["lock"] = parsed["lock"]
         except ValueError:
             pass
         return res.returncode == 0, payload
