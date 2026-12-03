@@ -315,6 +315,85 @@ private final class ConfirmResume: @unchecked Sendable {
     }
 }
 
+/// Network identifiers in agent-facing output. The MCP client may be a hosted model, so peer URLs,
+/// tailnet names and LAN / tailnet IP addresses are replaced with `placeholder` in every tool result,
+/// resource, REST response and SSE event unless config.json sets `agentShowNetworkDetails: true`.
+/// Loopback stays visible; peer names and localName are labels the user chooses and stay visible.
+/// Same rules as `redact_network` in mcp/desklux_mcp.py and NetworkRedaction.cs; vectors in
+/// spec/contracts/network-redaction.json.
+enum NetworkRedaction {
+    static let placeholder = "<redacted>"
+    /// Keys whose whole non-loopback value is replaced (this also covers IPv6 tailnet addresses).
+    static let addressKeys: Set<String> = ["tailscaleip", "tailscale_ip", "sonosip", "sonos_ip", "agentbindaddress", "bind_address"]
+
+    private static let urlRegex = try? NSRegularExpression(
+        pattern: #"\b([a-z][a-z0-9+.\-]*://)([^/?#\s"'<>@]*@)?(\[[^\]/]*\]|[^/:?#\s"'<>\[\]@]+)"#,
+        options: [.caseInsensitive])
+    private static let tailnetRegex = try? NSRegularExpression(
+        pattern: #"(?<![a-z0-9.\-])[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.ts\.net\b"#,
+        options: [.caseInsensitive])
+    private static let ipv4Regex = try? NSRegularExpression(
+        pattern: #"(?<![0-9.])(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}(?!\.?[0-9])"#)
+
+    static func shouldRedact() -> Bool { !DeskLuxConfig.load().agentShowNetworkDetails }
+
+    static func isLocalHost(_ host: String) -> Bool {
+        var h = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while h.hasSuffix(".") { h.removeLast() }
+        if h.count >= 2, h.hasPrefix("["), h.hasSuffix("]") { h = String(h.dropFirst().dropLast()) }
+        return h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "::" || h.hasPrefix("127.")
+    }
+
+    private static func replaceMatches(_ regex: NSRegularExpression?, in text: String,
+                                       _ transform: (NSTextCheckingResult, NSString) -> String) -> String {
+        guard let regex else { return text }
+        let ns = text as NSString
+        var out = ""
+        var last = 0
+        for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            out += transform(m, ns)
+            last = m.range.location + m.range.length
+        }
+        out += ns.substring(from: last)
+        return out
+    }
+
+    /// Replaces non-loopback URL hosts (and their userinfo), *.ts.net names and IPv4 addresses inside text.
+    static func redactText(_ text: String) -> String {
+        if text.isEmpty { return text }
+        var s = replaceMatches(urlRegex, in: text) { m, ns in
+            let host = ns.substring(with: m.range(at: 3))
+            return isLocalHost(host) ? ns.substring(with: m.range) : ns.substring(with: m.range(at: 1)) + placeholder
+        }
+        s = replaceMatches(tailnetRegex, in: s) { _, _ in placeholder }
+        s = replaceMatches(ipv4Regex, in: s) { m, ns in
+            let ip = ns.substring(with: m.range)
+            return isLocalHost(ip) ? ip : placeholder
+        }
+        return s
+    }
+
+    /// Copy of `value` with network identifiers redacted at any depth.
+    static func redact(_ value: Any) -> Any {
+        if let d = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in d {
+                if addressKeys.contains(k.lowercased()), let s = v as? String,
+                   !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !isLocalHost(s) {
+                    out[k] = placeholder
+                } else {
+                    out[k] = redact(v)
+                }
+            }
+            return out
+        }
+        if let a = value as? [Any] { return a.map { redact($0) } }
+        if let s = value as? String { return redactText(s) }
+        return value
+    }
+}
+
 /// Asks the user to allow a sensitive agent action; call the completion with true to allow.
 typealias AgentConfirmHandler = @Sendable (AgentConfirmRequest, @escaping @Sendable (Bool) -> Void) -> Void
 
@@ -796,7 +875,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     }
 
     private func broadcastSseEvent(_ eventName: String, jsonData: String) {
-        let cleaned = jsonData.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+        let cleaned = Self.forAgentJSON(jsonData, pretty: false).replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
         let frame = Data("event: \(eventName)\ndata: \(cleaned)\n\n".utf8)
         // Off the caller's thread (often the main thread): a slow reader must not stall the UI.
         sseQueue.async { [weak self] in
@@ -1035,7 +1114,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 return
             }
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
-            let initFrame = "event: status\ndata: \(buildSseStatusJSON())\n\n"
+            let initFrame = "event: status\ndata: \(Self.forAgentJSON(buildSseStatusJSON(), pretty: false))\n\n"
             // From here sseQueue owns the socket (it checks the client cap and closes it when done).
             keepOpenForSSE = true
             registerSseClient(fd, handshake: Data((hdr + initFrame).utf8))
@@ -1117,13 +1196,13 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         if method == "GET" || method == "HEAD" {
             switch routeKey {
             case "api/v1/status":
-                return jsonResp(200, await buildUnifiedStatus(refreshLive: true, includePeer: true))
+                return jsonResp(200, Self.forAgent(await buildUnifiedStatus(refreshLive: true, includePeer: true)))
             case "api/v1/displays":
-                return jsonResp(200, await buildDisplaysSnapshot(includePeer: true))
+                return jsonResp(200, Self.forAgent(await buildDisplaysSnapshot(includePeer: true)))
             case "api/v1/calibration":
-                return jsonResp(200, buildCalibrationSnapshot())
+                return jsonResp(200, Self.forAgent(buildCalibrationSnapshot()))
             case "api/v1/config":
-                return jsonResp(200, sanitizedConfigDict())
+                return jsonResp(200, Self.forAgent(sanitizedConfigDict()))
             case "api/v1/diagnostics":
                 let (_, diag) = await executeTool(name: "desklux_diagnostics", args: ["check_peer": true], caller: caller)
                 return jsonResp(200, diag)
@@ -1382,7 +1461,23 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         if scope != "read" {
             audit(caller: caller, name: name, action: action, scope: scope, ok: result.0, payload: result.1)
         }
-        return result
+        return (result.0, Self.forAgent(result.1))
+    }
+
+    /// Agent-facing output: peer URLs, tailnet names and LAN/tailnet IPs are redacted (NetworkRedaction)
+    /// unless the user set agentShowNetworkDetails: true.
+    private static func forAgent(_ payload: [String: Any]) -> [String: Any] {
+        guard NetworkRedaction.shouldRedact() else { return payload }
+        return NetworkRedaction.redact(payload) as? [String: Any] ?? [:]
+    }
+
+    private static func forAgentJSON(_ json: String, pretty: Bool) -> String {
+        guard NetworkRedaction.shouldRedact() else { return json }
+        guard let data = json.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return NetworkRedaction.redactText(json)
+        }
+        return encodeJSONString(forAgent(dict), pretty: pretty)
     }
 
     private func audit(caller: AgentCaller, name: String, action: String, scope: String, ok: Bool, payload: [String: Any]) {
@@ -2446,13 +2541,13 @@ final class DeskLuxAgentServer: @unchecked Sendable {
     private func readResource(uri: String) async -> String? {
         switch uri {
         case "desklux://status":
-            return Self.encodeJSONString(await buildUnifiedStatus(refreshLive: true, includePeer: true), pretty: true)
+            return Self.encodeJSONString(Self.forAgent(await buildUnifiedStatus(refreshLive: true, includePeer: true)), pretty: true)
         case "desklux://displays":
-            return Self.encodeJSONString(await buildDisplaysSnapshot(includePeer: true), pretty: true)
+            return Self.encodeJSONString(Self.forAgent(await buildDisplaysSnapshot(includePeer: true)), pretty: true)
         case "desklux://calibration":
-            return Self.encodeJSONString(buildCalibrationSnapshot(), pretty: true)
+            return Self.encodeJSONString(Self.forAgent(buildCalibrationSnapshot()), pretty: true)
         case "desklux://config":
-            return DeskLuxConfig.load().toSanitizedJSONString()
+            return Self.forAgentJSON(DeskLuxConfig.load().toSanitizedJSONString(), pretty: true)
         default:
             return nil
         }

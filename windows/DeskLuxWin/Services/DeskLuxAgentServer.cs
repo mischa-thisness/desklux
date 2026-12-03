@@ -493,6 +493,7 @@ public sealed class DeskLuxAgentServer : IDisposable
     public void BroadcastSseEvent(string eventName, string jsonData)
     {
         if (_sseClients.IsEmpty) return;
+        jsonData = ForAgentJson(jsonData, indented: false);
         var payload = Encoding.UTF8.GetBytes($"event: {eventName}\ndata: {jsonData.Replace("\r", "").Replace("\n", " ")}\n\n");
         foreach (var kv in _sseClients)
         {
@@ -839,7 +840,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             "X-Accel-Buffering: no\r\n\r\n");
         await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
 
-        string initial = BuildSseStatusJson();
+        string initial = ForAgentJson(BuildSseStatusJson(), indented: false);
         var initBytes = Encoding.UTF8.GetBytes($"event: status\ndata: {initial.Replace("\r", "").Replace("\n", " ")}\n\n");
         await stream.WriteAsync(initBytes, ct).ConfigureAwait(false);
         await stream.FlushAsync(ct).ConfigureAwait(false);
@@ -985,20 +986,20 @@ public sealed class DeskLuxAgentServer : IDisposable
             if (routeKey == "api/v1/status")
             {
                 var data = await BuildUnifiedStatusAsync(refreshLive: true, includePeer: true).ConfigureAwait(false);
-                return JsonResp(200, data);
+                return JsonResp(200, ForAgent(data));
             }
             if (routeKey == "api/v1/displays")
             {
                 var data = await BuildDisplaysSnapshotAsync(includePeer: true).ConfigureAwait(false);
-                return JsonResp(200, data);
+                return JsonResp(200, ForAgent(data));
             }
             if (routeKey == "api/v1/calibration")
             {
-                return JsonResp(200, BuildCalibrationSnapshot());
+                return JsonResp(200, ForAgent(BuildCalibrationSnapshot()));
             }
             if (routeKey == "api/v1/config")
             {
-                return JsonResp(200, BuildSanitizedConfigNode());
+                return JsonResp(200, ForAgent(BuildSanitizedConfigNode()));
             }
             if (routeKey == "api/v1/diagnostics")
             {
@@ -1245,7 +1246,33 @@ public sealed class DeskLuxAgentServer : IDisposable
         var result = await ExecuteScopedAsync(name, args, caller, action, scope).ConfigureAwait(false);
         if (scope != "read")
             Audit(caller, name, action, scope, result.Ok, result.Payload);
-        return result;
+        return (result.Ok, ForAgent(result.Payload));
+    }
+
+    /// <summary>
+    /// Agent-facing output: peer URLs, tailnet names and LAN/tailnet IPs are redacted (NetworkRedaction)
+    /// unless the user set agentShowNetworkDetails: true. An unreadable config keeps them redacted.
+    /// </summary>
+    private static object ForAgent(object payload)
+    {
+        if (DeskLuxConfig.Load().AgentShowNetworkDetails) return payload;
+        var node = payload as JsonNode ?? JsonSerializer.SerializeToNode(payload, CompactJson);
+        return NetworkRedaction.Redact(node) ?? new JsonObject();
+    }
+
+    private static string ForAgentJson(string json, bool indented)
+    {
+        if (DeskLuxConfig.Load().AgentShowNetworkDetails) return json;
+        JsonNode? node;
+        try
+        {
+            node = JsonNode.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return NetworkRedaction.RedactText(json);
+        }
+        return NetworkRedaction.Redact(node)?.ToJsonString(indented ? PrettyJson : CompactJson) ?? "{}";
     }
 
     private void Audit(AgentCaller caller, string name, string action, string scope, bool ok, object payload)
@@ -2647,13 +2674,13 @@ public sealed class DeskLuxAgentServer : IDisposable
         switch (uri)
         {
             case "desklux://status":
-                return JsonSerializer.Serialize(await BuildUnifiedStatusAsync(refreshLive: true, includePeer: true).ConfigureAwait(false), PrettyJson);
+                return ForAgentJson(JsonSerializer.Serialize(await BuildUnifiedStatusAsync(refreshLive: true, includePeer: true).ConfigureAwait(false), PrettyJson), indented: true);
             case "desklux://displays":
-                return JsonSerializer.Serialize(await BuildDisplaysSnapshotAsync(includePeer: true).ConfigureAwait(false), PrettyJson);
+                return ForAgentJson(JsonSerializer.Serialize(await BuildDisplaysSnapshotAsync(includePeer: true).ConfigureAwait(false), PrettyJson), indented: true);
             case "desklux://calibration":
-                return JsonSerializer.Serialize(BuildCalibrationSnapshot(), PrettyJson);
+                return ForAgentJson(JsonSerializer.Serialize(BuildCalibrationSnapshot(), PrettyJson), indented: true);
             case "desklux://config":
-                return _coord.Config.ToSanitizedJson();
+                return ForAgentJson(_coord.Config.ToSanitizedJson(), indented: true);
             default:
                 return null;
         }

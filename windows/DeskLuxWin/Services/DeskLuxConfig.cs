@@ -176,6 +176,8 @@ public sealed class DeskLuxConfig
     public bool AgentAllowForce { get; set; } = false;
     /// <summary>Peer changes, config push and lock wait for a click in the tray app (deny after 30 s).</summary>
     public bool AgentConfirmSensitive { get; set; } = true;
+    /// <summary>Show peer URLs, tailnet names and LAN/tailnet IPs in agent output (default: redacted, see NetworkRedaction).</summary>
+    public bool AgentShowNetworkDetails { get; set; } = false;
     /// <summary>Extra named API tokens with limited scopes (read, brightness, power, admin).</summary>
     public List<AgentTokenConfig> AgentTokens { get; set; } = new();
 

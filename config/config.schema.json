@@ -169,6 +169,11 @@
       "type": "boolean",
       "default": true
     },
+    "agentShowNetworkDetails": {
+      "description": "Include peer URLs, tailnet names and LAN or tailnet IP addresses in agent-facing output (tool results, resources, REST responses, SSE events). With false (the default) they are replaced with <redacted>, because the MCP client may be a hosted model; loopback addresses, peer names and localName stay visible. Like every agent* key it can only be changed by editing this file.",
+      "type": "boolean",
+      "default": false
+    },
     "agentTokens": {
       "description": "Extra named API tokens with limited rights, in addition to agentRemoteToken (which keeps full rights). Every token may read; scopes add write rights: brightness (brightness, presets, sync, schedules), power (display sleep/wake/desk-off/lock), admin (everything, including peers, calibration, config and config push). An entry with a label outside [A-Za-z0-9._-]{1,64}, a reserved label (default, stdio, loopback), a token shorter than 32 characters or an unknown scope is ignored. The label is written to agent-audit.jsonl. Never commit a real token.",
       "type": "array",

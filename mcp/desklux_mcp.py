@@ -115,6 +115,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agentAllowLock": False,
     "agentAllowForce": False,
     "agentConfirmSensitive": True,
+    "agentShowNetworkDetails": False,
     "agentTokens": [],
     "nitsSteps": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500],
     "presets": {
@@ -278,7 +279,7 @@ def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
 # (while the C# and Swift loaders reject it), so a non-boolean value makes the file invalid and
 # the loader keeps the last good config or fails closed instead of silently enabling access.
 AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentRequireAuth", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock",
-                             "agentAllowForce", "agentConfirmSensitive")
+                             "agentAllowForce", "agentConfirmSensitive", "agentShowNetworkDetails")
 
 
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -564,6 +565,59 @@ def _redact_value(value: Any) -> Any:
 def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Config for API output: every token / secret / password value at any depth and URL userinfo redacted."""
     return _redact_value(copy.deepcopy(cfg))
+
+
+# Network identifiers in agent-facing output. The MCP client may be a hosted model, so peer URLs,
+# tailnet names and LAN / tailnet IP addresses are replaced with "<redacted>" in every tool result,
+# resource, REST response and SSE event unless the user sets agentShowNetworkDetails: true.
+# Loopback addresses stay visible (clients need them). Peer names and localName are labels the
+# user chooses and stay visible. The same rules are in DeskLuxWin (NetworkRedaction.cs) and
+# DeskLux.app (DeskLuxAgentServer.swift); vectors in spec/contracts/network-redaction.json.
+NET_REDACTED = "<redacted>"
+_NET_URL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/?#\s\"'<>@]*@)?(\[[^\]/]*\]|[^/:?#\s\"'<>\[\]@]+)")
+_NET_TAILNET_RE = re.compile(r"(?i)(?<![a-z0-9.\-])[a-z0-9\-]+(?:\.[a-z0-9\-]+)*\.ts\.net\b")
+_NET_IPV4_RE = re.compile(r"(?<![\d.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?!\.?\d)")
+_NET_ADDRESS_KEYS = frozenset({"tailscaleip", "tailscale_ip", "sonosip", "sonos_ip", "agentbindaddress", "bind_address"})
+
+
+def _net_is_local_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h in ("localhost", "::1", "0.0.0.0", "::") or h.startswith("127.")
+
+
+def redact_network_text(text: str) -> str:
+    """Replaces non-loopback URL hosts, *.ts.net names and IPv4 addresses inside text."""
+    out = _NET_URL_RE.sub(lambda m: m.group(0) if _net_is_local_host(m.group(3)) else m.group(1) + NET_REDACTED, text)
+    out = _NET_TAILNET_RE.sub(NET_REDACTED, out)
+    return _NET_IPV4_RE.sub(lambda m: m.group(0) if _net_is_local_host(m.group(0)) else NET_REDACTED, out)
+
+
+def redact_network(value: Any) -> Any:
+    """Copy of value with network identifiers redacted at any depth (see NET_REDACTED above)."""
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).lower() in _NET_ADDRESS_KEYS and isinstance(item, str) and item.strip() and not _net_is_local_host(item):
+                out[key] = NET_REDACTED
+            else:
+                out[key] = redact_network(item)
+        return out
+    if isinstance(value, list):
+        return [redact_network(v) for v in value]
+    if isinstance(value, str):
+        return redact_network_text(value)
+    return value
+
+
+def for_agent(value: Any, cfg: Optional[Dict[str, Any]] = None) -> Any:
+    """Agent-facing output: network identifiers redacted unless agentShowNetworkDetails is true."""
+    if cfg is None:
+        cfg = load_config()
+    if cfg.get("agentShowNetworkDetails") is True:
+        return value
+    return redact_network(value)
 
 
 def effective_mcp_port(cfg: Dict[str, Any]) -> int:
@@ -1850,7 +1904,7 @@ class DeskLuxAgentCore:
         self.broadcast_sse_event(event_name, self.build_sse_status())
 
     def broadcast_sse_event(self, event_name: str, payload: Dict[str, Any]) -> None:
-        data = json.dumps(payload, separators=(",", ":"))
+        data = json.dumps(for_agent(payload), separators=(",", ":"))
         with self._sse_lock:
             for q in list(self._sse_queues):
                 try:
@@ -2097,7 +2151,7 @@ class DeskLuxAgentCore:
         ok, payload = self._execute_scoped(name, args, caller, action, scope)
         if scope != "read":
             self._audit(caller, name, action, scope, ok, payload)
-        return ok, payload
+        return ok, for_agent(payload)
 
     def _execute_scoped(self, name: str, args: Dict[str, Any], caller: AgentCaller, action: str, scope: str) -> Tuple[bool, Dict[str, Any]]:
         disabled = agent_disabled_payload(load_config())
@@ -2938,13 +2992,14 @@ class DeskLuxAgentCore:
 
     def read_resource(self, uri: str) -> Optional[str]:
         if uri == "desklux://status":
-            return json.dumps(self.build_unified_status(refresh=True, include_peer=True), indent=2)
+            return json.dumps(for_agent(self.build_unified_status(refresh=True, include_peer=True)), indent=2)
         if uri == "desklux://displays":
-            return json.dumps(self.build_displays_snapshot(include_peer=True), indent=2)
+            return json.dumps(for_agent(self.build_displays_snapshot(include_peer=True)), indent=2)
         if uri == "desklux://calibration":
-            return json.dumps(self.build_calibration_snapshot(), indent=2)
+            return json.dumps(for_agent(self.build_calibration_snapshot()), indent=2)
         if uri == "desklux://config":
-            return json.dumps(sanitize_config(load_config()), indent=2)
+            cfg = load_config()
+            return json.dumps(for_agent(sanitize_config(cfg), cfg), indent=2)
         return None
 
     def get_prompt(self, name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -3454,16 +3509,16 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 self._handle_sse()
                 return
             if route == "api/v1/status":
-                self._send_json(200, core.build_unified_status(refresh=True, include_peer=True), head_only=head_only)
+                self._send_json(200, for_agent(core.build_unified_status(refresh=True, include_peer=True)), head_only=head_only)
                 return
             if route == "api/v1/displays":
-                self._send_json(200, core.build_displays_snapshot(include_peer=True), head_only=head_only)
+                self._send_json(200, for_agent(core.build_displays_snapshot(include_peer=True)), head_only=head_only)
                 return
             if route == "api/v1/calibration":
-                self._send_json(200, core.build_calibration_snapshot(), head_only=head_only)
+                self._send_json(200, for_agent(core.build_calibration_snapshot()), head_only=head_only)
                 return
             if route == "api/v1/config":
-                self._send_json(200, sanitize_config(cfg), head_only=head_only)
+                self._send_json(200, for_agent(sanitize_config(cfg), cfg), head_only=head_only)
                 return
             if route == "api/v1/diagnostics":
                 _, diag = core.execute_tool("desklux_diagnostics", {"check_peer": True}, self._caller("rest"))
@@ -3489,7 +3544,7 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
 
-            initial = json.dumps(core.build_sse_status(), separators=(",", ":"))
+            initial = json.dumps(for_agent(core.build_sse_status()), separators=(",", ":"))
             self.wfile.write(f"event: status\ndata: {initial}\n\n".encode("utf-8"))
             self.wfile.flush()
 

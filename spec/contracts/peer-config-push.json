@@ -4,7 +4,7 @@
   "never_pushed": [
     "agentMcpEnabled", "agentMcpPort", "agentRemoteToken", "agentRequireAuth", "agentAllowRemote", "agentBindAddress",
     "agentMinNits", "agentMaxNits", "agentAllowDisplayPower", "agentAllowLock", "agentAllowForce", "agentConfirmSensitive",
-    "agentTokens", "peers", "peerUrl", "peerName", "localName", "sonosIp", "sonosInterface", "followLaptopKeys",
+    "agentShowNetworkDetails", "agentTokens", "peers", "peerUrl", "peerName", "localName", "sonosIp", "sonosInterface", "followLaptopKeys",
     "syncPeer", "primarySource", "targetNits", "lockToSwiftMax", "schedule", "version", "effectiveMaxNits"
   ]
 }

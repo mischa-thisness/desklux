@@ -62,6 +62,7 @@
   "agentAllowLock": false,
   "agentAllowForce": false,
   "agentConfirmSensitive": true,
+  "agentShowNetworkDetails": false,
   "agentTokens": [],
   "nitsSteps": [
     40,

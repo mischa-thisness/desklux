@@ -1,0 +1,36 @@
+{
+  "description": "Network identifiers in agent-facing output (tool results, resources, REST responses, SSE events) are replaced with the placeholder unless config.json sets agentShowNetworkDetails: true. Non-loopback URL hosts, *.ts.net names and IPv4 addresses are replaced inside every string; the address_keys are replaced whole when they hold a non-loopback value (this covers IPv6 tailnet addresses). Loopback stays visible. python: redact_network in mcp/desklux_mcp.py (tests/test_network_redaction.py); windows: NetworkRedaction.cs (windows/DeskLuxWin.Tests); macos: NetworkRedaction in DeskLuxAgentServer.swift (source checked by tests/test_network_redaction.py).",
+  "placeholder": "<redacted>",
+  "address_keys": ["tailscaleIp", "tailscale_ip", "sonosIp", "sonos_ip", "agentBindAddress", "bind_address"],
+  "text_vectors": [
+    {"input": "https://studio-mac.example.ts.net:8443", "redacted": "https://<redacted>:8443"},
+    {"input": "https://desk-pc.example.ts.net", "redacted": "https://<redacted>"},
+    {"input": "https://user:pass@studio-mac.example.ts.net:8443/v1/exec", "redacted": "https://<redacted>:8443/v1/exec"},
+    {"input": "http://[fd7a:115c:a1e0::1]:8443/", "redacted": "http://<redacted>:8443/"},
+    {"input": "http://127.0.0.1:18432/mcp", "redacted": "http://127.0.0.1:18432/mcp"},
+    {"input": "http://localhost:18432/api/v1/status", "redacted": "http://localhost:18432/api/v1/status"},
+    {"input": "http://[::1]:18432/mcp", "redacted": "http://[::1]:18432/mcp"},
+    {"input": "192.168.1.20", "redacted": "<redacted>"},
+    {"input": "peer at 100.64.0.10 is offline.", "redacted": "peer at <redacted> is offline."},
+    {"input": "listening on 127.0.0.1 and 0.0.0.0", "redacted": "listening on 127.0.0.1 and 0.0.0.0"},
+    {"input": "ping studio-mac.example.ts.net failed", "redacted": "ping <redacted> failed"},
+    {"input": "version 1.3.0, build 10.0.22631.4317", "redacted": "version 1.3.0, build 10.0.22631.4317"},
+    {"input": "studio-mac", "redacted": "studio-mac"},
+    {"input": "en0", "redacted": "en0"},
+    {"input": "", "redacted": ""}
+  ],
+  "object_vectors": [
+    {
+      "input": {"name": "studio-mac", "os": "macos", "url": "https://studio-mac.example.ts.net:8443", "tailscaleIp": "fd7a:115c:a1e0::10", "enabled": true},
+      "redacted": {"name": "studio-mac", "os": "macos", "url": "https://<redacted>:8443", "tailscaleIp": "<redacted>", "enabled": true}
+    },
+    {
+      "input": {"sonosIp": "192.168.1.20", "sonosInterface": "en0", "agentBindAddress": "", "peers": [{"tailscale_ip": "100.64.0.20"}], "port": 18432},
+      "redacted": {"sonosIp": "<redacted>", "sonosInterface": "en0", "agentBindAddress": "", "peers": [{"tailscale_ip": "<redacted>"}], "port": 18432}
+    },
+    {
+      "input": {"agentBindAddress": "127.0.0.1", "servers": [{"url": "http://127.0.0.1:18432"}]},
+      "redacted": {"agentBindAddress": "127.0.0.1", "servers": [{"url": "http://127.0.0.1:18432"}]}
+    }
+  ]
+}

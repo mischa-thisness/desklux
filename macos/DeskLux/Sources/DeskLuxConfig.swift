@@ -582,6 +582,8 @@ struct DeskLuxConfig: Codable, Sendable {
     var agentAllowForce: Bool
     /// Peer changes, config push and lock wait for a click in the menu bar app (deny after 30 s).
     var agentConfirmSensitive: Bool
+    /// Show peer URLs, tailnet names and LAN/tailnet IPs in agent output (default: redacted, see NetworkRedaction).
+    var agentShowNetworkDetails: Bool
     /// Extra named API tokens with limited scopes (read, brightness, power, admin).
     var agentTokens: [AgentTokenConfig]
 
@@ -618,7 +620,7 @@ struct DeskLuxConfig: Codable, Sendable {
         case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
         case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentRequireAuth, agentAllowRemote, agentBindAddress
         case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock, agentAllowForce
-        case agentConfirmSensitive, agentTokens
+        case agentConfirmSensitive, agentShowNetworkDetails, agentTokens
         case nitsSteps, presets, displays
     }
 
@@ -651,6 +653,7 @@ struct DeskLuxConfig: Codable, Sendable {
         agentAllowLock: Bool = false,
         agentAllowForce: Bool = false,
         agentConfirmSensitive: Bool = true,
+        agentShowNetworkDetails: Bool = false,
         agentTokens: [AgentTokenConfig] = [],
         nitsSteps: [Double] = DeskLuxConfig.defaultSteps,
         presets: [String: Double] = DeskLuxConfig.defaultPresets,
@@ -681,6 +684,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentAllowLock = agentAllowLock
         self.agentAllowForce = agentAllowForce
         self.agentConfirmSensitive = agentConfirmSensitive
+        self.agentShowNetworkDetails = agentShowNetworkDetails
         self.agentTokens = agentTokens
         self.nitsSteps = nitsSteps.sorted()
         self.presets = presets
@@ -720,6 +724,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentAllowLock = try c.decodeIfPresent(Bool.self, forKey: .agentAllowLock) ?? false
         self.agentAllowForce = try c.decodeIfPresent(Bool.self, forKey: .agentAllowForce) ?? false
         self.agentConfirmSensitive = try c.contains(.agentConfirmSensitive) ? c.decode(Bool.self, forKey: .agentConfirmSensitive) : true
+        self.agentShowNetworkDetails = try c.decodeIfPresent(Bool.self, forKey: .agentShowNetworkDetails) ?? false
         self.agentTokens = try c.decodeIfPresent([AgentTokenConfig].self, forKey: .agentTokens) ?? []
         let steps = try c.decodeIfPresent([Double].self, forKey: .nitsSteps) ?? Self.defaultSteps
         self.nitsSteps = (steps.count >= 2 ? steps : Self.defaultSteps).sorted()
@@ -760,6 +765,7 @@ struct DeskLuxConfig: Codable, Sendable {
         try c.encode(agentAllowLock, forKey: .agentAllowLock)
         try c.encode(agentAllowForce, forKey: .agentAllowForce)
         try c.encode(agentConfirmSensitive, forKey: .agentConfirmSensitive)
+        try c.encode(agentShowNetworkDetails, forKey: .agentShowNetworkDetails)
         try c.encode(agentTokens, forKey: .agentTokens)
         try c.encode(nitsSteps.sorted(), forKey: .nitsSteps)
         try c.encode(presets, forKey: .presets)

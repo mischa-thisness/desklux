@@ -26,6 +26,7 @@ import re
 import shlex
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -63,6 +64,45 @@ DISPLAY_OFF_EXE = find_display_off_exe()
 TAILSCALE_EXE = Path(r"C:\Program Files\Tailscale\tailscale.exe")
 LOG_FILE = Path(os.environ.get("TEMP", str(HOME))) / "desk-off.log"
 
+LOG_MAX_BYTES = 256 * 1024
+# Full results (peer names, addresses, Sonos room, remote output) are logged only on request.
+LOG_VERBOSE = os.environ.get("DESKLUX_LOG_VERBOSE") == "1"
+_LOG_CODE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+
+
+def rotate_log(path: Path) -> None:
+    """Moves the log to <name>.1 once it passes LOG_MAX_BYTES, so it never grows without bound."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISREG(st.st_mode) and st.st_size > LOG_MAX_BYTES:
+        try:
+            os.replace(path, path.with_name(path.name + ".1"))
+        except OSError:
+            pass
+
+
+def log_summary(results: dict[str, Any]) -> str:
+    """One log line with the outcome of each part only; identifiers and remote output stay out."""
+    if LOG_VERBOSE:
+        return json.dumps(results)
+    parts = [f"ok={bool(results.get('ok'))}", f"keep_awake={bool(results.get('keep_awake'))}"]
+    for key, val in results.items():
+        if not isinstance(val, dict):
+            continue
+        if key == "lock":
+            codes = [f"{k}:{v}" for k, v in val.items() if isinstance(v, str) and _LOG_CODE_RE.match(v)]
+            parts.append("lock=" + ",".join(codes))
+            continue
+        state = "skipped" if val.get("skipped") else ("ok" if val.get("ok") else "failed")
+        err = val.get("error")
+        if state == "failed" and isinstance(err, str) and _LOG_CODE_RE.match(err):
+            state += f"({err})"
+        parts.append(f"{key}={state}")
+    return " ".join(parts)
+
+
 # On the Mac peer, macos/install.sh puts desk-off inside DeskLux.app and links it from
 # ~/.local/bin, which is also where older hand-made installs keep it.
 MAC_DESK_OFF = (
@@ -98,6 +138,7 @@ def mac_desk_off_command(args: list[str]) -> str:
 
 def log(msg: str) -> None:
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    rotate_log(LOG_FILE)
     try:
         with LOG_FILE.open("a", encoding="utf-8") as fh:
             fh.write(f"[{ts}] {msg}\n")
@@ -617,7 +658,7 @@ def main() -> int:
 
     results["ok"] = overall_ok
     results["total_ms"] = int((time.monotonic() - t0) * 1000)
-    log(f"desk-off finished in {results['total_ms']}ms: {json.dumps(results)}")
+    log(f"desk-off finished in {results['total_ms']}ms: {log_summary(results)}")
 
     if args.json:
         print(json.dumps(results, indent=2))

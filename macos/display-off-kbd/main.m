@@ -211,6 +211,36 @@ static void logMsg(NSString *fmt, ...) {
     fflush(stderr);
 }
 
+// Device names, USB vendor/product IDs and the product or process names inside WindowServer
+// assertions stay out of the log unless --log-devices or DESKLUX_LOG_VERBOSE=1 is given.
+static BOOL gLogDevices = NO;
+
+static NSString *logDev(NSString *name) {
+    return gLogDevices ? (name ?: @"") : @"<device>";
+}
+
+static NSString *logUsbIds(long vid, long pid) {
+    return gLogDevices ? [NSString stringWithFormat:@" vid=0x%lx pid=0x%lx", vid, pid] : @"";
+}
+
+static id logDevSet(NSSet<NSString *> *names) {
+    if (gLogDevices) return names ?: [NSSet set];
+    return [NSString stringWithFormat:@"<%lu device(s)>", (unsigned long)names.count];
+}
+
+static NSString *logAssertName(NSString *name) {
+    if (gLogDevices || name.length == 0) return name ?: @"";
+    static NSRegularExpression *re = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression regularExpressionWithPattern:@"\\b(product|process):.*?(?=\\s\\w+:|$)"
+                                                       options:0
+                                                         error:nil];
+    });
+    if (!re) return @"<assertion>";
+    return [re stringByReplacingMatchesInString:name options:0 range:NSMakeRange(0, name.length) withTemplate:@"$1:<device>"];
+}
+
 static NSString *hidStringProp(IOHIDDeviceRef dev, CFStringRef key) {
     if (!dev) return @"";
     CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
@@ -414,7 +444,7 @@ static void recordBaselineTickle(TickleSnapshot *snap, NSString *reason) {
     gBaselineAssertionId = snap.assertionId;
     if (reason) {
         logMsg(@"Baseline UserIsActive (%@): kind=%s id=%u ts=%.0f name=\"%@\"",
-               reason, wakeKindName(snap.kind), snap.assertionId, snap.updateTime, snap.assertName);
+               reason, wakeKindName(snap.kind), snap.assertionId, snap.updateTime, logAssertName(snap.assertName));
     }
 }
 
@@ -592,7 +622,7 @@ static BOOL checkPowerAssertionForKeyboardWake(NSString *context) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (isFreshKeyboardTickle(snap, now, gStartTime, gDisplaysEnteredSleep,
                               gBaselineTickleTime, gBaselineTickleName, gBaselineAssertionId)) {
-        triggerKeyboardWake([NSString stringWithFormat:@"PowerAssertion(%@): %@", context, snap.assertName]);
+        triggerKeyboardWake([NSString stringWithFormat:@"PowerAssertion(%@): %@", context, logAssertName(snap.assertName)]);
         return YES;
     }
     return NO;
@@ -665,8 +695,8 @@ static void pointerDeviceMatched(void *ctx, IOReturn result, void *sender, IOHID
     }
 
     IOReturn rc = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeSeizeDevice);
-    logMsg(@"SEIZE pointer: '%@' (trans=%@ builtIn=%d vid=0x%lx pid=0x%lx) -> rc=0x%x",
-           prod, trans, builtIn, vid, pid, rc);
+    logMsg(@"SEIZE pointer: '%@' (trans=%@ builtIn=%d%@) -> rc=0x%x",
+           logDev(prod), trans, builtIn, logUsbIds(vid, pid), rc);
     if (rc == kIOReturnSuccess) {
         if (gDryRun) {
             IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone);
@@ -685,7 +715,7 @@ static void pointerDeviceRemoved(void *ctx, IOReturn result, void *sender, IOHID
     id obj = (__bridge id)dev;
     if ([gSeizedDevices containsObject:obj]) {
         [gSeizedDevices removeObject:obj];
-        logMsg(@"Pointer device disconnected: '%@'", hidStringProp(dev, CFSTR(kIOHIDProductKey)));
+        logMsg(@"Pointer device disconnected: '%@'", logDev(hidStringProp(dev, CFSTR(kIOHIDProductKey))));
     }
 }
 
@@ -707,12 +737,12 @@ static void keyboardDeviceMatched(void *ctx, IOReturn result, void *sender, IOHI
     NSString *vp = [NSString stringWithFormat:@"%ld:%ld", vid, pid];
 
     if (!builtIn && vid != 0 && pid != 0 && [gMouseVidPids containsObject:vp]) {
-        logMsg(@"SKIP mouse keyboard-macro endpoint: '%@' (vid=0x%lx pid=0x%lx)", prod, vid, pid);
+        logMsg(@"SKIP mouse keyboard-macro endpoint: '%@'%@", logDev(prod), logUsbIds(vid, pid));
         return;
     }
 
-    logMsg(@"WATCH keyboard: '%@' (trans=%@ builtIn=%d vid=0x%lx pid=0x%lx)",
-           prod, trans, builtIn, vid, pid);
+    logMsg(@"WATCH keyboard: '%@' (trans=%@ builtIn=%d%@)",
+           logDev(prod), trans, builtIn, logUsbIds(vid, pid));
     if (!gDryRun) {
         id obj = (__bridge id)dev;
         if (![gKeyboardDevices containsObject:obj]) {
@@ -728,7 +758,7 @@ static void keyboardDeviceRemoved(void *ctx, IOReturn result, void *sender, IOHI
     if ([gKeyboardDevices containsObject:obj]) {
         [gKeyboardDevices removeObject:obj];
         logMsg(@"Keyboard device disconnected (hotplug watcher remains armed): '%@'",
-               hidStringProp(dev, CFSTR(kIOHIDProductKey)));
+               logDev(hidStringProp(dev, CFSTR(kIOHIDProductKey))));
     }
 }
 
@@ -844,7 +874,7 @@ static void setupHidManagers(BOOL dryRun) {
 
     logMsg(@"NSWorkspace: screensDidWake without keyboard yet (assertion kind=%s name=\"%@\") — verifying in 120ms (%@)",
            snap ? wakeKindName(snap.kind) : "none",
-           snap ? snap.assertName : @"",
+           snap ? logAssertName(snap.assertName) : @"",
            displayStatesSummary());
 
     gWakeVerifyUntil = now + 0.30;
@@ -864,7 +894,7 @@ static void setupHidManagers(BOOL dryRun) {
         if (snap2 && (snap2.kind == WakeKindPointerOrTrackpad || snap2.kind == WakeKindSynthetic)) {
             recordBaselineTickle(snap2, @"suppressed-wake-120ms");
             logMsg(@"Non-keyboard display wake (%s: \"%@\") intercepted — re-sleeping displays!",
-                   wakeKindName(snap2.kind), snap2.assertName);
+                   wakeKindName(snap2.kind), logAssertName(snap2.assertName));
             runPmsetDisplaySleepNow();
             return;
         }
@@ -877,13 +907,13 @@ static void setupHidManagers(BOOL dryRun) {
         }
         if (gUnknownWakeTimes.count >= 3) {
             logMsg(@"FAIL-OPEN: %lu unrecognized display wakes in 8s (last=\"%@\") — releasing guard to prevent lockout!",
-                   (unsigned long)gUnknownWakeTimes.count, snap2 ? snap2.assertName : @"");
+                   (unsigned long)gUnknownWakeTimes.count, snap2 ? logAssertName(snap2.assertName) : @"");
             triggerKeyboardWake(@"fail-open unrecognized wakes");
             return;
         }
 
         logMsg(@"Unrecognized non-keyboard wake (%lu/3 in 8s, last=\"%@\") — re-sleeping displays!",
-               (unsigned long)gUnknownWakeTimes.count, snap2 ? snap2.assertName : @"");
+               (unsigned long)gUnknownWakeTimes.count, snap2 ? logAssertName(snap2.assertName) : @"");
         runPmsetDisplaySleepNow();
     });
 }
@@ -983,6 +1013,20 @@ static int runSelfTest(void) {
     printf("[%s] freshness case E (stale 20s old assertion): %d\n", cE ? "PASS" : "FAIL", cE);
     if (!cE) failures++;
 
+    // Device names stay out of the default log
+    BOOL savedLogDevices = gLogDevices;
+    gLogDevices = NO;
+    NSString *hidden = logAssertName(@"com.apple.iohideventsystem.queue.tickle serviceID:1000209e3 service:AppleUserHIDEventService product:Keychron Q12 HE eventType:3");
+    NSString *hiddenProc = logAssertName(@"com.apple.iohideventsystem.queue.tickle.nxevent service:IOHIDSystem pid:9984 process:InstantSpaceSwitcher");
+    BOOL redactOk = [hidden rangeOfString:@"Keychron"].location == NSNotFound
+                 && [hidden hasSuffix:@"product:<device> eventType:3"]
+                 && [hiddenProc hasSuffix:@"process:<device>"]
+                 && [logDev(@"Keychron Q12 HE") isEqualToString:@"<device>"]
+                 && logUsbIds(0x3434, 0x0d10).length == 0;
+    gLogDevices = savedLogDevices;
+    printf("[%s] device names and USB IDs are redacted in the log\n", redactOk ? "PASS" : "FAIL");
+    if (!redactOk) failures++;
+
     // Private state directory and pid checks
     NSString *dir = privateStateDir();
     struct stat dst;
@@ -1032,6 +1076,8 @@ int main(int argc, const char *argv[]) {
         BOOL selfTest = NO;
         BOOL keepAwake = NO;
         int delayMs = 300;
+        const char *verboseEnv = getenv("DESKLUX_LOG_VERBOSE");
+        if (verboseEnv && strcmp(verboseEnv, "1") == 0) gLogDevices = YES;
 
         for (int i = 1; i < argc; i++) {
             NSString *arg = [NSString stringWithUTF8String:argv[i]];
@@ -1041,6 +1087,7 @@ int main(int argc, const char *argv[]) {
             else if ([arg isEqualToString:@"--no-sleep-call"]) noSleepCall = YES;
             else if ([arg isEqualToString:@"--self-test"]) selfTest = YES;
             else if ([arg isEqualToString:@"--keep-awake"]) keepAwake = YES;
+            else if ([arg isEqualToString:@"--log-devices"]) gLogDevices = YES;
             else if ([arg isEqualToString:@"--delay"] && i + 1 < argc) delayMs = atoi(argv[++i]);
         }
 
@@ -1097,7 +1144,7 @@ int main(int argc, const char *argv[]) {
                    live ? wakeKindName(live.kind) : "none",
                    live ? live.assertionId : 0,
                    live ? live.updateTime : 0.0,
-                   live ? live.assertName : @"");
+                   live ? logAssertName(live.assertName) : @"");
             if (gPtrHidManager) {
                 IOHIDManagerUnscheduleFromRunLoop(gPtrHidManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
                 IOHIDManagerClose(gPtrHidManager, kIOHIDOptionsTypeNone);
@@ -1111,7 +1158,7 @@ int main(int argc, const char *argv[]) {
                 gKbdHidManager = NULL;
             }
             logMsg(@"DRY RUN complete (ListenEvent=%d PostEvent=%d KeepAwakeOk=%d mouseOnlyProducts=%@).",
-                   CGPreflightListenEventAccess(), CGPreflightPostEventAccess(), kaOk ? 1 : 0, gMouseOnlyProducts);
+                   CGPreflightListenEventAccess(), CGPreflightPostEventAccess(), kaOk ? 1 : 0, logDevSet(gMouseOnlyProducts));
             return kaOk ? 0 : 1;
         }
 
@@ -1150,7 +1197,7 @@ int main(int argc, const char *argv[]) {
         logMsg(@"Armed: seized=%lu pointer(s), watching=%lu keyboard(s), mouseOnlyProducts=%@",
                (unsigned long)gSeizedDevices.count,
                (unsigned long)gKeyboardDevices.count,
-               gMouseOnlyProducts);
+               logDevSet(gMouseOnlyProducts));
 
         // Snapshot baseline UserIsActive assertion right at launch
         TickleSnapshot *initSnap = readCurrentWindowServerTickle();
@@ -1235,7 +1282,7 @@ int main(int argc, const char *argv[]) {
             }
             logMsg(@"Monitor saw awake display without keyboard press (assertion=%s \"%@\", %@) — re-sleeping",
                    snap ? wakeKindName(snap.kind) : "none",
-                   snap ? snap.assertName : @"",
+                   snap ? logAssertName(snap.assertName) : @"",
                    displayStatesSummary());
             runPmsetDisplaySleepNow();
         }];
