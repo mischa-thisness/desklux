@@ -139,9 +139,11 @@ enum AgentAccess {
 
     /// (action, required scope) of a tool call. Unknown tools need admin.
     static func classifyToolCall(_ name: String, _ args: [String: Any]) -> (action: String, scope: String) {
-        let raw: String? = args["action"].flatMap { $0 is NSNull ? nil : (($0 as? String) ?? "\($0)") }
+        // Read the action exactly as the handlers do (strArg, then lowercased, no trimming): a value such as
+        // "list " must not count as a read here and then fall through to a write in the handler.
+        let raw: String? = args["action"].flatMap { ($0 as? String) ?? ($0 as? NSNumber)?.stringValue }
         guard let entry = toolScopes[name] else { return (raw ?? "", "admin") }
-        let action = (raw ?? entry.defaultAction).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let action = (raw ?? entry.defaultAction).lowercased()
         if entry.readActions.contains("*") || entry.readActions.contains(action) { return (action, "read") }
         if name == "desklux_sync" && action == "push_config" { return (action, "admin") }
         return (action, entry.writeScope)
