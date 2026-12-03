@@ -53,6 +53,7 @@
   "agentMcpEnabled": true,
   "agentMcpPort": 18432,
   "agentRemoteToken": "",
+  "agentRequireAuth": true,
   "agentAllowRemote": false,
   "agentMinNits": 15,
   "agentMaxNits": 450,

@@ -41,6 +41,8 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
         NSApp.setActivationPolicy(.accessory)
 
+        // Create the agent API token before the view model loads config, so its later saves keep it.
+        DeskLuxConfig.ensureApiToken()
         model = DeskLuxViewModel()
         agentServer = DeskLuxAgentServer(coordinator: model.coordinator) { [weak self] in
             Task { @MainActor in

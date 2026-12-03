@@ -15,12 +15,16 @@ Override defaults with `DESKLUX_MCP_PORT`, `DESKLUX_MCP_TOKEN`, `DESKLUX_URL`, o
 ## 1-Step Client Setup
 
 ### Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies)
-Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**:
+Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**. Every HTTP request, loopback included, needs the API token (`agentRemoteToken` in `config.json`, generated on first start). Generate the client config rather than writing it by hand; the output contains the token:
+```bash
+python3 mcp/desklux_mcp.py --print-config http      # or vscode; DeskLuxWin.exe --mcp-config http; DeskLux mcp-config http
+```
 ```json
 {
   "mcpServers": {
     "desklux": {
-      "url": "http://127.0.0.1:18432/mcp"
+      "url": "http://127.0.0.1:18432/mcp",
+      "headers": { "Authorization": "Bearer <agentRemoteToken from config.json>" }
     }
   }
 }
@@ -31,11 +35,13 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "desklux": {
       "type": "http",
-      "url": "http://127.0.0.1:18432/mcp"
+      "url": "http://127.0.0.1:18432/mcp",
+      "headers": { "Authorization": "Bearer <agentRemoteToken from config.json>" }
     }
   }
 }
 ```
+Upgrading from a version that allowed unauthenticated loopback: HTTP clients configured with only a `url` now get `401 unauthorized`. Re-run the generator and replace the client entry. The stdio servers below read the token from `config.json` and need no change.
 
 ### Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows)
 Cross-platform Python 3.9+ stdlib (zero pip installs):
@@ -104,26 +110,30 @@ DeskLuxWin.exe --mcp-config [http|stdio|claude|vscode|python]
 ## Local REST API v1 & Live SSE
 
 ```bash
+# Every request needs the API token (agentRemoteToken in config.json)
+DESKLUX_TOKEN=$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/desk-brightness/config.json')))['agentRemoteToken'])")
+AUTH="Authorization: Bearer $DESKLUX_TOKEN"
+
 # Discover capabilities and OpenAPI 3.1 schema
-curl -s http://127.0.0.1:18432/.well-known/agent.json
-curl -s http://127.0.0.1:18432/openapi.json
+curl -s -H "$AUTH" http://127.0.0.1:18432/.well-known/agent.json
+curl -s -H "$AUTH" http://127.0.0.1:18432/openapi.json
 
 # Read unified status or sanitized config
-curl -s http://127.0.0.1:18432/api/v1/status
-curl -s http://127.0.0.1:18432/api/v1/config
+curl -s -H "$AUTH" http://127.0.0.1:18432/api/v1/status
+curl -s -H "$AUTH" http://127.0.0.1:18432/api/v1/config
 
 # Smoothly ramp all displays to OLED night lighting
 curl -s -X POST http://127.0.0.1:18432/api/v1/brightness \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"ramp","nits":90,"duration_ms":600,"steps":6}'
 
 # Apply a 1-call preset or invoke any MCP tool directly
 curl -s -X POST http://127.0.0.1:18432/api/v1/tool/desklux_preset \
-  -H "Content-Type: application/json" \
+  -H "$AUTH" -H "Content-Type: application/json" \
   -d '{"action":"apply","preset":"studio"}'
 
 # Subscribe to real-time SSE state updates
-curl -N http://127.0.0.1:18432/api/v1/events
+curl -N -H "$AUTH" http://127.0.0.1:18432/api/v1/events
 ```
 
 ---
@@ -132,7 +142,8 @@ curl -N http://127.0.0.1:18432/api/v1/events
 
 - **Luminance Bounds (`agentMinNits` default `15`, `agentMaxNits` default `450`):** Prevents extreme brightness jumps unless the caller explicitly passes `"force": true`.
 - **Loopback-Only by Default (`127.0.0.1:18432`):** All HTTP endpoints reject browser `Origin:` headers with `403 browser_origin_forbidden` and send `Cache-Control: no-store`.
-- **Optional Remote Bearer Auth:** Set `"agentRemoteToken"` (or `DESKLUX_MCP_TOKEN`) and `"agentAllowRemote": true` to authorize remote LAN/Tailscale agents with constant-time `Authorization: Bearer <token>` checks.
+- **Token Required on Every Request:** Callers send `Authorization: Bearer <token>` (or `X-DeskLux-Token`), checked in constant time; loopback callers are not exempt. The token is `"agentRemoteToken"` (or `DESKLUX_MCP_TOKEN`) and is generated on first start when empty. `"agentRequireAuth": false` (or `DESKLUX_REQUIRE_TOKEN=0`) is the explicit opt-out that restores unauthenticated loopback access; remote callers always need the token.
+- **Remote Access:** `"agentAllowRemote": true` lets LAN/Tailscale agents connect with the same token.
 - **Display Power & Lock Gates:** `"agentAllowDisplayPower"` (default `true`) controls monitor sleep/wake; `"agentAllowLock"` defaults strictly to `false` so agents cannot lock your desktop unless opted in.
 - **Master Kill Switch:** Set `"agentMcpEnabled": false` in `~/.config/desk-brightness/config.json` to immediately return `503 agent_mcp_disabled` on `/mcp` and `/api/v1/*`. The check also runs inside the shared tool dispatcher, so the stdio servers (`desklux_mcp.py`, `DeskLuxWin.exe --mcp`) refuse `tools/call` and `resources/read` with `agent_mcp_disabled` when they fall back to standalone mode. Discovery (`initialize`, `tools/list`, `/openapi.json`, `/.well-known/agent.json`) stays available.
 - **Fails Closed on a Broken Config:** If `config.json` cannot be read or parsed, it is left untouched (never replaced with defaults). A process that already loaded a good config keeps using it; a process with no good copy runs with agent control, display power, lock and remote access all disabled until the file is fixed.
@@ -141,7 +152,7 @@ curl -N http://127.0.0.1:18432/api/v1/events
 
 ## Isolated Self-Test
 
-Verify the complete MCP handshake, all 10 tools, 4 resources, 3 prompts, OpenAPI 3.1, Agent Manifest, SSE stream, secret redaction, CSRF `403`, Bearer `401`, and kill-switch `503` without touching your real config or monitors:
+Verify the complete MCP handshake, all 10 tools, 4 resources, 3 prompts, OpenAPI 3.1, Agent Manifest, SSE stream, secret redaction, CSRF `403`, Bearer `401` (including loopback calls without a token), token generation, and kill-switch `503` without touching your real config or monitors:
 ```bash
 python3 mcp/desklux_mcp.py --self-test
 ```

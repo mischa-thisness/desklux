@@ -61,17 +61,21 @@ Whenever `DeskLux.app` or `DeskLuxWin.exe` is running (or via `python3 mcp/deskl
 ### 1-Step MCP Connection
 
 **Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies):**
-Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents:
+Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents. Every HTTP request, loopback included, must carry the API token, so generate the snippet instead of typing it (it contains your token; keep it out of shared files):
+```bash
+python3 mcp/desklux_mcp.py --print-config http     # or: DeskLuxWin.exe --mcp-config http / DeskLux mcp-config http
+```
 ```json
 {
   "mcpServers": {
     "desklux": {
-      "url": "http://127.0.0.1:18432/mcp"
+      "url": "http://127.0.0.1:18432/mcp",
+      "headers": { "Authorization": "Bearer <agentRemoteToken from config.json>" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "desklux": { "type": "http", "url": "http://127.0.0.1:18432/mcp" } }`.
+For **VS Code** (`.vscode/mcp.json`), use `--print-config vscode`, which emits `"servers": { "desklux": { "type": "http", "url": "http://127.0.0.1:18432/mcp", "headers": { ... } } }`. The app generates the token on first start (or the generator does, on first use) and stores it as `agentRemoteToken`; the stdio servers in Option B read it from `config.json` themselves and need no header.
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
 - **Cross-platform Python 3.9+ stdlib** (proxies live `:18432/mcp`, falls back cleanly to local CLI / BetterDisplay / config when the GUI app is closed):
@@ -117,16 +121,20 @@ All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:
 - **Control (`POST`):** `/api/v1/brightness`, `/api/v1/preset`, `/api/v1/power`, `/api/v1/calibration`, `/api/v1/peers`, `/api/v1/sync`, `/api/v1/schedule`, `/api/v1/config`, and `/api/v1/tool/<tool_name>`.
 
 ```bash
+# The API token (agentRemoteToken in config.json) is required on every request
+DESKLUX_TOKEN=$(python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/desk-brightness/config.json')))['agentRemoteToken'])")
+
 # Inspect unified 3-display state
-curl -s http://127.0.0.1:18432/api/v1/status
+curl -s -H "Authorization: Bearer $DESKLUX_TOKEN" http://127.0.0.1:18432/api/v1/status
 
 # Smoothly ramp all displays to OLED night lighting
 curl -s -X POST http://127.0.0.1:18432/api/v1/brightness \
+  -H "Authorization: Bearer $DESKLUX_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"action":"ramp","nits":90,"duration_ms":600,"steps":6}'
 
 # Subscribe to real-time luminance & sync events (SSE)
-curl -N http://127.0.0.1:18432/api/v1/events
+curl -N -H "Authorization: Bearer $DESKLUX_TOKEN" http://127.0.0.1:18432/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token auth, and isolated self-test instructions (`python3 mcp/desklux_mcp.py --self-test`).
@@ -279,7 +287,9 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
    - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.
    - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes unless `"force": true` is passed.
    - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking.
-   - `"agentRemoteToken"` (default `""`, env `DESKLUX_MCP_TOKEN`) & `"agentAllowRemote"` (default `false`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
+   - `"agentRemoteToken"` (default `""`, env `DESKLUX_MCP_TOKEN`): API token every caller must send as `Authorization: Bearer <token>` (or `X-DeskLux-Token`). When it is empty, `DeskLux.app`, `DeskLuxWin.exe` and `desklux_mcp.py --http` generate a random 43-character token on first start and save it here; the stdio MCP servers and `--print-config` / `--mcp-config` read it from this file. To rotate it, clear the value (or set a new one) and re-run the client config generator.
+   - `"agentRequireAuth"` (default `true`, env `DESKLUX_REQUIRE_TOKEN=1/0`): Require the token from loopback callers too. Setting it to `false` restores the old unauthenticated loopback access (any local process, other user account, container or port forward can then drive the API); remote callers always need the token.
+   - `"agentAllowRemote"` (default `false`): Listen beyond loopback for LAN/Tailscale agents (see the remote-mode requirements in [SECURITY.md](SECURITY.md)).
 4. **If `config.json` cannot be read (typo, trailing comma, wrong value type):** no DeskLux program overwrites it. Defaults are only written when the file does not exist. The unreadable file stays in place and is copied once to `config.json.corrupt-<timestamp>`; the running app keeps the last settings it loaded successfully, refuses to save, and reports the problem in its status line, on the CLI's stderr, and in `desklux_diagnostics` (`config.valid: false`, `config.error`, `config.corrupt_copy`). Fix the file and it is picked up again. Every successful save also keeps the previous file as `config.json.bak`.
 
 ---
@@ -288,6 +298,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 
 - **Zero Cloud:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer mesh, and MCP/REST/SSE traffic remains strictly local or on your private Tailscale mesh.
 - **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Token Required on Every Request:** The API token is required from loopback callers too (`401 unauthorized` without it), so other local processes, other user accounts, containers and anything forwarded to the port cannot drive the API. `agentRequireAuth: false` is the explicit, documented opt-out.
 - **Constant-Time Auth & Secret Redaction:** Bearer tokens are checked in constant time and automatically redacted (`***REDACTED***`) in `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")`.
 - **Mesh Token Bound to Trusted Origins:** The peer-mesh token is only sent over `https://` to origins listed outside the agent-writable config, so changing a peer URL through the API cannot redirect it.
 - See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy.

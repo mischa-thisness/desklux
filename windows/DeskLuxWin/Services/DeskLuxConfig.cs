@@ -153,6 +153,7 @@ public sealed class DeskLuxConfig
     public bool AgentMcpEnabled { get; set; } = true;
     public int AgentMcpPort { get; set; } = 18432;
     public string AgentRemoteToken { get; set; } = "";
+    public bool AgentRequireAuth { get; set; } = true;
     public bool AgentAllowRemote { get; set; } = false;
     public double AgentMinNits { get; set; } = 15;
     public double AgentMaxNits { get; set; } = 450;
@@ -496,6 +497,39 @@ public sealed class DeskLuxConfig
         string? env = Environment.GetEnvironmentVariable("DESKLUX_MCP_TOKEN");
         if (!string.IsNullOrWhiteSpace(env)) return env.Trim();
         return (AgentRemoteToken ?? "").Trim();
+    }
+
+    /// <summary>
+    /// True when every caller, loopback included, must present the API token. AgentRequireAuth
+    /// (default true) can be overridden per process with DESKLUX_REQUIRE_TOKEN=1/0.
+    /// </summary>
+    public bool IsTokenAuthRequired()
+    {
+        string env = (Environment.GetEnvironmentVariable("DESKLUX_REQUIRE_TOKEN") ?? "").Trim().ToLowerInvariant();
+        if (env is "1" or "true" or "yes" or "on") return true;
+        if (env is "0" or "false" or "no" or "off") return false;
+        return AgentRequireAuth;
+    }
+
+    /// <summary>43-character URL-safe token from 32 random bytes.</summary>
+    public static string GenerateApiToken()
+    {
+        byte[] bytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    /// <summary>
+    /// Returns the effective API token, generating and saving one when auth is required and none is set.
+    /// Returns "" when none is configured and none could be stored (e.g. config.json is unreadable);
+    /// a server that requires auth then refuses every request (fail closed).
+    /// </summary>
+    public static string EnsureApiToken()
+    {
+        var cfg = Load();
+        string token = cfg.GetEffectiveRemoteToken();
+        if (token.Length > 0 || !cfg.IsTokenAuthRequired() || cfg.LoadError != null) return token;
+        cfg.AgentRemoteToken = GenerateApiToken();
+        return cfg.Save() ? cfg.AgentRemoteToken : "";
     }
 
     public string ResolveLocalHostName()

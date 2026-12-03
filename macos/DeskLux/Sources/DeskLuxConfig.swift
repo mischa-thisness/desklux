@@ -554,6 +554,7 @@ struct DeskLuxConfig: Codable, Sendable {
     var agentMcpEnabled: Bool
     var agentMcpPort: Int
     var agentRemoteToken: String
+    var agentRequireAuth: Bool
     var agentAllowRemote: Bool
     var agentMinNits: Double
     var agentMaxNits: Double
@@ -591,7 +592,7 @@ struct DeskLuxConfig: Codable, Sendable {
     enum CodingKeys: String, CodingKey, CaseIterable {
         case version, targetNits, lockToSwiftMax, followLaptopKeys, syncPeer
         case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
-        case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentAllowRemote
+        case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentRequireAuth, agentAllowRemote
         case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock
         case nitsSteps, presets, displays
     }
@@ -616,6 +617,7 @@ struct DeskLuxConfig: Codable, Sendable {
         agentMcpEnabled: Bool = true,
         agentMcpPort: Int = 18432,
         agentRemoteToken: String = "",
+        agentRequireAuth: Bool = true,
         agentAllowRemote: Bool = false,
         agentMinNits: Double = 15,
         agentMaxNits: Double = 450,
@@ -641,6 +643,7 @@ struct DeskLuxConfig: Codable, Sendable {
         self.agentMcpEnabled = agentMcpEnabled
         self.agentMcpPort = (1024...65535).contains(agentMcpPort) ? agentMcpPort : 18432
         self.agentRemoteToken = agentRemoteToken
+        self.agentRequireAuth = agentRequireAuth
         self.agentAllowRemote = agentAllowRemote
         self.agentMinNits = min(max(agentMinNits, 15.0), 500.0)
         self.agentMaxNits = min(max(agentMaxNits, self.agentMinNits), 500.0)
@@ -673,6 +676,7 @@ struct DeskLuxConfig: Codable, Sendable {
         let decodedPort = try c.decodeIfPresent(Int.self, forKey: .agentMcpPort) ?? 18432
         self.agentMcpPort = (1024...65535).contains(decodedPort) ? decodedPort : 18432
         self.agentRemoteToken = try c.decodeIfPresent(String.self, forKey: .agentRemoteToken) ?? ""
+        self.agentRequireAuth = try c.contains(.agentRequireAuth) ? c.decode(Bool.self, forKey: .agentRequireAuth) : true
         self.agentAllowRemote = try c.decodeIfPresent(Bool.self, forKey: .agentAllowRemote) ?? false
         let minN = try c.decodeIfPresent(Double.self, forKey: .agentMinNits) ?? 15.0
         let maxN = try c.decodeIfPresent(Double.self, forKey: .agentMaxNits) ?? 450.0
@@ -710,6 +714,7 @@ struct DeskLuxConfig: Codable, Sendable {
         try c.encode(agentMcpEnabled, forKey: .agentMcpEnabled)
         try c.encode(agentMcpPort, forKey: .agentMcpPort)
         try c.encode(agentRemoteToken, forKey: .agentRemoteToken)
+        try c.encode(agentRequireAuth, forKey: .agentRequireAuth)
         try c.encode(agentAllowRemote, forKey: .agentAllowRemote)
         try c.encode(agentMinNits, forKey: .agentMinNits)
         try c.encode(agentMaxNits, forKey: .agentMaxNits)
@@ -926,6 +931,38 @@ struct DeskLuxConfig: Codable, Sendable {
             if !trimmed.isEmpty { return trimmed }
         }
         return agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// True when every caller, loopback included, must present the API token. agentRequireAuth
+    /// (default true) can be overridden per process with DESKLUX_REQUIRE_TOKEN=1/0.
+    func isTokenAuthRequired() -> Bool {
+        let env = (ProcessInfo.processInfo.environment["DESKLUX_REQUIRE_TOKEN"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["1", "true", "yes", "on"].contains(env) { return true }
+        if ["0", "false", "no", "off"].contains(env) { return false }
+        return agentRequireAuth
+    }
+
+    /// 43-character URL-safe token from 32 random bytes (SystemRandomNumberGenerator is a CSPRNG on Apple platforms).
+    static func generateApiToken() -> String {
+        var rng = SystemRandomNumberGenerator()
+        let bytes = (0..<32).map { _ in UInt8.random(in: UInt8.min...UInt8.max, using: &rng) }
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// Returns the effective API token, generating and saving one when auth is required and none is set.
+    /// Returns "" when none is configured and none could be stored (e.g. config.json is unreadable);
+    /// a server that requires auth then refuses every request (fail closed).
+    @discardableResult
+    static func ensureApiToken() -> String {
+        var cfg = load()
+        let token = cfg.effectiveRemoteToken()
+        if !token.isEmpty || !cfg.isTokenAuthRequired() || cfg.loadError != nil { return token }
+        cfg.agentRemoteToken = generateApiToken()
+        return cfg.save() ? cfg.agentRemoteToken : ""
     }
 
     func resolveLocalHostName() -> String {

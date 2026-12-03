@@ -10,7 +10,7 @@ Use this skill whenever the user wants to inspect or adjust multi-monitor lumina
 ## Preferred Control Ladder
 
 1. **MCP First (Fastest & Richest):**
-   - Connect via Streamable HTTP at `http://127.0.0.1:18432/mcp` (embedded in both macOS `DeskLux.app` and Windows `DeskLuxWin.exe`), OR stdio via `python3 mcp/desklux_mcp.py` / `DeskLuxWin.exe --mcp`.
+   - Connect via Streamable HTTP at `http://127.0.0.1:18432/mcp` (embedded in both macOS `DeskLux.app` and Windows `DeskLuxWin.exe`), OR stdio via `python3 mcp/desklux_mcp.py` / `DeskLuxWin.exe --mcp`. HTTP requests need the API token (`Authorization: Bearer <token>`, the `agentRemoteToken` value); `python3 mcp/desklux_mcp.py --print-config http` emits a client config that includes it, and the stdio servers read it themselves. A `401 unauthorized` means the token is missing or wrong.
    - Call `desklux_status` (or read `desklux://status`) first whenever current display luminance or peer reachability is unknown.
 2. **Local REST API / SSE (Non-MCP Agents):**
    - Inspect live schema at `GET http://127.0.0.1:18432/openapi.json` and `GET http://127.0.0.1:18432/.well-known/agent.json`.

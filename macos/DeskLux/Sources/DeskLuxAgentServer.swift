@@ -46,6 +46,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         running = true
         stateLock.unlock()
 
+        // First start: create the API token that every caller (loopback included) must send.
+        DeskLuxConfig.ensureApiToken()
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.serveLoop()
         }
@@ -81,37 +84,44 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return diff == 0
     }
 
-    private static func authorizeRequest(isLoopback: Bool, token: String?, authHeaderPresent: Bool, cfg: DeskLuxConfig) -> Bool {
+    /// The token is required from every caller, loopback included, unless agentRequireAuth is false
+    /// (or DESKLUX_REQUIRE_TOKEN=0), which restores unauthenticated loopback access. Non-loopback
+    /// callers always need it. `tokenValid` tells whether the caller proved it holds the token.
+    static func authorizeRequest(isLoopback: Bool, token: String?, authHeaderPresent: Bool, cfg: DeskLuxConfig) -> (allowed: Bool, tokenValid: Bool) {
         let expected = cfg.effectiveRemoteToken()
-        if !isLoopback {
-            guard !expected.isEmpty, let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
-                return false
-            }
-            return constantTimeEquals(tok, expected)
+        let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let valid = !expected.isEmpty && !tok.isEmpty && constantTimeEquals(tok, expected)
+        if !isLoopback || cfg.isTokenAuthRequired() {
+            return (valid, valid)
         }
+        // Opt-out: a caller that presents a token while one is configured is still checked strictly.
         if authHeaderPresent && !expected.isEmpty {
-            guard let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else {
-                return false
-            }
-            return constantTimeEquals(tok, expected)
+            return (valid, valid)
         }
-        return true
+        return (true, false)
     }
 
     static func formatMcpClientConfig(client: String = "http") -> String {
-        let p = DeskLuxConfig.load().effectiveMcpPort()
+        let cfg = DeskLuxConfig.load()
+        let p = cfg.effectiveMcpPort()
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // HTTP clients must send the API token; one is generated (and saved to config.json) on first use.
+        // The stdio runner (desklux_mcp.py) reads it from config.json itself.
+        func httpServer(vscode: Bool) -> [String: Any] {
+            var server: [String: Any] = ["url": "http://127.0.0.1:\(p)/mcp"]
+            if vscode { server["type"] = "http" }
+            let token = cfg.isTokenAuthRequired() ? DeskLuxConfig.ensureApiToken() : cfg.effectiveRemoteToken()
+            if !token.isEmpty {
+                server["headers"] = ["Authorization": "Bearer \(token)"]
+            }
+            return server
+        }
+
         let obj: [String: Any]
         switch c {
         case "vscode":
-            obj = [
-                "servers": [
-                    "desklux": [
-                        "type": "http",
-                        "url": "http://127.0.0.1:\(p)/mcp",
-                    ]
-                ]
-            ]
+            obj = ["servers": ["desklux": httpServer(vscode: true)]]
         case "stdio", "claude", "python":
             obj = [
                 "mcpServers": [
@@ -122,13 +132,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 ]
             ]
         default:
-            obj = [
-                "mcpServers": [
-                    "desklux": [
-                        "url": "http://127.0.0.1:\(p)/mcp",
-                    ]
-                ]
-            ]
+            obj = ["mcpServers": ["desklux": httpServer(vscode: false)]]
         }
         return encodeJSONString(obj, pretty: true)
     }
@@ -384,7 +388,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
 
         let cfg = DeskLuxConfig.load()
-        guard Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg) else {
+        guard Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg).allowed else {
             sendHTTP(fd, status: 401, contentType: "application/json",
                      body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8),
                      extraHeaders: ["WWW-Authenticate": "Bearer"],
@@ -1512,6 +1516,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "loopback_only_default": true,
                 "browser_origin_rejected": true,
                 "bearer_token_configured": !cfg.effectiveRemoteToken().isEmpty,
+                "token_required_on_loopback": cfg.isTokenAuthRequired(),
                 "mcp_enabled": cfg.agentMcpEnabled,
                 "agent_min_nits": cfg.agentMinNits,
                 "agent_max_nits": cfg.agentMaxNits,

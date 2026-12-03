@@ -119,9 +119,14 @@
       "default": 18432
     },
     "agentRemoteToken": {
-      "description": "Bearer token for non-loopback callers. Never commit a real value.",
+      "description": "API token callers send as 'Authorization: Bearer <token>' (or X-DeskLux-Token). Empty means the app generates a random one on first start and saves it here. Never commit a real value.",
       "type": "string",
       "default": ""
+    },
+    "agentRequireAuth": {
+      "description": "Require the API token from every caller, loopback included. false restores unauthenticated loopback access (not recommended; DESKLUX_REQUIRE_TOKEN=0/1 overrides per process).",
+      "type": "boolean",
+      "default": true
     },
     "agentAllowRemote": {
       "type": "boolean",

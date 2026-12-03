@@ -72,6 +72,11 @@ public sealed class DeskLuxAgentServer : IDisposable
     {
         if (_listener != null) return;
         var cfg = _coord.Config;
+        // First start: create the API token that every caller (loopback included) must send, and keep
+        // the coordinator's in-memory copy in step so its next Save() does not write the token away.
+        string apiToken = DeskLuxConfig.EnsureApiToken();
+        if (apiToken.Length > 0 && cfg.GetEffectiveRemoteToken().Length == 0)
+            cfg.AgentRemoteToken = apiToken;
         Port = cfg.GetEffectiveMcpPort();
         bool allowRemote = cfg.AgentAllowRemote && !string.IsNullOrEmpty(cfg.GetEffectiveRemoteToken());
         IPAddress bindAddr = allowRemote ? IPAddress.Any : IPAddress.Loopback;
@@ -127,23 +132,22 @@ public sealed class DeskLuxAgentServer : IDisposable
         return diff == 0;
     }
 
-    private static bool AuthorizeRequest(IPAddress? remoteIp, string? token, bool authHeaderPresent, DeskLuxConfig cfg)
+    /// <summary>
+    /// The token is required from every caller, loopback included, unless AgentRequireAuth is false
+    /// (or DESKLUX_REQUIRE_TOKEN=0), which restores unauthenticated loopback access. Non-loopback
+    /// callers always need it. TokenValid tells whether the caller proved it holds the token.
+    /// </summary>
+    internal static (bool Allowed, bool TokenValid) AuthorizeRequest(IPAddress? remoteIp, string? token, bool authHeaderPresent, DeskLuxConfig cfg)
     {
         bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
         string expected = cfg.GetEffectiveRemoteToken();
+        bool valid = !string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(token) && ConstantTimeEquals(token.Trim(), expected);
 
-        if (!isLoopback)
-        {
-            if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(token)) return false;
-            return ConstantTimeEquals(token.Trim(), expected);
-        }
+        if (!isLoopback || cfg.IsTokenAuthRequired()) return (valid, valid);
 
-        // Loopback: if caller explicitly presented a token while a token is configured, validate it strictly.
-        if (authHeaderPresent && !string.IsNullOrEmpty(expected))
-        {
-            return !string.IsNullOrEmpty(token) && ConstantTimeEquals(token.Trim(), expected);
-        }
-        return true;
+        // Opt-out: a caller that presents a token while one is configured is still checked strictly.
+        if (authHeaderPresent && !string.IsNullOrEmpty(expected)) return (valid, valid);
+        return (true, false);
     }
 
     // -----------------------------------------------------------------------
@@ -370,7 +374,8 @@ public sealed class DeskLuxAgentServer : IDisposable
 
                 var cfg = DeskLuxConfig.Load();
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-                if (!AuthorizeRequest(remoteIp, token, authHeaderPresent, cfg))
+                var (allowed, _) = AuthorizeRequest(remoteIp, token, authHeaderPresent, cfg);
+                if (!allowed)
                 {
                     await WriteHttpResponseAsync(
                         stream, 401, "application/json",
@@ -2168,6 +2173,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             loopback_only_default = true,
             browser_origin_rejected = true,
             bearer_token_configured = !string.IsNullOrEmpty(cfg.GetEffectiveRemoteToken()),
+            token_required_on_loopback = cfg.IsTokenAuthRequired(),
             mcp_enabled = cfg.AgentMcpEnabled,
             agent_min_nits = cfg.AgentMinNits,
             agent_max_nits = cfg.AgentMaxNits,
@@ -2217,13 +2223,27 @@ public sealed class DeskLuxAgentServer : IDisposable
         int port = cfg.GetEffectiveMcpPort();
         string exePath = Environment.ProcessPath ?? @"C:\path\to\DeskLuxWin.exe";
         string c = (client ?? "http").Trim().ToLowerInvariant();
+
+        // HTTP clients must send the API token; one is generated (and saved to config.json) on first use.
+        // The stdio runners read it from config.json themselves.
+        Dictionary<string, object> HttpServer(bool vscode)
+        {
+            var server = new Dictionary<string, object>();
+            if (vscode) server["type"] = "http";
+            server["url"] = $"http://127.0.0.1:{port}/mcp";
+            string token = cfg.IsTokenAuthRequired() ? DeskLuxConfig.EnsureApiToken() : cfg.GetEffectiveRemoteToken();
+            if (!string.IsNullOrEmpty(token))
+                server["headers"] = new Dictionary<string, string> { ["Authorization"] = "Bearer " + token };
+            return server;
+        }
+
         object obj = c switch
         {
             "vscode" => new
             {
                 servers = new Dictionary<string, object>
                 {
-                    ["desklux"] = new { type = "http", url = $"http://127.0.0.1:{port}/mcp" }
+                    ["desklux"] = HttpServer(vscode: true)
                 }
             },
             "stdio" or "claude" => new
@@ -2244,7 +2264,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 mcpServers = new Dictionary<string, object>
                 {
-                    ["desklux"] = new { url = $"http://127.0.0.1:{port}/mcp" }
+                    ["desklux"] = HttpServer(vscode: false)
                 }
             }
         };
@@ -2262,7 +2282,6 @@ public sealed class DeskLuxAgentServer : IDisposable
         var cfg = DeskLuxConfig.Load();
         int port = cfg.GetEffectiveMcpPort();
         string baseUrl = (Environment.GetEnvironmentVariable("DESKLUX_URL") ?? $"http://127.0.0.1:{port}").TrimEnd('/');
-        string token = cfg.GetEffectiveRemoteToken();
         bool forceStandalone = string.Equals(Environment.GetEnvironmentVariable("DESKLUX_STANDALONE"), "1", StringComparison.Ordinal);
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
@@ -2282,6 +2301,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                 {
                     using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp");
                     req.Content = new StringContent(line, Encoding.UTF8, "application/json");
+                    // Re-read per request: the tray app may generate the API token after this runner started.
+                    string token = DeskLuxConfig.Load().GetEffectiveRemoteToken();
                     if (!string.IsNullOrEmpty(token))
                         req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
                     using var resp = await http.SendAsync(req).ConfigureAwait(false);

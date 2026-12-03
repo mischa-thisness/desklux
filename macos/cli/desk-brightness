@@ -64,6 +64,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agentMcpEnabled": True,
     "agentMcpPort": 18432,
     "agentRemoteToken": "",
+    "agentRequireAuth": True,
     "agentAllowRemote": False,
     "agentMinNits": 15,
     "agentMaxNits": 450,

@@ -7,12 +7,15 @@ DeskLux is designed to operate with **zero cloud dependencies**. All display lum
 ### Built-In Guardrails
 
 1. **Loopback-Only by Default (`127.0.0.1:18432`):**
-   - Embedded MCP/REST/SSE servers in `DeskLux.app`, `DeskLuxWin.exe`, and `mcp/desklux_mcp.py --http` bind strictly to `127.0.0.1` by default.
+   - Embedded MCP/REST/SSE servers in `DeskLux.app`, `DeskLuxWin.exe`, and `mcp/desklux_mcp.py --http` bind strictly to `127.0.0.1` by default, and still require the API token from loopback callers (see 3).
    - Non-loopback binding requires explicitly enabling `agentAllowRemote: true` (or passing a non-loopback `--host`) **and** configuring a non-empty Bearer token (`agentRemoteToken` or `DESKLUX_MCP_TOKEN`).
 2. **Browser CSRF / DNS-Rebinding Protection:**
    - Every HTTP route rejects requests carrying a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`).
    - All JSON responses include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-3. **Constant-Time Token Authentication & Automatic Secret Redaction:**
+3. **Token Required on Every Request, Constant-Time Checks & Automatic Secret Redaction:**
+   - Every HTTP request, loopback included, must carry the API token (`agentRemoteToken` or `DESKLUX_MCP_TOKEN`); without it the servers answer `401 unauthorized`. Loopback is not a trust boundary: other local processes, other user accounts, containers, WSL and anything forwarded to the port (`tailscale serve`, `ssh -L/-R`, reverse proxies) all arrive as `127.0.0.1`.
+   - When no token is configured, `DeskLux.app`, `DeskLuxWin.exe` and `desklux_mcp.py --http` generate a random 43-character token (32 random bytes) on first start and store it in `config.json`. If it cannot be stored (for example because `config.json` is unreadable), every request is refused. `--print-config` / `--mcp-config` emit HTTP client configs with the `Authorization` header; the stdio MCP servers read the token from `config.json`.
+   - `"agentRequireAuth": false` (or `DESKLUX_REQUIRE_TOKEN=0` for one process) is the explicit opt-out that restores unauthenticated loopback access. Even then a loopback caller that presents a token is checked strictly, and non-loopback callers always need the token.
    - Bearer token verification (`Authorization: Bearer <token>` or `X-DeskLux-Token`) uses constant-time comparison (`hmac.compare_digest` in Python, fixed-time byte XOR loops in C# and Swift).
    - `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")` always redact `agentRemoteToken` to `***REDACTED***`.
 4. **Master Kill Switch & Luminance / Power Guardrails:**

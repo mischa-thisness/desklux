@@ -31,6 +31,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -96,6 +97,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "agentMcpEnabled": True,
     "agentMcpPort": DEFAULT_PORT,
     "agentRemoteToken": "",
+    "agentRequireAuth": True,
     "agentAllowRemote": False,
     "agentMinNits": 15,
     "agentMaxNits": 450,
@@ -220,7 +222,7 @@ def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
 # Agent guardrails must be real JSON booleans. A string such as "false" would be truthy here
 # (while the C# and Swift loaders reject it), so a non-boolean value makes the file invalid and
 # the loader keeps the last good config or fails closed instead of silently enabling access.
-AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock")
+AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentRequireAuth", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock")
 
 
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -494,6 +496,46 @@ def effective_remote_token(cfg: Dict[str, Any]) -> str:
     if env_t:
         return env_t
     return str(cfg.get("agentRemoteToken") or "").strip()
+
+
+def token_auth_required(cfg: Dict[str, Any]) -> bool:
+    """True when every caller, loopback included, must present the API token.
+
+    agentRequireAuth (default true) can be overridden per process with DESKLUX_REQUIRE_TOKEN=1/0.
+    """
+    env = os.environ.get("DESKLUX_REQUIRE_TOKEN", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return cfg.get("agentRequireAuth", True) is not False
+
+
+def generate_api_token() -> str:
+    """43-character URL-safe token from 32 random bytes."""
+    return secrets.token_urlsafe(32)
+
+
+def ensure_api_token(cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Return the effective API token, generating and saving one when auth is required and none is set.
+
+    Returns '' when no token is configured and none could be stored (for example while config.json
+    is unreadable); a server that requires auth then refuses every request (fail closed).
+    """
+    cfg = cfg if cfg is not None else load_config()
+    token = effective_remote_token(cfg)
+    if token or not token_auth_required(cfg) or config_load_error():
+        return token
+    fresh = load_config()
+    token = effective_remote_token(fresh)
+    if token:
+        return token
+    fresh["agentRemoteToken"] = generate_api_token()
+    try:
+        save_config(fresh)
+    except Exception:
+        return ""
+    return fresh["agentRemoteToken"]
 
 
 def host_os_key() -> str:
@@ -1405,6 +1447,7 @@ class DeskLuxAgentCore:
                 "loopback_only_default": True,
                 "browser_origin_rejected": True,
                 "bearer_token_configured": bool(effective_remote_token(cfg)),
+                "token_required_on_loopback": token_auth_required(cfg),
                 "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
                 "agent_min_nits": cfg["agentMinNits"],
                 "agent_max_nits": cfg["agentMaxNits"],
@@ -2306,8 +2349,8 @@ def _is_loopback_ip(ip: str) -> bool:
     return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost") or ip.startswith("127.")
 
 
-def _authorize(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> bool:
-    expected = effective_remote_token(cfg)
+def _presented_token(headers: Any) -> Tuple[bool, str]:
+    """(credentials_presented, token) from Authorization: Bearer or X-DeskLux-Token."""
     auth_hdr = headers.get("Authorization")
     x_tok = headers.get("X-DeskLux-Token")
     presented = auth_hdr is not None or x_tok is not None
@@ -2316,14 +2359,28 @@ def _authorize(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> bool:
         token = auth_hdr[7:].strip()
     elif x_tok:
         token = x_tok.strip()
+    return presented, token
 
-    if not _is_loopback_ip(remote_ip):
-        return bool(expected and token and hmac.compare_digest(token, expected))
+
+def _token_matches(token: str, expected: str) -> bool:
+    return bool(expected and token) and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _authorize(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> Tuple[bool, bool]:
+    """Returns (allowed, token_valid).
+
+    The token is required from every caller, loopback included, unless agentRequireAuth is false
+    (or DESKLUX_REQUIRE_TOKEN=0), which restores unauthenticated loopback access. Non-loopback
+    callers always need it.
+    """
+    expected = effective_remote_token(cfg)
+    presented, token = _presented_token(headers)
+    valid = _token_matches(token, expected)
+    if not _is_loopback_ip(remote_ip) or token_auth_required(cfg):
+        return valid, valid
     if presented and expected:
-        return bool(token and hmac.compare_digest(token, expected))
-    if os.environ.get("DESKLUX_REQUIRE_TOKEN", "").strip() == "1" and expected:
-        return bool(token and hmac.compare_digest(token, expected))
-    return True
+        return valid, valid
+    return True, False
 
 
 def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.server.ThreadingHTTPServer:
@@ -2355,7 +2412,8 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
                 return None
             cfg = load_config()
             remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
-            if not _authorize(remote_ip, self.headers, cfg):
+            allowed, _ = _authorize(remote_ip, self.headers, cfg)
+            if not allowed:
                 self._send_json(401, {"ok": False, "error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}, head_only=head_only)
                 return None
             return cfg
@@ -2569,7 +2627,6 @@ def run_stdio_server() -> int:
     cfg = load_config()
     port = effective_mcp_port(cfg)
     base_url = os.environ.get("DESKLUX_URL", f"http://127.0.0.1:{port}").rstrip("/")
-    token = effective_remote_token(cfg)
     force_standalone = os.environ.get("DESKLUX_STANDALONE", "").strip() == "1"
     core = DeskLuxAgentCore(port=port)
 
@@ -2579,6 +2636,8 @@ def run_stdio_server() -> int:
             continue
 
         if not force_standalone:
+            # Re-read per request: the running app may generate the API token after this proxy started.
+            token = effective_remote_token(load_config(create_if_missing=False))
             proxied = proxy_to_live_http(line, base_url, token)
             if proxied is not None:
                 status, body = proxied
@@ -2619,14 +2678,20 @@ def format_client_config(client: str) -> str:
     script_path = str(Path(__file__).resolve())
     c = (client or "http").strip().lower()
 
+    if c in ("stdio", "claude"):
+        # The stdio proxy reads the API token from config.json itself.
+        obj: Dict[str, Any] = {"mcpServers": {"desklux": {"command": "python3", "args": [script_path]}}}
+        return json.dumps(obj, indent=2)
+
+    # HTTP clients must send the API token; one is generated (and saved to config.json) on first use.
+    token = ensure_api_token(cfg) if token_auth_required(cfg) else effective_remote_token(cfg)
+    server: Dict[str, Any] = {"url": f"http://127.0.0.1:{port}/mcp"}
+    if token:
+        server["headers"] = {"Authorization": f"Bearer {token}"}
     if c == "vscode":
-        obj: Dict[str, Any] = {"servers": {"desklux": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}}}
-    elif c in ("stdio", "claude"):
-        obj = {"mcpServers": {"desklux": {"command": "python3", "args": [script_path]}}}
-    elif c in ("http", "cursor", "antigravity", "codex"):
-        obj = {"mcpServers": {"desklux": {"url": f"http://127.0.0.1:{port}/mcp"}}}
+        obj = {"servers": {"desklux": dict({"type": "http"}, **server)}}
     else:
-        obj = {"mcpServers": {"desklux": {"url": f"http://127.0.0.1:{port}/mcp"}}}
+        obj = {"mcpServers": {"desklux": server}}
     return json.dumps(obj, indent=2)
 
 
@@ -2849,6 +2914,53 @@ def run_self_test() -> int:
             t.start()
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                auth = {"Authorization": "Bearer test-secret-token-xyz"}
+
+                # Loopback callers need the token too (agentRequireAuth defaults to true)
+                for path in ("/openapi.json", "/api/v1/status", "/.well-known/agent.json"):
+                    conn.request("GET", path)
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 401, f"Expected 401 for loopback {path} without a token, got {r.status}"
+                conn.request("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                             headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 401, f"Expected 401 for loopback POST /mcp without a token, got {r.status}"
+                conn.request("GET", "/openapi.json", headers={"X-DeskLux-Token": "test-secret-token-xyz"})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200, f"X-DeskLux-Token not accepted, got {r.status}"
+                # Explicit opt-out restores unauthenticated loopback access, but a wrong token is still refused
+                os.environ["DESKLUX_REQUIRE_TOKEN"] = "0"
+                try:
+                    conn.request("GET", "/openapi.json")
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 200, f"DESKLUX_REQUIRE_TOKEN=0 did not allow loopback, got {r.status}"
+                    conn.request("GET", "/openapi.json", headers={"Authorization": "Bearer wrong-token"})
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 401
+                finally:
+                    os.environ.pop("DESKLUX_REQUIRE_TOKEN", None)
+                cfg_opt = load_config()
+                cfg_opt["agentRequireAuth"] = False
+                save_config(cfg_opt)
+                conn.request("GET", "/openapi.json")
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200, f"agentRequireAuth=false did not allow loopback, got {r.status}"
+                os.environ["DESKLUX_REQUIRE_TOKEN"] = "1"
+                try:
+                    conn.request("GET", "/openapi.json")
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 401, "DESKLUX_REQUIRE_TOKEN=1 did not override agentRequireAuth=false"
+                finally:
+                    os.environ.pop("DESKLUX_REQUIRE_TOKEN", None)
+                cfg_opt["agentRequireAuth"] = True
+                save_config(cfg_opt)
 
                 # Origin header rejected with 403
                 conn.request("GET", "/api/v1/status", headers={"Origin": "https://evil.example"})
@@ -2871,19 +2983,20 @@ def run_self_test() -> int:
                 assert "test-secret-token-xyz" not in body and "***REDACTED***" in body
 
                 # OpenAPI 3.1 & Agent Manifest
-                conn.request("GET", "/openapi.json")
+                conn.request("GET", "/openapi.json", headers=auth)
                 r = conn.getresponse()
                 oa = json.loads(r.read().decode("utf-8"))
                 assert r.status == 200 and oa["openapi"] == "3.1.0"
 
-                conn.request("GET", "/.well-known/agent.json")
+                conn.request("GET", "/.well-known/agent.json", headers=auth)
                 r = conn.getresponse()
                 mf = json.loads(r.read().decode("utf-8"))
                 assert r.status == 200 and mf["capabilities"]["tools"] == 10
+                assert mf["security"]["token_required_on_loopback"] is True
 
                 # Streamable HTTP POST /mcp
                 mcp_body = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}).encode("utf-8")
-                conn.request("POST", "/mcp", body=mcp_body, headers={"Content-Type": "application/json"})
+                conn.request("POST", "/mcp", body=mcp_body, headers=dict(auth, **{"Content-Type": "application/json"}))
                 r = conn.getresponse()
                 mcp_resp = json.loads(r.read().decode("utf-8"))
                 assert r.status == 200 and len(mcp_resp["result"]["tools"]) == 10
@@ -2891,7 +3004,7 @@ def run_self_test() -> int:
 
                 # Live SSE /api/v1/events initial status frame
                 sse_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                sse_conn.request("GET", "/api/v1/events")
+                sse_conn.request("GET", "/api/v1/events", headers=auth)
                 sse_r = sse_conn.getresponse()
                 assert sse_r.status == 200 and "text/event-stream" in (sse_r.getheader("Content-Type") or "")
                 ev_line = sse_r.fp.readline().decode("utf-8").strip()
@@ -2903,7 +3016,7 @@ def run_self_test() -> int:
                 cfg = load_config()
                 cfg["agentMcpEnabled"] = False
                 save_config(cfg)
-                conn.request("POST", "/mcp", body=mcp_body, headers={"Content-Type": "application/json"})
+                conn.request("POST", "/mcp", body=mcp_body, headers=dict(auth, **{"Content-Type": "application/json"}))
                 r = conn.getresponse()
                 r.read()
                 assert r.status == 503, f"Expected 503 when disabled, got {r.status}"
@@ -2911,6 +3024,26 @@ def run_self_test() -> int:
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+            # 5b. A token is generated and saved on first use; HTTP client configs carry it
+            cfg = load_config()
+            cfg["agentRemoteToken"] = ""
+            save_config(cfg)
+            generated = ensure_api_token()
+            assert len(generated) >= 43 and load_config()["agentRemoteToken"] == generated, "API token not generated/saved"
+            assert ensure_api_token() == generated, "API token regenerated on second call"
+            for client, key in (("http", "mcpServers"), ("vscode", "servers")):
+                client_cfg = json.loads(format_client_config(client))[key]["desklux"]
+                assert client_cfg["headers"] == {"Authorization": f"Bearer {generated}"}, f"{client} config lacks the token"
+            assert "headers" not in json.loads(format_client_config("stdio"))["mcpServers"]["desklux"]
+            cfg = load_config()
+            cfg["agentRemoteToken"], cfg["agentRequireAuth"] = "", False
+            save_config(cfg)
+            assert ensure_api_token() == "" and load_config()["agentRemoteToken"] == "", "Token generated despite opt-out"
+            assert "headers" not in json.loads(format_client_config("http"))["mcpServers"]["desklux"]
+            cfg = load_config()
+            cfg["agentRemoteToken"], cfg["agentRequireAuth"] = "test-secret-token-xyz", True
+            save_config(cfg)
 
             # 6. Kill switch is enforced by the shared dispatcher (stdio standalone path, no HTTP involved)
             ok, ks = call_tool("desklux_status", {"include_peer": False, "refresh": False})
@@ -2957,7 +3090,9 @@ def run_self_test() -> int:
                 "tools": 10,
                 "resources": 4,
                 "prompts": 3,
-                "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401", "kill_switch_503"],
+                "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401",
+                                "loopback_token_required_401", "loopback_auth_opt_out", "kill_switch_503"],
+                "token_checks": ["generated_and_saved", "stable", "client_config_headers", "no_token_on_opt_out"],
                 "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup",
                                   "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
                                  + (["defaults_match_schema"] if schema_checked else []),
@@ -3001,6 +3136,9 @@ def main() -> int:
         if not _is_loopback_ip(host) and not effective_remote_token(cfg):
             print("Refusing non-loopback bind without DESKLUX_MCP_TOKEN or agentRemoteToken configured.", file=sys.stderr)
             return 2
+        if token_auth_required(cfg) and not ensure_api_token(cfg):
+            print("No API token is configured and none could be saved to config.json; every request will get 401 "
+                  "until agentRemoteToken is set.", file=sys.stderr)
         core = DeskLuxAgentCore(port=port)
         srv = make_http_server(host, port, core)
         print(f"DeskLux MCP/REST/SSE listening on http://{host}:{srv.server_address[1]} (/mcp, /openapi.json, /.well-known/agent.json, /api/v1/events)", file=sys.stderr, flush=True)
