@@ -27,7 +27,11 @@ public static class CliRunner
     public const string OsdEventName = @"Local\DeskLuxWin_Osd_v1";
     public const string PatchEventName = @"Local\DeskLuxWin_Patch_v1";
     public const string SuppressWmiEventName = @"Local\DeskLuxWin_SuppressWmi_v1";
-    public const string DisplaysOffEventName = @"Local\DeskLuxWin_DisplaysOff_v1";
+    // These named events and the %TEMP% payload files are unauthenticated: any process in this
+    // logon session can signal them. They only drive UI (flyout, refresh, OSD, calibration
+    // patches). Display power is never accepted over this channel: `--displays-off` runs the
+    // action in the CLI process itself, and agents go through the authenticated API, whose
+    // guardrails (agentAllowDisplayPower, kill switch, token scopes) apply only there.
 
     public static string OsdPayloadPath => Path.Combine(Path.GetTempPath(), "desklux-osd.json");
     public static string PatchPayloadPath => Path.Combine(Path.GetTempPath(), "desklux-patch.txt");
@@ -142,7 +146,7 @@ public static class CliRunner
             if (args.Any(a => a.Equals("--toggle", StringComparison.OrdinalIgnoreCase))) cmd = "toggle";
             else if (args.Any(a => a.Equals("--show", StringComparison.OrdinalIgnoreCase))) cmd = "show";
             else if (args.Any(a => a.Equals("--calibrate", StringComparison.OrdinalIgnoreCase))) cmd = "calibrate-ui";
-            else if (args.Any(a => a.Equals("--displays-off", StringComparison.OrdinalIgnoreCase))) cmd = "displays-off-ipc";
+            else if (args.Any(a => a.Equals("--displays-off", StringComparison.OrdinalIgnoreCase))) cmd = "displays-off";
             else if (GetFlagValue(args, "--nits") != null) cmd = "set";
             else if (GetFlagValue(args, "--step") != null) cmd = "step";
             else if (GetFlagValue(args, "--preset") != null) cmd = "preset";
@@ -193,12 +197,6 @@ public static class CliRunner
             if (SignalNamedEvent(evName)) return 0;
             Console.Error.WriteLine("DeskLuxWin tray app is not running.");
             return 1;
-        }
-
-        if (cmd == "displays-off-ipc")
-        {
-            if (SignalNamedEvent(DisplaysOffEventName)) return 0;
-            cmd = "displays-off";
         }
 
         if (cmd == "patch")

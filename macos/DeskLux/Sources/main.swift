@@ -124,7 +124,11 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
             }
         }
 
-        // Distributed notifications for single-instance CLI / Raycast / scripts / peer mesh
+        // Distributed notifications for single-instance CLI / Raycast / scripts / peer mesh.
+        // Any process in the session (sandboxed apps included) can post these, so they only drive
+        // UI: popover, refresh, OSD and calibration patches. Display power is not accepted here;
+        // `DeskLux --displays-off` turns the displays off from the CLI process, and agents use the
+        // authenticated API, which is the only place the agent guardrails apply.
         let dnc = DistributedNotificationCenter.default()
         distCmdObserver = dnc.addObserver(forName: DeskLuxNotifications.command, object: nil, queue: .main) { [weak self] note in
             let cmd = (note.object as? String)?.lowercased() ?? "toggle"
@@ -136,10 +140,11 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
                 case "calibrate":
                     self.popover.performClose(nil)
                     self.calibrationStudio.toggle(model: self.model)
-                case "displays-off":
-                    self.model.turnOffAllDisplaysKeepAwake()
-                default:
+                case "toggle":
                     self.togglePopoverFromTrigger()
+                default:
+                    // Unknown objects, including the retired displays-off command, are ignored.
+                    break
                 }
             }
         }

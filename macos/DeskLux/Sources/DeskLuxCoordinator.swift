@@ -490,12 +490,13 @@ enum DeskLuxCLI {
             return 0
         }
 
-        if low == "--toggle" || low == "--show" || low == "--calibrate" || low == "--displays-off" || low == "calibrate-ui" {
+        if low == "--toggle" || low == "--show" || low == "--calibrate" || low == "calibrate-ui" {
+            // UI-only commands for the running app. Display power is not sent this way (any
+            // process can post a distributed notification); `--displays-off` runs below.
             let action: String
             switch low {
             case "--calibrate", "calibrate-ui": action = "calibrate"
             case "--show": action = "show"
-            case "--displays-off": action = "displays-off"
             default: action = "toggle"
             }
             DistributedNotificationCenter.default().postNotificationName(
@@ -653,6 +654,7 @@ enum DeskLuxCLI {
             if nitsFlag != nil { return "set" }
             if stepFlag != nil { return "step" }
             if presetFlag != nil { return "preset" }
+            if args.contains("--displays-off") { return "displays-off" }
             if args.contains("--status") { return "status" }
             return "help"
         }()

@@ -92,8 +92,8 @@ public partial class App : System.Windows.Application
             Dispatcher.BeginInvoke(HandleCliPatchSignal));
         RegisterIpcEvent(CliRunner.SuppressWmiEventName, () =>
             _coord?.LocalEngine.SuppressWmiEcho(2200));
-        RegisterIpcEvent(CliRunner.DisplaysOffEventName, () =>
-            Dispatcher.BeginInvoke(() => _vm?.TurnOffAllDisplaysKeepAwake()));
+        // No display-power event: any process in the session could signal it and bypass the agent
+        // guardrails. `--displays-off` turns the displays off from the CLI process instead.
 
         _vm.OsdRequested += (nits, maxNits, detail, title) =>
             Dispatcher.BeginInvoke(() => _osd?.ShowStatus(nits, maxNits, detail, title));
