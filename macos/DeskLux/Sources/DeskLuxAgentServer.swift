@@ -1755,6 +1755,13 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         if action == "get" { return (true, buildCalibrationSnapshot()) }
 
         if action == "reset" {
+            if pushToPeer {
+                let peerName = cfg.resolveWindowsPeerEndpoint().name
+                if let refused = await confirmSensitive(reason: "config_push", summary: "Reset calibration and push this Mac's settings to peer '\(peerName)'") {
+                    return (false, refused)
+                }
+                cfg = DeskLuxConfig.load()
+            }
             let fresh = DeskLuxConfig()
             if display == "all" || display == "swift" { cfg.displays.swift = fresh.displays.swift }
             if display == "all" || display == "legion" { cfg.displays.legion = fresh.displays.legion }
@@ -1792,6 +1799,13 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 DeskLuxConfig.upsertCurvePoint(&nextCurve, nits: anchorNits, rawValue: Double(min(max(pct, 0), 100)))
                 if let bad = Self.validateAgentCurve(nextCurve, stored: cfg.displays.swift.sdrCurve, factory: factory.displays.swift.sdrCurve, maxNits: cfg.agentMaxNits, allowForce: cfg.agentAllowForce) {
                     return (false, bad)
+                }
+            }
+            // push_to_peer copies the whole config to the peer, the same as desklux_sync push_config.
+            if pushToPeer {
+                let peerName = cfg.resolveWindowsPeerEndpoint().name
+                if let refused = await confirmSensitive(reason: "config_push", summary: "Save a calibration anchor and push this Mac's settings to peer '\(peerName)'") {
+                    return (false, refused)
                 }
             }
             let (ok, msg, _) = await coordinator.saveCalibrationPoint(
@@ -1854,6 +1868,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         }
 
         if action == "push_to_peer" {
+            let peerName = cfg.resolveWindowsPeerEndpoint().name
+            if let refused = await confirmSensitive(reason: "config_push", summary: "Push this Mac's settings to peer '\(peerName)'") {
+                return (false, refused)
+            }
+            cfg = DeskLuxConfig.load()
             guard let json = cfg.toJSONString() else { return (false, ["ok": false, "error": "encode_failed"]) }
             let (ok, detail) = await coordinator.legionBridge.pushConfigToLegion(json)
             return (ok, ["ok": ok, "action": "push_to_peer", "detail": detail])

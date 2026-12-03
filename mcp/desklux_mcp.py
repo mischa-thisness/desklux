@@ -2518,6 +2518,10 @@ class DeskLuxAgentCore:
             return True, {"ok": True, "action": "set_trim", "display": display, "calibration": self.build_calibration_snapshot()}
 
         if action == "push_to_peer":
+            # Copies the whole config to the peer, the same as desklux_sync push_config.
+            refused = self.confirm_sensitive("config_push", f"Push this machine's settings to peer '{resolve_primary_peer(cfg)[0]}'")
+            if refused is not None:
+                return False, refused
             if _no_hardware():
                 return True, {"ok": True, "action": "push_to_peer", "detail": "dry_mode_skipped"}
             ok, _, _ = _run_local_cli(["sync-config"], timeout=8.0)

@@ -188,6 +188,16 @@ def test_confirmation_request_names_the_caller(core, mcp):
     assert not ok and res["error"] == "confirmation_denied" and len(mcp.load_config()["peers"]) == 1
 
 
+def test_calibration_push_to_peer_needs_confirmation(core, mcp):
+    # desklux_calibration push_to_peer copies the whole config, like desklux_sync push_config.
+    ok, res = core.execute_tool("desklux_calibration", {"action": "push_to_peer"})
+    assert not ok and res["error"] == "confirmation_unavailable" and res["confirmation_required"] == "config_push"
+    asked = []
+    core.confirm_handler = lambda req: asked.append(req) or False
+    ok, res = core.execute_tool("desklux_calibration", {"action": "push_to_peer"})
+    assert not ok and res["error"] == "confirmation_denied" and asked[0]["reason"] == "config_push"
+
+
 def test_invalid_peer_input_is_rejected_before_asking(core, mcp):
     asked = []
     core.confirm_handler = lambda req: asked.append(req) or True

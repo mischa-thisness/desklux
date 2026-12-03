@@ -1847,6 +1847,12 @@ public sealed class DeskLuxAgentServer : IDisposable
 
         if (action == "reset")
         {
+            if (pushToPeer)
+            {
+                if (await ConfirmSensitiveAsync("config_push", $"Reset calibration and push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refusedReset)
+                    return (false, refusedReset);
+                _coord.ReloadConfig();
+            }
             var fresh = new DeskLuxConfig();
             if (display is "all" or "swift") _coord.Config.Displays.Swift = fresh.Displays.Swift;
             if (display is "all" or "legion") _coord.Config.Displays.Legion = fresh.Displays.Legion;
@@ -1895,6 +1901,9 @@ public sealed class DeskLuxAgentServer : IDisposable
                 if (ValidateAgentCurve(nextCurve, sw.SdrCurve, factory.Displays.Swift.SdrCurve, _coord.Config.AgentMaxNits, _coord.Config.AgentAllowForce) is { } bad)
                     return (false, bad);
             }
+            // push_to_peer copies the whole config to the peer, the same as desklux_sync push_config.
+            if (pushToPeer && await ConfirmSensitiveAsync("config_push", $"Save a calibration anchor and push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refusedAnchor)
+                return (false, refusedAnchor);
             var (ok, msg) = await _coord.SaveCalibrationPointAsync(refNits, legWmi, retNits, swSdr, pushToMac: pushToPeer).ConfigureAwait(false);
             NotifyStateMutated();
             return (ok, new { ok, action = "upsert_anchor", reference_nits = refNits, message = msg, calibration = BuildCalibrationSnapshot() });
@@ -1960,6 +1969,9 @@ public sealed class DeskLuxAgentServer : IDisposable
 
         if (action == "push_to_peer")
         {
+            if (await ConfirmSensitiveAsync("config_push", $"Push this machine's settings to peer '{_coord.PeerHostName}'").ConfigureAwait(false) is { } refused)
+                return (false, refused);
+            _coord.ReloadConfig();
             var (ok, detail) = await _coord.MacBridge.PushConfigToMacAsync(_coord.Config.ToJson()).ConfigureAwait(false);
             return (ok, new { ok, action = "push_to_peer", detail });
         }

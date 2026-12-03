@@ -199,6 +199,23 @@ public sealed class AgentAccessTests : IDisposable
     }
 
     [Fact]
+    public async Task CalibrationPushToPeerNeedsConfirmation()
+    {
+        // desklux_calibration push_to_peer (and the push_to_peer flag) copy the whole config, like push_config.
+        var (s1, unavailable) = await Send("api/v1/calibration", "{\"action\":\"push_to_peer\"}");
+        Assert.Equal(400, s1);
+        Assert.Equal("confirmation_unavailable", Error(unavailable));
+
+        var reasons = new List<string>();
+        _server.ConfirmHandler = (req, _) => { reasons.Add(req.Reason); return Task.FromResult(false); };
+        var (_, denied) = await Send("api/v1/calibration", "{\"action\":\"push_to_peer\"}");
+        Assert.Equal("confirmation_denied", Error(denied));
+        var (_, resetDenied) = await Send("api/v1/calibration", "{\"action\":\"reset\",\"display\":\"legion\",\"push_to_peer\":true}");
+        Assert.Equal("confirmation_denied", Error(resetDenied));
+        Assert.Equal(new[] { "config_push", "config_push" }, reasons);
+    }
+
+    [Fact]
     public async Task InvalidPeerInputIsRejectedBeforeAsking()
     {
         int asked = 0;
