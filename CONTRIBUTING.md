@@ -39,12 +39,12 @@ dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release    # C# 
 ```
 - `spec/golden/curve_vectors.json` holds the expected nits curve math for every implementation (C#, Swift, `desklux_mcp.py`, `desk-brightness`). Change a vector only when the new behaviour is intended everywhere.
 - `spec/contracts/desk-off-argv.json` lists the command lines the native apps pass to the desk-off scripts; pytest parses each one with the script's own `build_parser()`. Any new desk-off flag or caller needs a case there.
-- CI also builds `macos/display-off-kbd` on a macOS runner and runs its `--self-test`.
+- CI runs the Python self-test and pytest on Ubuntu, Windows and macOS with Python 3.9, 3.13 and the newest release, compiles the Swift app and `macos/display-off-kbd` on a macOS runner and runs the helper's `--self-test`. CodeQL (`.github/workflows/codeql.yml`) analyses the C#, Swift and Python code and the workflows; Dependabot keeps the NuGet packages and the SHA-pinned actions current.
 
 ## Feature Parity & Engineering Standards
 
 - **Windows ↔ macOS ↔ Python Parity:** Keep config keys (defined once in `config/config.schema.json`), MCP tool names/schemas (10 tools, 4 resources, 3 prompts), REST routes (`/api/v1/*`), and security guardrails consistent across `DeskLuxAgentServer.cs`, `DeskLuxAgentServer.swift`, and `mcp/desklux_mcp.py`.
-- **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.10`, `studio-mac`, `desk-pc`, `example.ts.net`) in docs and examples.
+- **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.10`, `studio-mac`, `desk-pc`, `example.ts.net`) in docs and examples. `python3 scripts/hygiene_check.py` (also run by CI) flags user home paths, the old `~/Projects/...` checkout path, non-example `*.ts.net` names, bearer literals, IPv4 addresses outside the documented placeholders (`PLACEHOLDER_IPS` in the script, RFC 5737 ranges, loopback) and email addresses outside `example`/`.test`/`.invalid` domains. A line that must keep a flagged literal on purpose carries a `hygiene: allow` comment.
 - **No Cloud Dependencies:** Keep all hardware and agent communication local-first.
 
 ## Pull Request Checklist
@@ -52,5 +52,5 @@ dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release    # C# 
 1. Confirm `dotnet build windows/DeskLuxWin/DeskLuxWin.csproj -c Release` passes with 0 errors (when touching C#).
 2. Confirm `swiftc` builds cleanly on macOS 14+ (when touching Swift).
 3. Run `python3 mcp/desklux_mcp.py --self-test` and `python3 -m pytest -q tests` (plus `dotnet test windows/DeskLuxWin.Tests/DeskLuxWin.Tests.csproj -c Release` when touching C#) and verify they pass.
-4. Verify no personal hostnames, IPs, paths, or secrets appear in `git diff`.
+4. Run `python3 scripts/hygiene_check.py` (it scans tracked and untracked files) and verify no personal hostnames, IPs, paths, or secrets appear in `git diff`.
 5. Update `README.md`, `mcp/README.md`, `llms.txt`, `config/config.schema.json` and `config/config.example.json` if adding tools or config fields. For a config field: add it to the schema with its default, add the same default to all four loaders, then run `python3 config/validate_config.py --strict config/config.example.json` and pipe each program's `--print-default-config` into `python3 config/validate_config.py --defaults -`. A change that renames, removes or re-types a key also bumps `version` and adds a migration step to each loader.

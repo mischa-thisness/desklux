@@ -432,7 +432,7 @@ final class PeerLegionBridge: Sendable {
     /// DeskLuxWin.exe on the Windows peer: the install folder written by windows/install.ps1, else the
     /// publish folder of a checkout at the old default location (deprecated; run install.ps1 there).
     private static let legionExe = #"%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe"#
-    private static let legionExeLegacy = #"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"#
+    private static let legionExeLegacy = #"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"#  // hygiene: allow (legacy install path, kept for upgrades)
 
     /// cmd.exe command line that runs DeskLuxWin.exe with `args` from whichever location exists,
     /// or nil when an argument is outside PeerShellCommand's cmd allowlist.

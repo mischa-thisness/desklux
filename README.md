@@ -202,7 +202,9 @@ desklux/
 │   ├── golden/               # curve_vectors.json: expected curve math for every implementation
 │   └── contracts/            # desk-off-argv.json: command lines the apps pass to desk-off
 ├── tests/                    # pytest suite (vectors, argv contracts, MCP core); hermetic, no hardware
-├── .github/workflows/ci.yml  # CI: .NET 10 build + xUnit, pytest, MCP self-test, display-off-kbd self-test & zero-PII hygiene gate
+├── scripts/hygiene_check.py  # Zero-PII hygiene gate (paths, private IPs, emails, tokens); run locally and in CI
+├── .github/workflows/ci.yml  # CI: .NET 10 build + xUnit, pytest on 3 OSes x 3 Pythons, Swift compile, display-off-kbd self-test & hygiene gate
+├── .github/workflows/codeql.yml # CodeQL for C#, Swift, Python and the workflows
 ├── llms.txt                  # Machine-readable AI discovery index
 ├── AGENTS.md                 # Developer / coding-agent quick context
 ├── SECURITY.md               # Security architecture & vulnerability disclosure policy

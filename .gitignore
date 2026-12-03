@@ -39,3 +39,10 @@ config.json
 *.env
 *.key
 *.pem
+.env.*
+*.pfx
+*.p12
+*.p8
+*.mobileprovision
+token
+*.token

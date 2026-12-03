@@ -1,0 +1,72 @@
+name: CodeQL
+
+# Static analysis of the three agent servers (C#, Swift, Python) and of the workflows
+# themselves. Use this workflow or CodeQL "default setup" in the repository settings, not
+# both: with default setup enabled, uploads from this workflow are rejected.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**"]
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+            runner: ubuntu-latest
+            timeout: 15
+          - language: csharp
+            build-mode: none
+            runner: ubuntu-latest
+            timeout: 30
+          - language: python
+            build-mode: none
+            runner: ubuntu-latest
+            timeout: 15
+          - language: swift
+            build-mode: manual
+            runner: macos-14
+            timeout: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Compile DeskLux Swift sources for analysis (nothing is installed)
+        if: matrix.build-mode == 'manual'
+        run: |
+          swiftc -whole-module-optimization \
+            -target arm64-apple-macosx14.0 \
+            -sdk "$(xcrun --show-sdk-path)" \
+            -framework AppKit -framework SwiftUI -framework Combine -framework Carbon -framework Foundation \
+            macos/DeskLux/Sources/*.swift \
+            -o "$RUNNER_TEMP/DeskLux"
+
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:${{ matrix.language }}"

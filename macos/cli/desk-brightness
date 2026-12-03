@@ -32,7 +32,7 @@ BD_HTTP = "http://127.0.0.1:55777"
 # DeskLuxWin.exe on the Windows peer: the install folder written by windows/install.ps1, else the
 # publish folder of a checkout at the old default location (deprecated; run install.ps1 there).
 PEER_WIN_EXE = r"%LOCALAPPDATA%\Programs\DeskLux\DeskLuxWin.exe"
-PEER_WIN_EXE_LEGACY = r"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"
+PEER_WIN_EXE_LEGACY = r"%USERPROFILE%\Projects\desklux\windows\DeskLuxWin\publish\DeskLuxWin.exe"  # hygiene: allow (legacy install path, kept for upgrades)
 
 
 # The mesh /v1/exec endpoint runs any cmd.exe string for whoever holds the mesh token. cmd.exe
