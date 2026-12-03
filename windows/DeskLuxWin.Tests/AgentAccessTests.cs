@@ -146,6 +146,20 @@ public sealed class AgentAccessTests : IDisposable
     }
 
     [Fact]
+    public async Task AuditEntryCannotForgeLines()
+    {
+        string forged = "set\\n2026-01-01 00:00:00  default@127.0.0.1  peers upsert  ok\\n" + new string('x', 200);
+        var (status, _) = await Send("api/v1/config", "{\"action\":\"" + forged + "\"}", CallerFor(Read));
+        Assert.Equal(400, status);
+        var entry = Assert.Single(AgentAccess.ReadAuditEntries(10));
+        string action = entry["action"]!.GetValue<string>();
+        Assert.StartsWith("set2026-01-01", action);
+        Assert.True(action.Length <= 64);
+        Assert.All(action, ch => Assert.InRange(ch, ' ', '~'));
+        Assert.DoesNotContain("\n", AgentAccess.FormatAuditEntries(new[] { entry }).TrimEnd('\n'));
+    }
+
+    [Fact]
     public void AuditLogRotates()
     {
         long previous = AgentAccess.AuditLogMaxBytes;

@@ -1268,11 +1268,11 @@ public sealed class DeskLuxAgentServer : IDisposable
             ["transport"] = caller.Transport,
             ["client"] = caller.Client,
             ["token"] = caller.Label,
-            ["tool"] = name,
-            ["action"] = action,
+            ["tool"] = AgentAccess.AuditText(name),
+            ["action"] = AgentAccess.AuditText(action),
             ["scope"] = scope,
             ["outcome"] = ok ? "ok" : denied ? "denied" : "error",
-            ["error"] = ok ? null : (error ?? "failed")
+            ["error"] = ok ? null : (error != null ? AgentAccess.AuditText(error) : "failed")
         };
         AgentAccess.AppendAuditEntry(entry);
         string json = entry.ToJsonString(CompactJson);

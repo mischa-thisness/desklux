@@ -767,6 +767,12 @@ def scope_granted(scopes: Any, required: str) -> bool:
     return required == "read" or "admin" in scopes or required in scopes
 
 
+def audit_text(value: Any, limit: int = 64) -> str:
+    """A caller-supplied value (tool name, action) as it may appear in the audit log: printable ASCII
+    only and at most limit characters, so it cannot forge extra lines in the app's activity view."""
+    return "".join(ch for ch in str(value) if " " <= ch <= "~")[:limit]
+
+
 def audit_log_path() -> Path:
     return get_config_path().parent / AUDIT_LOG_NAME
 
@@ -2056,11 +2062,11 @@ class DeskLuxAgentCore:
             "transport": caller.transport,
             "client": caller.client,
             "token": caller.label,
-            "tool": name,
-            "action": action,
+            "tool": audit_text(name),
+            "action": audit_text(action),
             "scope": scope,
             "outcome": "ok" if ok else ("denied" if denied else "error"),
-            "error": None if ok else (str(error) if error else "failed"),
+            "error": None if ok else (audit_text(error) if error else "failed"),
         }
         append_audit_entry(entry)
         self.broadcast_sse_event("agent_activity", entry)

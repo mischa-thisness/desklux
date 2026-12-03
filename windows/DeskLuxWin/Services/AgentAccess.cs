@@ -120,6 +120,19 @@ public static class AgentAccess
         return found;
     }
 
+    /// <summary>A caller-supplied value (tool name, action) as it may appear in the audit log: printable ASCII
+    /// only and at most <paramref name="limit"/> characters, so it cannot forge extra lines in the activity view.</summary>
+    public static string AuditText(string? value, int limit = 64)
+    {
+        var sb = new StringBuilder();
+        foreach (char ch in value ?? "")
+        {
+            if (sb.Length >= limit) break;
+            if (ch >= ' ' && ch <= '~') sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
     public static string AuditLogPath => Path.Combine(DeskLuxConfig.ConfigDir, AuditLogName);
 
     public static string AuditTimestamp() =>

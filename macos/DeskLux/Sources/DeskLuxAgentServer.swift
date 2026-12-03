@@ -153,6 +153,17 @@ enum AgentAccess {
         required == "read" || scopes.contains("admin") || scopes.contains(required)
     }
 
+    /// A caller-supplied value (tool name, action) as it may appear in the audit log: printable ASCII only
+    /// and at most `limit` characters, so it cannot forge extra lines in the activity view.
+    static func auditText(_ value: String, limit: Int = 64) -> String {
+        var out = String.UnicodeScalarView()
+        for s in value.unicodeScalars where s.value >= 0x20 && s.value <= 0x7E {
+            if out.count >= limit { break }
+            out.append(s)
+        }
+        return String(out)
+    }
+
     static func isValidLabel(_ label: String) -> Bool {
         guard (1...64).contains(label.unicodeScalars.count) else { return false }
         return label.unicodeScalars.allSatisfy { s in
@@ -1384,11 +1395,11 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "transport": caller.transport,
             "client": caller.client,
             "token": caller.label,
-            "tool": name,
-            "action": action,
+            "tool": AgentAccess.auditText(name),
+            "action": AgentAccess.auditText(action),
             "scope": scope,
             "outcome": ok ? "ok" : (denied ? "denied" : "error"),
-            "error": ok ? NSNull() : (error ?? "failed"),
+            "error": ok ? NSNull() : (error.map { AgentAccess.auditText($0) } ?? "failed"),
         ]
         AgentAccess.appendAuditEntry(entry)
         broadcastSseEvent("agent_activity", jsonData: Self.encodeJSONString(entry, pretty: false))

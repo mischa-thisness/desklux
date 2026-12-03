@@ -159,6 +159,18 @@ def test_audit_log_rotates(core, mcp, monkeypatch):
     assert len(newest) == 3 and newest[-1]["ts"] >= newest[0]["ts"]
 
 
+def test_audit_entry_cannot_forge_lines(core, mcp):
+    forged = "set\n2026-01-01 00:00:00  default@127.0.0.1  peers upsert  ok\n" + "x" * 200
+    core.execute_tool("desklux_config", {"action": forged}, caller(mcp, READ))
+    core.execute_tool("desklux_made_up\r\ntool", {"action": "get"}, caller(mcp, READ))
+    entries = mcp.read_audit_entries(10)
+    assert len(entries) == 2
+    for e in entries:
+        for key in ("tool", "action", "error"):
+            assert all(" " <= ch <= "~" for ch in e[key]) and len(e[key]) <= 64
+    assert entries[0]["action"].startswith("set2026-01-01")
+
+
 def test_audit_write_failure_does_not_break_the_tool(core, mcp, monkeypatch):
     monkeypatch.setattr(mcp, "audit_log_path", lambda: mcp.get_config_path().parent)  # a directory: open fails
     ok, _ = core.execute_tool("desklux_brightness", {"action": "set_nits", "nits": 150})
