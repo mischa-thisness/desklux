@@ -372,7 +372,8 @@ def _exec_on_mac(cmd: str, timeout: float = 3.5) -> dict[str, Any]:
             "returncode": body.get("returncode"),
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "remote_stdout": (body.get("stdout") or "").strip()[:400],
-            "stderr": (body.get("stderr") or "").strip()[:200],
+            # The peer's stderr is not passed on (it reaches agents as tool output); a fixed code is.
+            "stderr": "" if body.get("ok") else "peer_exec_failed",
         }
     except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
         return {"ok": False, "peer": peer_name, "reachable": False, "duration_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}

@@ -89,11 +89,11 @@ DeskLuxWin.exe --mcp-config [http|stdio|claude|vscode|python]
 | `desklux_brightness` | No | No | `get`, `set_nits`, `set_percent`, `step`, smooth `ramp`, or `match_all` targeting `all`, `local`, `peer`, `swift`, `retina`, or `legion` (enforces `agent_min_nits`/`agent_max_nits`) |
 | `desklux_preset` | No | No | Apply 1-call lighting presets (`darkroom`, `night_oled`, `evening`, `studio`, `match`, `daylight`, `max`, `custom`) or `list`/`save`/`delete` custom presets |
 | `desklux_display_power` | No | Yes | `status`, `displays_off_awake`, `displays_wake`, or `desk_off` (with optional `mute_sonos`, opt-in `lock`, `dry_run`) across `all`, `local`, or `peer` |
-| `desklux_calibration` | No | No | `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, or `push_to_peer` for per-display nits curves and trims |
-| `desklux_peers` | No | No | `list`, live `ping` (RTT, configured and trusted peers only), `upsert`, or `remove` peer workstations and mesh sync routes |
-| `desklux_sync` | No | No | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config` |
+| `desklux_calibration` | No | Yes | `get`, `upsert_anchor`, `set_curve`, `set_trim`, `reset`, or `push_to_peer` for per-display nits curves and trims |
+| `desklux_peers` | No | Yes | `list`, live `ping` (RTT, configured and trusted peers only), `upsert`, or `remove` peer workstations and mesh sync routes |
+| `desklux_sync` | No | Yes | `trigger_sync`, `enable_auto_sync`, `disable_auto_sync`, `set_primary_source`, or `push_config` |
 | `desklux_schedule` | No | No | `get`, `set`, `enable`, `disable`, `apply_now`, or `clear` time-of-day / circadian schedules |
-| `desklux_config` | No | No | `get` (secrets redacted) or `set` whitelisted preferences (agent guardrails are read-only) |
+| `desklux_config` | No | Yes | `get` (secrets redacted) or `set` whitelisted preferences (agent guardrails are read-only) |
 | `desklux_diagnostics` | Yes | No | Non-destructive check of CCD/HDR, DDC/CI, WMI, BetterDisplay loopback TCP, peer mesh reachability, power helpers, and config validity |
 
 ### 4 Live Resources (`resources/read`)

@@ -754,17 +754,18 @@ final class PeerLegionBridge: Sendable {
             }
             let ok = decoded.ok ?? false
             let out = (decoded.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let err = (decoded.stderr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return (ok, out, err.isEmpty ? (ok ? "" : "peer exec failed") : err)
+            // The peer's stderr is not passed on: it ends up in tool results that agents read, so a
+            // compromised peer could use it to plant instructions. Callers get a fixed code instead.
+            return (ok, out, ok ? "" : "peer_exec_failed")
         } catch let urlErr as URLError {
             switch urlErr.code {
             case .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet, .cannotFindHost:
                 return (false, "", "Offline / unreachable")
             default:
-                return (false, "", urlErr.localizedDescription)
+                return (false, "", "peer_request_failed")
             }
         } catch {
-            return (false, "", error.localizedDescription)
+            return (false, "", "peer_request_failed")
         }
     }
 }

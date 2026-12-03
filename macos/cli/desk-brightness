@@ -584,7 +584,8 @@ def call_peer(cfg: dict[str, Any], args: list[str], timeout: float = 2.6) -> dic
             "durationMs": int((time.monotonic() - t0) * 1000),
             "parsed": parsed,
             "stdout": out if parsed is None else None,
-            "error": (body.get("stderr") or "").strip() or None,
+            # The peer's stderr is not passed on (it reaches agents as tool output); a fixed code is.
+            "error": None if body.get("ok") else "peer_exec_failed",
         }
     except Exception as exc:
         return {"ok": False, "peer": peer_name, "durationMs": int((time.monotonic() - t0) * 1000), "error": str(exc)}

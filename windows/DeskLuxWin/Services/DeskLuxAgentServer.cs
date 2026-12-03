@@ -1547,6 +1547,8 @@ public sealed class DeskLuxAgentServer : IDisposable
         {
             if (string.IsNullOrWhiteSpace(presetName))
                 return (false, new { ok = false, error = "missing_preset_name" });
+            if (!IsSafeName(presetName))
+                return (false, InvalidName("preset"));
             double? nits = GetDouble(args, "nits");
             if (!nits.HasValue)
                 return (false, new { ok = false, error = "missing_nits" });
@@ -1866,6 +1868,8 @@ public sealed class DeskLuxAgentServer : IDisposable
 
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
                 return (false, new { ok = false, error = "missing_name_or_url" });
+            if (!IsSafeName(name))
+                return (false, InvalidName("name"));
             string? urlError = MeshTokenGuard.ValidatePeerUrl(url);
             if (urlError != null)
                 return (false, new { ok = false, error = urlError, hint = "Peer URLs must be https://host[:port] without credentials, query or fragment." });
@@ -2057,6 +2061,12 @@ public sealed class DeskLuxAgentServer : IDisposable
                     if (!TimeSpan.TryParseExact(t, "hh\\:mm", CultureInfo.InvariantCulture, out _))
                         return (false, new { ok = false, error = "invalid_time_format", time = t, hint = "Use 24-hour HH:MM format, e.g. '07:30' or '21:00'." });
                     double n = Math.Clamp(Math.Round(GetDouble(obj, "nits") ?? 200), 15.0, 500.0);
+                    foreach (var key in new[] { "preset", "label" })
+                    {
+                        string? text = GetString(obj, key);
+                        if (!string.IsNullOrEmpty(text) && (obj[key] is not JsonValue jv || jv.GetValueKind() != JsonValueKind.String || !IsSafeName(text)))
+                            return (false, InvalidName($"entries[{next.Count}].{key}"));
+                    }
                     next.Add(new ScheduleEntryConfig
                     {
                         Time = t,
@@ -2138,6 +2148,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                     hint = "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json."
                 });
             }
+            if (GetString(updates, "local_name") is string lnCheck && lnCheck.Trim().Length > 0 && !IsSafeName(lnCheck.Trim()))
+                return (false, InvalidName("local_name"));
             if (GetString(updates, "sonos_ip") is string sipCheck && sipCheck.Trim().Length > 0 && !IsAllowedSonosIp(sipCheck.Trim()))
                 return (false, new { ok = false, error = "invalid_sonos_ip", hint = "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear)." });
             if (GetString(updates, "sonos_interface") is string sifCheck && sifCheck.Trim().Length > 0 && !IsValidSonosInterface(sifCheck.Trim()))
@@ -2171,6 +2183,22 @@ public sealed class DeskLuxAgentServer : IDisposable
     }
 
     /// <summary>
+    /// Names and labels an agent can store (preset names, schedule labels and presets, peer names,
+    /// local_name) are returned in later status output that other agents read, so they are kept to a
+    /// short, plain pattern that cannot carry instructions or markup.
+    /// </summary>
+    internal static bool IsSafeName(string? value) =>
+        value != null && Regex.IsMatch(value, @"^[A-Za-z0-9 _.-]{1,40}\z");
+
+    private static object InvalidName(string field) => new
+    {
+        ok = false,
+        error = "invalid_name",
+        field,
+        hint = "Names and labels must be 1-40 characters of letters, digits, space, '_', '.' or '-'."
+    };
+
+    /// <summary>
     /// Sonos targets (desk-off's SOAP mute on port 1400) must be dotted-quad IPv4 literals on a private LAN
     /// or link-local network, so the agent API cannot point that request at loopback services or the internet.
     /// </summary>
@@ -2185,7 +2213,7 @@ public sealed class DeskLuxAgentServer : IDisposable
 
     /// <summary>An interface name (letters and digits, at most 15) or an IPv4 address, as curl --interface takes.</summary>
     internal static bool IsValidSonosInterface(string value) =>
-        Regex.IsMatch(value, @"^[A-Za-z0-9]{1,15}$") || TryParseDottedQuad(value, out _);
+        Regex.IsMatch(value, @"^[A-Za-z0-9]{1,15}\z") || TryParseDottedQuad(value, out _);
 
     private static bool TryParseDottedQuad(string value, out byte[] bytes)
     {
@@ -2547,7 +2575,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 ["nits_offset"] = new JsonObject { ["type"] = "number" },
                 ["trim_offset"] = new JsonObject { ["type"] = "integer" },
                 ["push_to_peer"] = new JsonObject { ["type"] = "boolean" }
-            }, required: new[] { "action" }),
+            }, required: new[] { "action" }, destructive: true, idempotent: false),
 
         ToolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
             "List configured peer workstations, live-ping a configured, trusted peer (RTT), upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
@@ -2559,7 +2587,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 ["url"] = new JsonObject { ["type"] = "string" },
                 ["tailscale_ip"] = new JsonObject { ["type"] = "string" },
                 ["enabled"] = new JsonObject { ["type"] = "boolean" }
-            }, required: new[] { "action" }, openWorld: true),
+            }, required: new[] { "action" }, destructive: true, idempotent: false, openWorld: true),
 
         ToolDef("desklux_sync", "Control Multi-Display & Cross-Peer Sync",
             "Trigger immediate brightness synchronization, toggle automatic peer sync, configure primary luminance source, or push config to peer.",
@@ -2570,7 +2598,7 @@ public sealed class DeskLuxAgentServer : IDisposable
                 ["nits"] = new JsonObject { ["type"] = "number" },
                 ["show_osd"] = new JsonObject { ["type"] = "boolean" },
                 ["force"] = new JsonObject { ["type"] = "boolean" }
-            }, required: new[] { "action" }),
+            }, required: new[] { "action" }, destructive: true, idempotent: false),
 
         ToolDef("desklux_schedule", "Inspect & Configure Brightness Schedules",
             "Read, update, enable, disable, clear, or immediately apply circadian/time-of-day brightness schedules.",
@@ -2589,7 +2617,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("get", "set") },
                 ["updates"] = new JsonObject { ["type"] = "object" }
-            }, required: new[] { "action" }),
+            }, required: new[] { "action" }, destructive: true, idempotent: false),
 
         ToolDef("desklux_diagnostics", "Run Non-Destructive Display & Mesh Diagnostics",
             "Verify Win32 CCD/HDR, DDC/CI, WMI, BetterDisplay peer reachability, power helpers, and config validity.",
@@ -2629,13 +2657,25 @@ public sealed class DeskLuxAgentServer : IDisposable
         }
     };
 
+    /// <summary>A prompt argument used as nits: a finite number from 0 to 10000 (JSON number or numeric text), else the default.</summary>
+    internal static string PromptNitsArg(JsonObject args, string key, string fallback)
+    {
+        if (!args.TryGetPropertyValue(key, out var node) || node is not JsonValue v) return fallback;
+        double d;
+        if (v.GetValueKind() == JsonValueKind.Number) d = v.GetValue<double>();
+        else if (v.GetValueKind() == JsonValueKind.String && Regex.IsMatch(v.GetValue<string>(), @"^\s*[0-9]{1,5}(\.[0-9]{1,3})?\s*\z"))
+            d = double.Parse(v.GetValue<string>().Trim(), CultureInfo.InvariantCulture);
+        else return fallback;
+        return double.IsFinite(d) && d >= 0 && d <= 10000 ? d.ToString("0.###", CultureInfo.InvariantCulture) : fallback;
+    }
+
     private static JsonObject? GetPrompt(string name, JsonObject args)
     {
         switch (name)
         {
             case "match-desk-lighting":
             {
-                string nits = GetString(args, "target_nits") ?? "current reference display luminance";
+                string nits = PromptNitsArg(args, "target_nits", "current reference display luminance");
                 return new JsonObject
                 {
                     ["description"] = "Synchronize all desk displays to matching calibrated nits.",
@@ -2655,7 +2695,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }
             case "oled-night-mode":
             {
-                string nits = GetString(args, "nits") ?? "90";
+                string nits = PromptNitsArg(args, "nits", "90");
                 return new JsonObject
                 {
                     ["description"] = "Switch all displays to low-glare OLED night mode.",
@@ -2675,7 +2715,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }
             case "calibrate-displays":
             {
-                string anchor = GetString(args, "anchor_nits") ?? "240";
+                string anchor = PromptNitsArg(args, "anchor_nits", "240");
                 return new JsonObject
                 {
                     ["description"] = "Calibrate multi-display nits curves at an anchor point and sync to peer.",

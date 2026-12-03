@@ -551,7 +551,8 @@ def sleep_peer_displays(dry_run: bool = False, timeout: float = 2.5, keep_awake:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "remote_duration_ms": body.get("duration_ms"),
             "stdout": (body.get("stdout") or "").strip(),
-            "stderr": (body.get("stderr") or "").strip(),
+            # The peer's stderr is not passed on (it reaches agents as tool output); a fixed code is.
+            "stderr": "" if body.get("ok") else "peer_exec_failed",
         }
     except (urllib.error.URLError, socket.timeout, TimeoutError) as exc:
         return {

@@ -1279,6 +1279,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             guard !preset.isEmpty, let nits = Self.doubleArg(args, "nits") else {
                 return (false, ["ok": false, "error": "missing_preset_or_nits"])
             }
+            guard Self.isSafeName(preset) else { return (false, Self.invalidName("preset")) }
             let clean = min(max(nits.rounded(), 15.0), 500.0)
             cfg.presets[preset] = clean
             cfg.save()
@@ -1542,6 +1543,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             guard !name.isEmpty, !url.isEmpty else {
                 return (false, ["ok": false, "error": "missing_name_or_url"])
             }
+            guard Self.isSafeName(name) else { return (false, Self.invalidName("name")) }
             if let urlError = MeshTokenGuard.validatePeerURL(url) {
                 return (false, ["ok": false, "error": urlError, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."])
             }
@@ -1694,6 +1696,14 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                         return (false, ["ok": false, "error": "invalid_time_format", "time": t])
                     }
                     let n = min(max((Self.doubleArg(obj, "nits") ?? 200).rounded(), 15.0), 500.0)
+                    for key in ["preset", "label"] {
+                        if let raw = obj[key], !(raw is NSNull) {
+                            let text = raw as? String
+                            if text != "" && !Self.isSafeName(text) {
+                                return (false, Self.invalidName("entries[\(next.count)].\(key)"))
+                            }
+                        }
+                    }
                     next.append(ScheduleEntryConfig(
                         time: String(format: "%02d:%02d", hh, mm),
                         nits: n,
@@ -1742,6 +1752,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 "hint": "Agent guardrails (agent_* settings) can only be changed by the user, by editing config.json.",
             ])
         }
+        if let v = Self.strArg(updates, "local_name")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !Self.isSafeName(v) {
+            return (false, Self.invalidName("local_name"))
+        }
         if let v = Self.strArg(updates, "sonos_ip")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty, !Self.isAllowedSonosIp(v) {
             return (false, ["ok": false, "error": "invalid_sonos_ip", "hint": "sonos_ip must be an IPv4 address in 10/8, 172.16/12, 192.168/16 or 169.254/16 (or empty to clear)."])
         }
@@ -1761,6 +1774,21 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         coordinator.legionBridge.reloadCredentials(config: cfg)
         notifyMutated()
         return (true, ["ok": true, "action": "set", "changed": changed, "config": sanitizedConfigDict()])
+    }
+
+    /// Names and labels an agent can store (preset names, schedule labels and presets, peer names,
+    /// local_name) are returned in later status output that other agents read, so they are kept to a
+    /// short, plain pattern that cannot carry instructions or markup.
+    static func isSafeName(_ value: String?) -> Bool {
+        guard let value, (1...40).contains(value.unicodeScalars.count) else { return false }
+        return value.unicodeScalars.allSatisfy { s in
+            ("A"..."Z").contains(s) || ("a"..."z").contains(s) || ("0"..."9").contains(s) || s == " " || s == "_" || s == "." || s == "-"
+        }
+    }
+
+    static func invalidName(_ field: String) -> [String: Any] {
+        ["ok": false, "error": "invalid_name", "field": field,
+         "hint": "Names and labels must be 1-40 characters of letters, digits, space, '_', '.' or '-'."]
     }
 
     /// Sonos targets (desk-off's SOAP mute on port 1400) must be dotted-quad IPv4 literals on a private LAN
@@ -2138,7 +2166,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "nits_offset": ["type": "number"],
                     "trim_offset": ["type": "integer"],
                     "push_to_peer": ["type": "boolean"],
-                ], required: ["action"]),
+                ], required: ["action"], destructive: true, idempotent: false),
         toolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
                 "List configured peer workstations, live-ping a configured, trusted peer (RTT), upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
                 [
@@ -2148,7 +2176,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "url": ["type": "string"],
                     "tailscale_ip": ["type": "string"],
                     "enabled": ["type": "boolean"],
-                ], required: ["action"], openWorld: true),
+                ], required: ["action"], destructive: true, idempotent: false, openWorld: true),
         toolDef("desklux_sync", "Control Multi-Display & Cross-Peer Sync",
                 "Trigger immediate synchronization, toggle auto-sync, set primary source, or push config to peer.",
                 [
@@ -2157,7 +2185,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "nits": ["type": "number"],
                     "show_osd": ["type": "boolean"],
                     "force": ["type": "boolean"],
-                ], required: ["action"]),
+                ], required: ["action"], destructive: true, idempotent: false),
         toolDef("desklux_schedule", "Inspect & Configure Brightness Schedules",
                 "Read, update, enable, disable, clear, or immediately apply circadian/time-of-day brightness schedules.",
                 [
@@ -2172,7 +2200,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                 [
                     "action": ["type": "string", "enum": ["get", "set"]],
                     "updates": ["type": "object"],
-                ], required: ["action"]),
+                ], required: ["action"], destructive: true, idempotent: false),
         toolDef("desklux_diagnostics", "Run Non-Destructive Display & Mesh Diagnostics",
                 "Verify BetterDisplay loopback TCP, peer reachability, power helpers, and config validity.",
                 ["check_peer": ["type": "boolean"]], readOnly: true),
@@ -2191,22 +2219,35 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         ["name": "calibrate-displays", "description": "Guided multi-display anchor calibration and cross-peer curve sync.", "arguments": [["name": "anchor_nits", "required": false]]],
     ]
 
+    /// A prompt argument used as nits: a finite number from 0 to 10000 (JSON number or numeric text), else the default.
+    static func promptNitsArg(_ args: [String: Any], _ key: String, _ fallback: String) -> String {
+        var value: Double?
+        if let n = args[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            value = n.doubleValue
+        } else if let s = (args[key] as? String)?.trimmingCharacters(in: .whitespaces),
+                  s.range(of: "^[0-9]{1,5}(\\.[0-9]{1,3})?$", options: .regularExpression) != nil {
+            value = Double(s)
+        }
+        guard let v = value, v.isFinite, v >= 0, v <= 10000 else { return fallback }
+        return v == v.rounded() ? String(Int(v)) : String(format: "%.3g", v)
+    }
+
     private static func getPrompt(name: String, args: [String: Any]) -> [String: Any]? {
         switch name {
         case "match-desk-lighting":
-            let nits = strArg(args, "target_nits") ?? "current reference display luminance"
+            let nits = promptNitsArg(args, "target_nits", "current reference display luminance")
             return [
                 "description": "Synchronize all desk displays to matching calibrated nits.",
                 "messages": [["role": "user", "content": ["type": "text", "text": "Call desklux_status to inspect all displays, then match every active monitor to \(nits) using desklux_brightness (match_all or set_nits) and confirm peer sync succeeded."]]],
             ]
         case "oled-night-mode":
-            let nits = strArg(args, "nits") ?? "90"
+            let nits = promptNitsArg(args, "nits", "90")
             return [
                 "description": "Switch all displays to low-glare OLED night mode.",
                 "messages": [["role": "user", "content": ["type": "text", "text": "Call desklux_preset(action='apply', preset='night_oled') or smoothly ramp to \(nits) nits via desklux_brightness(action='ramp', nits=\(nits)), then verify all displays via desklux_status."]]],
             ]
         case "calibrate-displays":
-            let anchor = strArg(args, "anchor_nits") ?? "240"
+            let anchor = promptNitsArg(args, "anchor_nits", "240")
             return [
                 "description": "Calibrate multi-display nits curves at an anchor point and sync to peer.",
                 "messages": [["role": "user", "content": ["type": "text", "text": "Read current curves with desklux_calibration(action='get'), jump all displays to \(anchor) nits with desklux_brightness(action='set_nits', nits=\(anchor)), guide visual matching across Swift, Retina, and Legion, then save and sync via desklux_calibration(action='upsert_anchor', push_to_peer=true)."]]],

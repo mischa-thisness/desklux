@@ -107,6 +107,9 @@ public sealed class PeerMacBridge
     private string NotConfiguredDetail =>
         TokenWithheld ? MeshTokenGuard.UntrustedDetail : "Peer mesh credentials missing";
 
+    internal const string PeerExecFailedDetail = "peer_exec_failed";
+    internal const string PeerRequestFailedDetail = "peer_request_failed";
+
     public void ClearOfflineCooldown()
     {
         lock (_lock) _offlineCooldownUntilUtc = DateTime.MinValue;
@@ -434,16 +437,17 @@ public sealed class PeerMacBridge
             using var doc = JsonDocument.Parse(body);
             bool ok = doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean();
             string stdout = doc.RootElement.TryGetProperty("stdout", out var outEl) ? (outEl.GetString() ?? "") : "";
-            string stderr = doc.RootElement.TryGetProperty("stderr", out var errEl) ? (errEl.GetString() ?? "") : "";
-            return (ok, stdout, string.IsNullOrWhiteSpace(stderr) ? (ok ? "" : "peer exec failed") : stderr.Trim());
+            // The peer's stderr is not passed on: it ends up in tool results that agents read, so a
+            // compromised peer could use it to plant instructions. Callers get a fixed code instead.
+            return (ok, stdout, ok ? "" : PeerExecFailedDetail);
         }
         catch (TaskCanceledException)
         {
             return (false, "", $"{peerLabel} unreachable/timeout");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            return (false, "", ex.Message);
+            return (false, "", PeerRequestFailedDetail);
         }
     }
 }
