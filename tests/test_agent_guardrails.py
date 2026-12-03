@@ -122,3 +122,35 @@ def test_dry_run_honours_power_and_lock_gates(core, mcp):
     assert not ok and res["error"] == "workstation_lock_disabled_by_config"
     ok, res = call_tool(core, "desklux_display_power", {"action": "desk_off", "dry_run": True})
     assert ok and res["dry_run"] is True
+
+
+# --- SEC-9: numeric arguments must be finite JSON numbers ----------------------------------------
+
+@pytest.mark.parametrize("tool,args,field", [
+    ("desklux_brightness", {"action": "set_nits", "nits": "nan"}, "nits"),
+    ("desklux_brightness", {"action": "set_nits", "nits": "200"}, "nits"),
+    ("desklux_brightness", {"action": "set_nits", "nits": float("nan")}, "nits"),
+    ("desklux_brightness", {"action": "set_nits", "nits": float("inf")}, "nits"),
+    ("desklux_brightness", {"action": "set_nits", "nits": True}, "nits"),
+    ("desklux_brightness", {"action": "set_percent", "percent": "Infinity"}, "percent"),
+    ("desklux_brightness", {"action": "ramp", "nits": 200, "duration_ms": 1e400}, "duration_ms"),
+    ("desklux_brightness", {"action": "step", "delta": 10 ** 400}, "delta"),
+    ("desklux_display_power", {"action": "status", "delay_ms": "1e300"}, "delay_ms"),
+    ("desklux_preset", {"action": "save", "preset": "x", "nits": [200]}, "nits"),
+    ("desklux_calibration", {"action": "set_trim", "nits_scale": "NaN"}, "nits_scale"),
+    ("desklux_calibration", {"action": "set_curve", "display": "legion", "curve": [[15, 5], [500, "nan"]]}, "curve[1][1]"),
+    ("desklux_schedule", {"action": "set", "entries": [{"time": "08:00", "nits": "nan"}]}, "entries[0].nits"),
+    ("desklux_sync", {"action": "trigger_sync", "nits": "-inf"}, "nits"),
+])
+def test_non_finite_or_non_numeric_numbers_are_rejected(core, mcp, tool, args, field):
+    before = mcp.load_config()
+    ok, res = call_tool(core, tool, args)
+    assert not ok and res["error"] == "invalid_number" and res["field"] == field
+    assert mcp.load_config() == before
+
+
+def test_large_finite_numbers_are_clamped_not_crashing(core):
+    ok, res = call_tool(core, "desklux_display_power", {"action": "displays_off_awake", "dry_run": True, "delay_ms": 1e300})
+    assert ok and res["delay_ms"] == 10000
+    ok, res = call_tool(core, "desklux_brightness", {"action": "ramp", "nits": 200, "steps": -1e300, "duration_ms": 1e300})
+    assert ok and res["steps"] == 2 and res["duration_ms"] == 5000

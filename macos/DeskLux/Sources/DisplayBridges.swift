@@ -586,8 +586,10 @@ final class PeerLegionBridge: Sendable {
         if respectCooldown && isInCooldown() {
             return (false, 0, "\(peerLabel) offline")
         }
+        // Int(Double) traps on NaN or out-of-range values; never let one reach it.
+        guard nits.isFinite else { return (false, 0, "invalid nits value") }
         let t0 = Date()
-        let intNits = Int(nits.rounded())
+        let intNits = Int(min(max(nits, 0), 10_000).rounded())
         var setArgs = ["set", String(intNits), "--local", "--json"]
         if let disp = Self.sanitizeDisplay(onlyDisplay) {
             setArgs += ["--display", disp]

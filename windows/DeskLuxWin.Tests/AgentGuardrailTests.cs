@@ -127,4 +127,30 @@ public sealed class AgentGuardrailTests : IDisposable
         Assert.Equal(400, s2);
         Assert.Equal("workstation_lock_disabled_by_config", lockErr!["error"]!.GetValue<string>());
     }
+
+    [Theory]
+    [InlineData("api/v1/brightness", "{\"action\":\"set_nits\",\"nits\":\"NaN\"}", "nits")]
+    [InlineData("api/v1/brightness", "{\"action\":\"set_nits\",\"nits\":\"200\"}", "nits")]
+    [InlineData("api/v1/brightness", "{\"action\":\"set_nits\",\"nits\":true}", "nits")]
+    [InlineData("api/v1/brightness", "{\"action\":\"ramp\",\"nits\":200,\"duration_ms\":1e400}", "duration_ms")]
+    [InlineData("api/v1/power", "{\"action\":\"status\",\"delay_ms\":\"1e300\"}", "delay_ms")]
+    [InlineData("api/v1/calibration", "{\"action\":\"set_curve\",\"display\":\"legion\",\"curve\":[[15,5],[500,\"nan\"]]}", "curve[1][1]")]
+    [InlineData("api/v1/schedule", "{\"action\":\"set\",\"entries\":[{\"time\":\"08:00\",\"nits\":\"Infinity\"}]}", "entries[0].nits")]
+    [InlineData("api/v1/preset", "{\"action\":\"save\",\"preset\":\"x\",\"nits\":[200]}", "nits")]
+    public async Task NonFiniteOrNonNumericNumbersAreRejected(string route, string json, string field)
+    {
+        string before = DeskLuxConfig.Load().ToJson();
+        var (status, body) = await SendRaw(route, json);
+        Assert.Equal(400, status);
+        Assert.Equal("invalid_number", body!["error"]!.GetValue<string>());
+        Assert.Equal(field, body["field"]!.GetValue<string>());
+        Assert.Equal(before, DeskLuxConfig.Load().ToJson());
+    }
+
+    [Fact]
+    public void FiniteNumbersPassValidation()
+    {
+        var args = JsonNode.Parse("{\"nits\":200,\"delay_ms\":1e300,\"delta\":-3,\"curve\":[[15,5.5],[500,100]],\"entries\":[{\"time\":\"08:00\",\"nits\":120}]}")!.AsObject();
+        Assert.Null(DeskLuxAgentServer.FirstInvalidNumber(args));
+    }
 }

@@ -29,6 +29,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import math
 import os
 import platform
 import queue
@@ -845,6 +846,53 @@ CURVE_CHANGE_HINT = (
 )
 
 
+# Every numeric tool argument must be a finite JSON number: no strings ("nan", "1e3"), no booleans,
+# no NaN/Infinity literals (which Python's json module accepts). Checked once in execute_tool, so
+# no handler ever sees such a value; a violation is answered with 400 invalid_number.
+NUMERIC_ARG_KEYS = (
+    "nits", "percent", "delta", "nits_delta", "duration_ms", "steps", "delay_ms",
+    "reference_nits", "raw_value", "legion_wmi", "swift_sdr_percent", "retina_measured_nits",
+    "nits_scale", "nits_offset", "trim_offset",
+)
+
+
+class InvalidNumberError(ValueError):
+    def __init__(self, field: str) -> None:
+        super().__init__(f"{field} must be a finite number")
+        self.field = field
+
+
+def require_finite_number(value: Any, field: str) -> float:
+    """value as a float when it is a finite JSON number, else InvalidNumberError."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidNumberError(field)
+    try:
+        f = float(value)
+    except OverflowError:
+        raise InvalidNumberError(field) from None
+    if not math.isfinite(f):
+        raise InvalidNumberError(field)
+    return f
+
+
+def validate_numeric_args(args: Dict[str, Any]) -> None:
+    """Raise InvalidNumberError for the first numeric tool argument that is not a finite JSON number."""
+    for key in NUMERIC_ARG_KEYS:
+        if args.get(key) is not None:
+            require_finite_number(args[key], key)
+    entries = args.get("entries")
+    if isinstance(entries, list):
+        for i, entry in enumerate(entries):
+            if isinstance(entry, dict) and entry.get("nits") is not None:
+                require_finite_number(entry["nits"], f"entries[{i}].nits")
+    curve = args.get("curve")
+    if isinstance(curve, list):
+        for i, point in enumerate(curve):
+            if isinstance(point, list):
+                for j, v in enumerate(point[:2]):
+                    require_finite_number(v, f"curve[{i}][{j}]")
+
+
 def validate_agent_curve(
     new_curve: List[List[float]],
     stored_curve: List[List[float]],
@@ -1656,7 +1704,7 @@ class DeskLuxAgentCore:
         if force and force_allowed:
             return None
         lo, hi = float(cfg["agentMinNits"]), float(cfg["agentMaxNits"])
-        if nits < lo or nits > hi:
+        if not math.isfinite(nits) or nits < lo or nits > hi:
             err: Dict[str, Any] = {
                 "ok": False,
                 "error": "nits_out_of_agent_bounds",
@@ -1691,10 +1739,13 @@ class DeskLuxAgentCore:
         if disabled is not None:
             return False, disabled
         try:
+            validate_numeric_args(args)
             return self._dispatch_tool(name, args)
         except ConfigUnreadableError as exc:
             return False, _config_unreadable_payload(str(exc))
-        except (ValueError, TypeError) as exc:
+        except InvalidNumberError as exc:
+            return False, {"ok": False, "error": "invalid_number", "field": exc.field, "hint": "Numeric arguments must be finite JSON numbers, not strings."}
+        except (ValueError, TypeError, OverflowError) as exc:
             # For example {"nits": "abc"}: a client error, answered instead of dropping the request.
             return False, {"ok": False, "error": "invalid_arguments", "detail": str(exc)}
 
@@ -3277,6 +3328,20 @@ def run_self_test() -> int:
             assert (not ok) and d_err["error"] == "workstation_lock_disabled_by_config", "dry_run skipped the lock gate"
             ok, _ = call_tool("desklux_calibration", {"action": "reset", "display": "legion"})
             assert ok
+
+            # Numbers: only finite JSON numbers are accepted (no strings, NaN/Infinity, booleans)
+            for bad_args in (
+                {"action": "set_nits", "nits": "nan"},
+                {"action": "set_nits", "nits": float("nan")},
+                {"action": "set_nits", "nits": True},
+                {"action": "ramp", "nits": 200, "duration_ms": float("inf")},
+            ):
+                ok, n_err = call_tool("desklux_brightness", bad_args)
+                assert (not ok) and n_err["error"] == "invalid_number", f"Non-finite number accepted: {bad_args}"
+            ok, n_err = call_tool("desklux_display_power", {"action": "status", "delay_ms": "1e300"})
+            assert (not ok) and n_err["error"] == "invalid_number" and n_err["field"] == "delay_ms"
+            ok, n_ok = call_tool("desklux_display_power", {"action": "displays_off_awake", "dry_run": True, "delay_ms": 1e300})
+            assert ok and n_ok["delay_ms"] == 10000
 
             ok, pr_save = call_tool("desklux_preset", {"action": "save", "preset": "coding", "nits": 195})
             assert ok and pr_save["nits"] == 195

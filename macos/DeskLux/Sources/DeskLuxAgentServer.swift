@@ -1015,7 +1015,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         // force bypasses the bounds only when the user opted in by hand (agentAllowForce in config.json);
         // desklux_config cannot change that key or the bounds themselves.
         if force && cfg.agentAllowForce { return nil }
-        if nits < cfg.agentMinNits || nits > cfg.agentMaxNits {
+        if !nits.isFinite || nits < cfg.agentMinNits || nits > cfg.agentMaxNits {
             return [
                 "ok": false,
                 "error": "nits_out_of_agent_bounds",
@@ -1105,6 +1105,14 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         // Kill switch lives in the shared dispatcher so every transport honours it.
         if let disabled = Self.agentDisabledPayload(DeskLuxConfig.load()) {
             return (false, disabled)
+        }
+        if let badField = Self.firstInvalidNumber(args) {
+            return (false, [
+                "ok": false,
+                "error": "invalid_number",
+                "field": badField,
+                "hint": "Numeric arguments must be finite JSON numbers, not strings.",
+            ])
         }
 
         let refusedBefore = DeskLuxConfig.refusedSaveCount
@@ -2207,19 +2215,48 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return nil
     }
 
-    private static func intArg(_ dict: [String: Any], _ key: String) -> Int? {
-        if let i = dict[key] as? Int { return i }
-        if let d = dict[key] as? Double { return Int(d.rounded()) }
-        if let s = dict[key] as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+    /// Numeric tool arguments; each must be a finite JSON number (checked once in executeTool).
+    static let numericArgKeys = [
+        "nits", "percent", "delta", "nits_delta", "duration_ms", "steps", "delay_ms",
+        "reference_nits", "raw_value", "legion_wmi", "swift_sdr_percent", "retina_measured_nits",
+        "nits_scale", "nits_offset", "trim_offset",
+    ]
+
+    /// Name of the first numeric argument that is present but not a finite JSON number, otherwise nil.
+    static func firstInvalidNumber(_ args: [String: Any]) -> String? {
+        for key in numericArgKeys {
+            if let v = args[key], !(v is NSNull), toDouble(v) == nil { return key }
+        }
+        if let entries = args["entries"] as? [Any] {
+            for (i, item) in entries.enumerated() {
+                if let e = item as? [String: Any], let v = e["nits"], !(v is NSNull), toDouble(v) == nil {
+                    return "entries[\(i)].nits"
+                }
+            }
+        }
+        if let curve = args["curve"] as? [Any] {
+            for (i, item) in curve.enumerated() {
+                guard let pair = item as? [Any] else { continue }
+                for j in 0..<min(2, pair.count) where toDouble(pair[j]) == nil {
+                    return "curve[\(i)][\(j)]"
+                }
+            }
+        }
         return nil
     }
 
+    private static func intArg(_ dict: [String: Any], _ key: String) -> Int? {
+        guard let d = toDouble(dict[key]) else { return nil }
+        // Clamp before converting: Int(Double) traps for values outside Int's range.
+        return Int(min(max(d, -1_000_000_000), 1_000_000_000).rounded())
+    }
+
+    /// The value as a Double only when it is a finite JSON number: strings ("nan", "200"), booleans
+    /// and non-finite values are refused (Double("nan") and Int(1e300) would otherwise get through or trap).
     private static func toDouble(_ val: Any?) -> Double? {
-        if let d = val as? Double { return d }
-        if let i = val as? Int { return Double(i) }
-        if let n = val as? NSNumber { return n.doubleValue }
-        if let s = val as? String { return Double(s.trimmingCharacters(in: .whitespaces)) }
-        return nil
+        guard let n = val as? NSNumber, CFGetTypeID(n as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
+        let d = n.doubleValue
+        return d.isFinite ? d : nil
     }
 
     private static func doubleArg(_ dict: [String: Any], _ key: String) -> Double? {

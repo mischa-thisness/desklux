@@ -239,7 +239,15 @@ def test_invalid_tool_argument_is_a_400_not_a_reset(live):
     body = b'{"action":"set_nits","nits":"abc"}'
     resp = raw_request(port, b"POST /api/v1/brightness HTTP/1.1\r\nHost: 127.0.0.1\r\n" + AUTH
                        + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-    assert status_of(resp) == 400 and b"invalid_arguments" in resp
+    assert status_of(resp) == 400 and b"invalid_number" in resp
+
+
+def test_nan_literal_in_body_is_a_400(live):
+    _, port = live()
+    body = b'{"action":"status","delay_ms":NaN}'
+    resp = raw_request(port, b"POST /api/v1/power HTTP/1.1\r\nHost: 127.0.0.1\r\n" + AUTH
+                       + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+    assert status_of(resp) == 400 and b"invalid_number" in resp
 
 
 def test_handler_error_becomes_500(live, mcp, env):

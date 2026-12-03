@@ -1203,6 +1203,17 @@ public sealed class DeskLuxAgentServer : IDisposable
         if (AgentDisabledPayload(DeskLuxConfig.Load()) is { } disabledPayload)
             return (false, disabledPayload);
 
+        if (FirstInvalidNumber(args) is string badField)
+        {
+            return (false, new
+            {
+                ok = false,
+                error = "invalid_number",
+                field = badField,
+                hint = "Numeric arguments must be finite JSON numbers, not strings."
+            });
+        }
+
         int refusedBefore = DeskLuxConfig.RefusedSaveCount;
         var result = await DispatchToolAsync(name, args).ConfigureAwait(false);
         if (result.Ok && DeskLuxConfig.RefusedSaveCount != refusedBefore)
@@ -1276,7 +1287,7 @@ public sealed class DeskLuxAgentServer : IDisposable
         // force bypasses the bounds only when the user opted in by hand (agentAllowForce in config.json);
         // desklux_config cannot change that key or the bounds themselves.
         if (force && cfg.AgentAllowForce) return (true, null);
-        if (requestedNits < cfg.AgentMinNits || requestedNits > cfg.AgentMaxNits)
+        if (!double.IsFinite(requestedNits) || requestedNits < cfg.AgentMinNits || requestedNits > cfg.AgentMaxNits)
         {
             return (false, new
             {
@@ -1740,8 +1751,8 @@ public sealed class DeskLuxAgentServer : IDisposable
             foreach (var item in curveArr)
             {
                 if (item is JsonArray pair && pair.Count >= 2 &&
-                    double.TryParse(pair[0]?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double x) &&
-                    double.TryParse(pair[1]?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double y))
+                    TryFiniteNumber(pair[0], out double x) &&
+                    TryFiniteNumber(pair[1], out double y))
                 {
                     parsedCurve.Add(new[] { Math.Clamp(Math.Round(x, 1), 15.0, 500.0), Math.Clamp(Math.Round(y, 1), 0.0, 100.0) });
                 }
@@ -2907,29 +2918,70 @@ public sealed class DeskLuxAgentServer : IDisposable
     private static string? GetString(JsonObject o, string key) =>
         o.TryGetPropertyValue(key, out var n) && n != null ? n.ToString() : null;
 
-    private static int? GetInt(JsonObject o, string key)
+    /// <summary>Numeric tool arguments; each must be a finite JSON number (checked once in ExecuteToolAsync).</summary>
+    internal static readonly string[] NumericArgKeys =
     {
-        if (!o.TryGetPropertyValue(key, out var n) || n == null) return null;
-        if (n is JsonValue v)
+        "nits", "percent", "delta", "nits_delta", "duration_ms", "steps", "delay_ms",
+        "reference_nits", "raw_value", "legion_wmi", "swift_sdr_percent", "retina_measured_nits",
+        "nits_scale", "nits_offset", "trim_offset"
+    };
+
+    /// <summary>The value as a double when it is a finite JSON number (not a string, boolean or NaN/Infinity).</summary>
+    private static bool TryFiniteNumber(JsonNode? node, out double value)
+    {
+        value = 0;
+        if (node is not JsonValue v || v.GetValueKind() != JsonValueKind.Number) return false;
+        if (!v.TryGetValue<double>(out double d))
         {
-            if (v.TryGetValue<int>(out int iv)) return iv;
-            if (v.TryGetValue<double>(out double dv)) return (int)Math.Round(dv);
-            if (v.TryGetValue<string>(out var sv) && int.TryParse(sv, NumberStyles.Integer, CultureInfo.InvariantCulture, out int piv)) return piv;
+            if (v.TryGetValue<int>(out int i)) d = i;
+            else if (v.TryGetValue<long>(out long l)) d = l;
+            else if (v.TryGetValue<decimal>(out decimal m)) d = (double)m;
+            else return false;
+        }
+        if (!double.IsFinite(d)) return false;
+        value = d;
+        return true;
+    }
+
+    /// <summary>Name of the first numeric argument that is present but not a finite JSON number, otherwise null.</summary>
+    internal static string? FirstInvalidNumber(JsonObject args)
+    {
+        foreach (var key in NumericArgKeys)
+        {
+            if (args.TryGetPropertyValue(key, out var n) && n != null && !TryFiniteNumber(n, out _))
+                return key;
+        }
+        if (args["entries"] is JsonArray entries)
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (entries[i] is JsonObject e && e.TryGetPropertyValue("nits", out var n) && n != null && !TryFiniteNumber(n, out _))
+                    return $"entries[{i}].nits";
+            }
+        }
+        if (args["curve"] is JsonArray curve)
+        {
+            for (int i = 0; i < curve.Count; i++)
+            {
+                if (curve[i] is not JsonArray pair) continue;
+                for (int j = 0; j < Math.Min(2, pair.Count); j++)
+                {
+                    if (!TryFiniteNumber(pair[j], out _)) return $"curve[{i}][{j}]";
+                }
+            }
         }
         return null;
     }
 
-    private static double? GetDouble(JsonObject o, string key)
+    private static int? GetInt(JsonObject o, string key)
     {
-        if (!o.TryGetPropertyValue(key, out var n) || n == null) return null;
-        if (n is JsonValue v)
-        {
-            if (v.TryGetValue<double>(out double dv)) return dv;
-            if (v.TryGetValue<int>(out int iv)) return iv;
-            if (v.TryGetValue<string>(out var sv) && double.TryParse(sv, NumberStyles.Float, CultureInfo.InvariantCulture, out double pdv)) return pdv;
-        }
-        return null;
+        if (!o.TryGetPropertyValue(key, out var n) || !TryFiniteNumber(n, out double d)) return null;
+        // Clamp before converting: a cast of a value outside int's range is undefined, not an error.
+        return (int)Math.Round(Math.Clamp(d, -1_000_000_000.0, 1_000_000_000.0));
     }
+
+    private static double? GetDouble(JsonObject o, string key) =>
+        o.TryGetPropertyValue(key, out var n) && TryFiniteNumber(n, out double d) ? d : null;
 
     private static bool GetBool(JsonObject o, string key, bool def) => GetNullableBool(o, key) ?? def;
 
