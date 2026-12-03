@@ -101,6 +101,34 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return (true, false)
     }
 
+    /// True for a browser request issued by another site (Sec-Fetch-Site other than none / same-origin).
+    static func isBrowserCrossSite(_ secFetchSite: String?) -> Bool {
+        guard let site = secFetchSite?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
+        return site != "none" && site != "same-origin"
+    }
+
+    /// DNS-rebinding defence: a Host that is a DNS name other than localhost needs the API token.
+    /// A rebinding page reaches the server under an attacker-controlled name and cannot send the token,
+    /// while IP-literal and localhost Hosts cannot be rebound. Names used on purpose (e.g. behind
+    /// `tailscale serve`) keep working because those callers authenticate.
+    static func isHostAllowed(_ hostHeader: String?, tokenValid: Bool) -> Bool {
+        guard let raw = hostHeader, !tokenValid else { return true }
+        var h = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        if h.hasPrefix("[") {
+            if let end = h.firstIndex(of: "]") {
+                h = String(h[h.index(after: h.startIndex)..<end])
+            }
+        } else if h.filter({ $0 == ":" }).count == 1, let colon = h.firstIndex(of: ":") {
+            h = String(h[..<colon])
+        }
+        while h.hasSuffix(".") { h.removeLast() }
+        if h == "localhost" { return true }
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        // inet_pton accepts only dotted-quad IPv4 and standard IPv6 text, never shorthand like "0x7f.1".
+        return inet_pton(AF_INET, h, &v4) == 1 || inet_pton(AF_INET6, h, &v6) == 1
+    }
+
     static func formatMcpClientConfig(client: String = "http") -> String {
         let cfg = DeskLuxConfig.load()
         let p = cfg.effectiveMcpPort()
@@ -362,11 +390,17 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         var hasOrigin = false
         var authHeaderPresent = false
         var token: String?
+        var hostHeader: String?
+        var secFetchSite: String?
         for ln in lines.dropFirst() {
             if ln.isEmpty { break }
             let low = ln.lowercased()
             if low.hasPrefix("origin:") {
                 hasOrigin = true
+            } else if low.hasPrefix("host:") {
+                hostHeader = ln.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
+            } else if low.hasPrefix("sec-fetch-site:") {
+                secFetchSite = ln.dropFirst("sec-fetch-site:".count).trimmingCharacters(in: .whitespaces)
             } else if low.hasPrefix("authorization:") {
                 authHeaderPresent = true
                 let val = ln.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
@@ -387,11 +421,26 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return
         }
 
+        // Cross-site browser GETs (<img>, no-cors fetch) carry no Origin but do carry Sec-Fetch-Site.
+        if Self.isBrowserCrossSite(secFetchSite) {
+            sendHTTP(fd, status: 403, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"browser_request_forbidden\"}".utf8),
+                     headOnly: method == "HEAD")
+            return
+        }
+
         let cfg = DeskLuxConfig.load()
-        guard Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg).allowed else {
+        let auth = Self.authorizeRequest(isLoopback: isLoopback, token: token, authHeaderPresent: authHeaderPresent, cfg: cfg)
+        guard auth.allowed else {
             sendHTTP(fd, status: 401, contentType: "application/json",
                      body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8),
                      extraHeaders: ["WWW-Authenticate": "Bearer"],
+                     headOnly: method == "HEAD")
+            return
+        }
+        guard Self.isHostAllowed(hostHeader, tokenValid: auth.tokenValid) else {
+            sendHTTP(fd, status: 403, contentType: "application/json",
+                     body: Data("{\"ok\":false,\"error\":\"host_not_allowed\"}".utf8),
                      headOnly: method == "HEAD")
             return
         }

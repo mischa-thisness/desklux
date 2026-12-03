@@ -150,6 +150,42 @@ public sealed class DeskLuxAgentServer : IDisposable
         return (true, false);
     }
 
+    /// <summary>True for a browser request issued by another site (Sec-Fetch-Site other than none / same-origin).</summary>
+    internal static bool IsBrowserCrossSite(string? secFetchSite) =>
+        secFetchSite != null &&
+        !secFetchSite.Trim().Equals("none", StringComparison.OrdinalIgnoreCase) &&
+        !secFetchSite.Trim().Equals("same-origin", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// DNS-rebinding defence: a Host that is a DNS name other than localhost needs the API token.
+    /// A rebinding page reaches the server under an attacker-controlled name and cannot send the token,
+    /// while IP-literal and localhost Hosts cannot be rebound. Names used on purpose (e.g. behind
+    /// `tailscale serve`) keep working because those callers authenticate.
+    /// </summary>
+    internal static bool IsHostAllowed(string? hostHeader, bool tokenValid)
+    {
+        if (hostHeader == null || tokenValid) return true;
+        string h = hostHeader.Trim().ToLowerInvariant();
+        if (h.StartsWith('['))
+        {
+            int end = h.IndexOf(']');
+            h = end > 0 ? h[1..end] : h;
+        }
+        else if (h.Count(ch => ch == ':') == 1)
+        {
+            h = h[..h.IndexOf(':')];
+        }
+        h = h.TrimEnd('.');
+        if (h == "localhost") return true;
+        return IPAddress.TryParse(h, out var ip) && IsCanonicalIpLiteral(h, ip);
+    }
+
+    // IPAddress.TryParse also accepts shorthand such as "1" or "0x7f.1"; only plain dotted-quad IPv4
+    // and IPv6 literals count, matching what browsers send for an IP-literal URL.
+    private static bool IsCanonicalIpLiteral(string text, IPAddress ip) =>
+        ip.AddressFamily == AddressFamily.InterNetworkV6 ||
+        (text.Split('.').Length == 4 && text.Split('.').All(p => p.Length is > 0 and <= 3 && p.All(char.IsAsciiDigit)));
+
     // -----------------------------------------------------------------------
     // TCP HTTP & SSE Loop
     // -----------------------------------------------------------------------
@@ -372,9 +408,19 @@ public sealed class DeskLuxAgentServer : IDisposable
                     return;
                 }
 
+                // Cross-site browser GETs (<img>, no-cors fetch) carry no Origin but do carry Sec-Fetch-Site.
+                if (IsBrowserCrossSite(reqHeaders.GetValueOrDefault("Sec-Fetch-Site")))
+                {
+                    await WriteHttpResponseAsync(
+                        stream, 403, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"browser_request_forbidden\"}"),
+                        null, method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
                 var cfg = DeskLuxConfig.Load();
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-                var (allowed, _) = AuthorizeRequest(remoteIp, token, authHeaderPresent, cfg);
+                var (allowed, tokenValid) = AuthorizeRequest(remoteIp, token, authHeaderPresent, cfg);
                 if (!allowed)
                 {
                     await WriteHttpResponseAsync(
@@ -382,6 +428,15 @@ public sealed class DeskLuxAgentServer : IDisposable
                         Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}"),
                         new Dictionary<string, string> { ["WWW-Authenticate"] = "Bearer" },
                         method == "HEAD", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (!IsHostAllowed(reqHeaders.GetValueOrDefault("Host"), tokenValid))
+                {
+                    await WriteHttpResponseAsync(
+                        stream, 403, "application/json",
+                        Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"host_not_allowed\"}"),
+                        null, method == "HEAD", ct).ConfigureAwait(false);
                     return;
                 }
 

@@ -92,3 +92,30 @@ def test_http_client_configs_carry_token(mcp, env):
     assert vs["type"] == "http" and vs["headers"] == bearer(token)
     stdio = json.loads(mcp.format_client_config("stdio"))["mcpServers"]["desklux"]
     assert "headers" not in stdio
+
+
+@pytest.mark.parametrize("host,ok", [
+    (None, True),
+    ("127.0.0.1:18432", True),
+    ("localhost:18432", True),
+    ("LOCALHOST.", True),
+    ("[::1]:18432", True),
+    ("100.64.0.10:18432", True),
+    ("rebind.example:18432", False),
+    ("rebind.example", False),
+    ("localhost.rebind.example:18432", False),
+    ("127.0.0.1.rebind.example", False),
+    ("1", False),
+    ("0x7f.1:18432", False),
+])
+def test_host_header_without_token(mcp, host, ok):
+    assert mcp._is_host_allowed(host, token_valid=False) is ok
+    assert mcp._is_host_allowed(host, token_valid=True) is True
+
+
+@pytest.mark.parametrize("site,cross", [
+    (None, False), ("none", False), ("same-origin", False), ("Same-Origin", False),
+    ("same-site", True), ("cross-site", True), ("", True),
+])
+def test_sec_fetch_site(mcp, site, cross):
+    assert mcp._is_browser_cross_site(site) is cross

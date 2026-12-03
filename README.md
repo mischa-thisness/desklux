@@ -297,7 +297,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 ## Security Model
 
 - **Zero Cloud:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer mesh, and MCP/REST/SSE traffic remains strictly local or on your private Tailscale mesh.
-- **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) or a cross-site `Sec-Fetch-Site` (`403 browser_request_forbidden`), serve a DNS-name `Host` other than `localhost` only to callers holding the token (`403 host_not_allowed`), and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Token Required on Every Request:** The API token is required from loopback callers too (`401 unauthorized` without it), so other local processes, other user accounts, containers and anything forwarded to the port cannot drive the API. `agentRequireAuth: false` is the explicit, documented opt-out.
 - **Constant-Time Auth & Secret Redaction:** Bearer tokens are checked in constant time and automatically redacted (`***REDACTED***`) in `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")`.
 - **Mesh Token Bound to Trusted Origins:** The peer-mesh token is only sent over `https://` to origins listed outside the agent-writable config, so changing a peer URL through the API cannot redirect it.

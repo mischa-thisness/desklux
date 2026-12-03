@@ -141,7 +141,7 @@ curl -N -H "$AUTH" http://127.0.0.1:18432/api/v1/events
 ## Safety & Security Guardrails
 
 - **Luminance Bounds (`agentMinNits` default `15`, `agentMaxNits` default `450`):** Prevents extreme brightness jumps unless the caller explicitly passes `"force": true`.
-- **Loopback-Only by Default (`127.0.0.1:18432`):** All HTTP endpoints reject browser `Origin:` headers with `403 browser_origin_forbidden` and send `Cache-Control: no-store`.
+- **Loopback-Only by Default (`127.0.0.1:18432`):** All HTTP endpoints reject browser `Origin:` headers with `403 browser_origin_forbidden`, cross-site `Sec-Fetch-Site` values with `403 browser_request_forbidden`, and (DNS-rebinding defence) a DNS-name `Host` other than `localhost` from callers without the token with `403 host_not_allowed`, and send `Cache-Control: no-store`.
 - **Token Required on Every Request:** Callers send `Authorization: Bearer <token>` (or `X-DeskLux-Token`), checked in constant time; loopback callers are not exempt. The token is `"agentRemoteToken"` (or `DESKLUX_MCP_TOKEN`) and is generated on first start when empty. `"agentRequireAuth": false` (or `DESKLUX_REQUIRE_TOKEN=0`) is the explicit opt-out that restores unauthenticated loopback access; remote callers always need the token.
 - **Remote Access:** `"agentAllowRemote": true` lets LAN/Tailscale agents connect with the same token.
 - **Display Power & Lock Gates:** `"agentAllowDisplayPower"` (default `true`) controls monitor sleep/wake; `"agentAllowLock"` defaults strictly to `false` so agents cannot lock your desktop unless opted in.

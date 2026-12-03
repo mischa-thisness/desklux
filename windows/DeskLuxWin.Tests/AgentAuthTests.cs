@@ -92,6 +92,38 @@ public sealed class AgentAuthTests : IDisposable
         Assert.Equal("", DeskLuxConfig.Load().AgentRemoteToken);
     }
 
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("127.0.0.1:18432", true)]
+    [InlineData("localhost:18432", true)]
+    [InlineData("LOCALHOST.", true)]
+    [InlineData("[::1]:18432", true)]
+    [InlineData("100.64.0.10:18432", true)]
+    [InlineData("rebind.example:18432", false)]
+    [InlineData("rebind.example", false)]
+    [InlineData("localhost.rebind.example:18432", false)]
+    [InlineData("127.0.0.1.rebind.example", false)]
+    [InlineData("1", false)]
+    [InlineData("0x7f.1:18432", false)]
+    public void DnsHostNeedsTheToken(string? host, bool allowedWithoutToken)
+    {
+        Assert.Equal(allowedWithoutToken, DeskLuxAgentServer.IsHostAllowed(host, tokenValid: false));
+        Assert.True(DeskLuxAgentServer.IsHostAllowed(host, tokenValid: true));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("none", false)]
+    [InlineData("same-origin", false)]
+    [InlineData("Same-Origin", false)]
+    [InlineData("same-site", true)]
+    [InlineData("cross-site", true)]
+    [InlineData("", true)]
+    public void CrossSiteBrowserRequestsAreDetected(string? site, bool crossSite)
+    {
+        Assert.Equal(crossSite, DeskLuxAgentServer.IsBrowserCrossSite(site));
+    }
+
     [Fact]
     public void HttpClientConfigsCarryTheToken()
     {

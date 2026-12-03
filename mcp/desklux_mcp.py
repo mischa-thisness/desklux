@@ -26,6 +26,7 @@ import datetime
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 import platform
@@ -2383,6 +2384,44 @@ def _authorize(remote_ip: str, headers: Any, cfg: Dict[str, Any]) -> Tuple[bool,
     return True, False
 
 
+ALLOWED_SEC_FETCH_SITES = ("none", "same-origin")
+
+
+def _is_browser_cross_site(sec_fetch_site: Optional[str]) -> bool:
+    """True for a browser request issued by another site (Sec-Fetch-Site: cross-site / same-site)."""
+    return sec_fetch_site is not None and sec_fetch_site.strip().lower() not in ALLOWED_SEC_FETCH_SITES
+
+
+def _host_header_name(host_header: str) -> str:
+    """Host name part of a Host header value ('[::1]:18432' -> '::1', 'Localhost.:80' -> 'localhost')."""
+    h = host_header.strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end > 0 else h
+    if h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def _is_host_allowed(host_header: Optional[str], token_valid: bool) -> bool:
+    """DNS-rebinding defence: a Host that is a DNS name other than localhost needs the API token.
+
+    A rebinding page reaches the server under an attacker-controlled DNS name and cannot send the
+    token, while IP-literal and localhost Hosts cannot be rebound. Names used on purpose (for example
+    behind `tailscale serve`) keep working because those callers authenticate.
+    """
+    if host_header is None or token_valid:
+        return True
+    name = _host_header_name(host_header)
+    if name == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
 def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.server.ThreadingHTTPServer:
     class DeskLuxHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2410,11 +2449,18 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             if self.headers.get("Origin") is not None:
                 self._send_json(403, {"ok": False, "error": "browser_origin_forbidden"}, head_only=head_only)
                 return None
+            # Cross-site browser GETs (<img>, no-cors fetch) carry no Origin but do carry Sec-Fetch-Site.
+            if _is_browser_cross_site(self.headers.get("Sec-Fetch-Site")):
+                self._send_json(403, {"ok": False, "error": "browser_request_forbidden"}, head_only=head_only)
+                return None
             cfg = load_config()
             remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
-            allowed, _ = _authorize(remote_ip, self.headers, cfg)
+            allowed, token_valid = _authorize(remote_ip, self.headers, cfg)
             if not allowed:
                 self._send_json(401, {"ok": False, "error": "unauthorized"}, {"WWW-Authenticate": "Bearer"}, head_only=head_only)
+                return None
+            if not _is_host_allowed(self.headers.get("Host"), token_valid):
+                self._send_json(403, {"ok": False, "error": "host_not_allowed"}, head_only=head_only)
                 return None
             return cfg
 
@@ -2951,6 +2997,17 @@ def run_self_test() -> int:
                 r = conn.getresponse()
                 r.read()
                 assert r.status == 200, f"agentRequireAuth=false did not allow loopback, got {r.status}"
+                # DNS rebinding: a foreign DNS Host needs the token even when loopback auth is opted out
+                for host_hdr, want in ((f"rebind.example:{port}", 403), ("rebind.example", 403),
+                                       (f"localhost:{port}", 200), (f"[::1]:{port}", 200), (f"127.0.0.1:{port}", 200)):
+                    conn.request("GET", "/api/v1/config", headers={"Host": host_hdr})
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == want, f"Host {host_hdr!r}: expected {want}, got {r.status}"
+                conn.request("GET", "/api/v1/config", headers={"Host": f"rebind.example:{port}", **auth})
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200, f"Authenticated request with a DNS Host refused: {r.status}"
                 os.environ["DESKLUX_REQUIRE_TOKEN"] = "1"
                 try:
                     conn.request("GET", "/openapi.json")
@@ -2967,6 +3024,13 @@ def run_self_test() -> int:
                 r = conn.getresponse()
                 r.read()
                 assert r.status == 403, f"Expected 403 on Origin header, got {r.status}"
+
+                # Cross-site browser GET without Origin (e.g. <img src>) rejected via Sec-Fetch-Site
+                for site, want in (("cross-site", 403), ("same-site", 403), ("none", 200), ("same-origin", 200)):
+                    conn.request("GET", "/openapi.json", headers={"Sec-Fetch-Site": site, **auth})
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == want, f"Sec-Fetch-Site {site}: expected {want}, got {r.status}"
 
                 # Wrong Bearer token rejected with 401
                 conn.request("GET", "/api/v1/status", headers={"Authorization": "Bearer wrong-token"})
@@ -3091,7 +3155,8 @@ def run_self_test() -> int:
                 "resources": 4,
                 "prompts": 3,
                 "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401",
-                                "loopback_token_required_401", "loopback_auth_opt_out", "kill_switch_503"],
+                                "loopback_token_required_401", "loopback_auth_opt_out", "dns_host_403",
+                                "sec_fetch_site_cross_site_403", "kill_switch_503"],
                 "token_checks": ["generated_and_saved", "stable", "client_config_headers", "no_token_on_opt_out"],
                 "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup",
                                   "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
