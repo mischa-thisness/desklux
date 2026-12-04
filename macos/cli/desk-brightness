@@ -36,6 +36,31 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "lockToSwiftMax": False,
     "followLaptopKeys": True,
     "syncPeer": True,
+    "primarySource": "auto",
+    "localName": "",
+    "peerName": "",
+    "peerUrl": "",
+    "peers": [],
+    "sonosIp": "",
+    "sonosInterface": "",
+    "schedule": {
+        "enabled": False,
+        "mode": "time_of_day",
+        "entries": [
+            {"time": "07:30", "nits": 240, "preset": "match", "label": "Morning"},
+            {"time": "18:30", "nits": 140, "preset": "evening", "label": "Evening"},
+            {"time": "21:30", "nits": 90, "preset": "night_oled", "label": "Night OLED"},
+        ],
+    },
+    # Agent guardrails are part of a first-run file too, so the kill switch and gates are explicit.
+    "agentMcpEnabled": True,
+    "agentMcpPort": 18432,
+    "agentRemoteToken": "",
+    "agentAllowRemote": False,
+    "agentMinNits": 15,
+    "agentMaxNits": 450,
+    "agentAllowDisplayPower": True,
+    "agentAllowLock": False,
     "nitsSteps": [40, 60, 80, 100, 120, 145, 175, 205, 240, 265, 310, 370, 440, 500],
     "presets": {"night": 90, "dim": 140, "desk": 200, "match": 240, "bright": 265, "max": 450},
     "displays": {
@@ -83,21 +108,125 @@ def load_json_safe(path: Path) -> dict[str, Any]:
         return {}
 
 
+# --- Config file integrity -------------------------------------------------
+# A config file that exists but cannot be read or parsed is never overwritten:
+# it is copied once to "<name>.corrupt-<timestamp>", this run continues on
+# built-in defaults, nothing is saved, and a warning is printed to stderr.
+
+CONFIG_READ_ATTEMPTS = 3
+CONFIG_READ_RETRY_SECONDS = 0.06
+MAX_CORRUPT_COPIES = 10
+_CONFIG_ERROR: str | None = None
+
+
+def _read_config_file(path: Path) -> tuple[str, dict[str, Any] | None, bytes | None, str]:
+    """Returns (state, data, raw_bytes, error); state is missing | ok | io_error | invalid."""
+    state, blob, error = "io_error", None, ""
+    for attempt in range(CONFIG_READ_ATTEMPTS):
+        if attempt:
+            time.sleep(CONFIG_READ_RETRY_SECONDS)
+        try:
+            blob = path.read_bytes()
+        except FileNotFoundError:
+            return "missing", None, None, ""
+        except OSError as exc:
+            state, blob, error = "io_error", None, f"cannot read {path.name}: {exc}"
+            continue
+        try:
+            data = json.loads(blob.decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON value must be an object")
+            return "ok", data, blob, ""
+        except Exception as exc:
+            state, error = "invalid", f"{path.name} is not a valid DeskLux config: {exc}"
+    return state, None, blob, error
+
+
+def _quarantine_corrupt_config(path: Path, blob: bytes) -> Path | None:
+    try:
+        existing = sorted(path.parent.glob(path.name + ".corrupt-*"), key=lambda p: p.name)
+        for prev in existing:
+            try:
+                if prev.read_bytes() == blob:
+                    return prev
+            except OSError:
+                continue
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = path.parent / f"{path.name}.corrupt-{stamp}"
+        n = 1
+        while dest.exists():
+            n += 1
+            dest = path.parent / f"{path.name}.corrupt-{stamp}-{n}"
+        dest.write_bytes(blob)
+        for stale in existing[: max(0, len(existing) + 1 - MAX_CORRUPT_COPIES)]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return dest
+    except OSError:
+        return None
+
+
+def _note_config_failure(state: str, blob: bytes | None, error: str) -> None:
+    global _CONFIG_ERROR
+    copy_path = _quarantine_corrupt_config(CFG_PATH, blob) if (state == "invalid" and blob is not None) else None
+    first = _CONFIG_ERROR is None
+    _CONFIG_ERROR = error or f"cannot read {CFG_PATH.name}"
+    if first:
+        note = f" Copy kept at {copy_path}." if copy_path else ""
+        print(
+            f"desk-brightness warning: {_CONFIG_ERROR.rstrip('.')}. The file was left untouched; "
+            f"using built-in defaults and not saving.{note}",
+            file=sys.stderr,
+        )
+
+
 def load_config() -> dict[str, Any]:
-    if CFG_PATH.exists():
-        data = load_json_safe(CFG_PATH)
-        if data:
-            return data
-    CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CFG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
-    return dict(DEFAULT_CONFIG)
+    state, data, blob, error = _read_config_file(CFG_PATH)
+    if state == "ok" and data is not None:
+        return data if data else json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if state == "missing":
+        # Defaults are only ever written when no config file exists at all.
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+        return cfg
+    _note_config_failure(state, blob, error)
+    return cfg
 
 
-def save_config(cfg: dict[str, Any]) -> None:
+def save_config(cfg: dict[str, Any]) -> bool:
+    """Atomically write the config. Refuses (returns False) while the file on disk is unreadable."""
+    if _CONFIG_ERROR is not None:
+        return False
     CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CFG_PATH.parent / f"config.json.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    tmp.replace(CFG_PATH)
+    state, _, blob, error = _read_config_file(CFG_PATH)
+    if state in ("invalid", "io_error"):
+        _note_config_failure(state, blob, error)
+        return False
+    if state == "ok" and blob is not None:
+        # One-deep backup of the last readable file before it is replaced.
+        try:
+            bak_tmp = CFG_PATH.parent / f"{CFG_PATH.name}.bak.{os.getpid()}.tmp"
+            bak_tmp.write_bytes(blob)
+            bak_tmp.replace(CFG_PATH.parent / f"{CFG_PATH.name}.bak")
+        except OSError:
+            pass
+    tmp = CFG_PATH.parent / f"{CFG_PATH.name}.{os.getpid()}.tmp"
+    cfg.pop("effectiveMaxNits", None)  # derived value older builds wrote into the file
+    try:
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(CFG_PATH)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def resolve_local_name(cfg: dict[str, Any]) -> str:
@@ -114,6 +243,73 @@ def resolve_local_name(cfg: dict[str, Any]) -> str:
     if mesh.get("self"):
         return str(mesh["self"]).strip()
     return socket.gethostname().split(".")[0].lower() or "studio-mac"
+
+
+# ── Mesh token origin binding ────────────────────────────────────────────────────
+# The mesh token authorises remote command execution on the peer, while peer URLs in
+# config.json can be changed through the agent API. The token is therefore only sent
+# to https origins listed where that API cannot write: DESKLUX_PEER_URL,
+# DESKLUX_MESH_TRUSTED_ORIGINS, the mesh's own peers.json, or
+# desklux-trusted-origins.txt next to the token file.
+MESH_TRUSTED_ORIGINS = MESH_TOKEN.parent / "desklux-trusted-origins.txt"
+
+
+def https_origin(url: Any) -> str:
+    """Normalised 'https://host:port' of a URL, or '' when it is not a plain https URL."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    return f"https://{parts.hostname.lower().rstrip('.')}:{port or 443}"
+
+
+def mesh_trusted_origins() -> set[str]:
+    candidates = [os.environ.get("DESKLUX_PEER_URL", "")]
+    candidates += os.environ.get("DESKLUX_MESH_TRUSTED_ORIGINS", "").replace(",", " ").split()
+    try:
+        peers = json.loads(MESH_PEERS.read_text(encoding="utf-8-sig")).get("peers")
+    except Exception:
+        peers = None
+    if isinstance(peers, dict):
+        for info in peers.values():
+            if isinstance(info, dict) and isinstance(info.get("url"), str):
+                candidates.append(info["url"])
+    try:
+        for line in MESH_TRUSTED_ORIGINS.read_text(encoding="utf-8-sig").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                candidates.append(line)
+    except Exception:
+        pass
+    return {o for o in (https_origin(c) for c in candidates) if o}
+
+
+def read_mesh_token(url: str) -> str:
+    """Return the mesh token for a request to url; raise if url is not a trusted https origin."""
+    origin = https_origin(url)
+    if not origin or origin not in mesh_trusted_origins():
+        raise PermissionError(
+            "peer URL origin is not trusted for the mesh token; add it to "
+            "~/.config/antigravity-mesh/desklux-trusted-origins.txt (see SECURITY.md)"
+        )
+    return os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Peer requests never follow redirects, so the token cannot be replayed to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_peer(req: urllib.request.Request, timeout: float):
+    tls = ssl.create_default_context()
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls), _NoRedirect()).open(req, timeout=timeout)
 
 
 def resolve_windows_peer(cfg: dict[str, Any]) -> tuple[str, str]:
@@ -324,7 +520,7 @@ def call_peer(cfg: dict[str, Any], args_str: str, timeout: float = 2.6) -> dict[
     if online is False:
         return {"ok": True, "skipped": True, "peer": peer_name, "reason": f"{peer_name} offline/asleep", "durationMs": int((time.monotonic() - t0) * 1000)}
     try:
-        token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip() or MESH_TOKEN.read_text(encoding="utf-8").strip()
+        token = read_mesh_token(peer_url.rstrip("/") + "/v1/exec")
         url = peer_url.rstrip("/") + "/v1/exec"
     except Exception as exc:
         return {"ok": False, "peer": peer_name, "error": f"mesh config error: {exc}"}
@@ -341,8 +537,7 @@ def call_peer(cfg: dict[str, Any], args_str: str, timeout: float = 2.6) -> dict[
         method="POST",
     )
     try:
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with open_peer(req, timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
         out = (body.get("stdout") or "").strip()
         parsed = None
@@ -379,6 +574,10 @@ def strip_nits_suffix(raw: str) -> str:
 
 def main() -> int:
     argv = sys.argv[1:]
+    if "--print-default-config" in argv:
+        # This script's own defaults (checked in CI against config/config.schema.json); never delegated.
+        print(json.dumps(DEFAULT_CONFIG, indent=2))
+        return 0
     force_python = "--python" in argv
     if force_python:
         argv = [a for a in argv if a != "--python"]

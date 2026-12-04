@@ -470,12 +470,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return jsonResp(200, buildOpenApiSchema())
         }
 
-        guard cfg.agentMcpEnabled else {
-            return jsonResp(503, [
-                "ok": false,
-                "error": "agent_mcp_disabled",
-                "hint": "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable MCP/REST control.",
-            ])
+        if let disabled = Self.agentDisabledPayload(cfg) {
+            return jsonResp(503, disabled)
         }
 
         if routeKey == "mcp" {
@@ -615,6 +611,9 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
         case "resources/read":
             let uri = params["uri"] as? String ?? ""
+            if Self.agentDisabledPayload(DeskLuxConfig.load()) != nil {
+                return (200, "application/json", rpcErrorData(id: id, code: -32000, message: "agent_mcp_disabled"), extraHeaders)
+            }
             guard let text = await readResource(uri: uri) else {
                 return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown resource URI: \(uri)"), extraHeaders)
             }
@@ -676,7 +675,49 @@ final class DeskLuxAgentServer: @unchecked Sendable {
         return s
     }
 
+    /// Error payload when the agentMcpEnabled kill switch is off, otherwise nil.
+    private static func agentDisabledPayload(_ cfg: DeskLuxConfig) -> [String: Any]? {
+        if cfg.agentMcpEnabled { return nil }
+        if let loadError = cfg.loadError {
+            return [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "config.json could not be read, so agent control stays disabled until the file is fixed.",
+                "config_error": loadError,
+            ]
+        }
+        return [
+            "ok": false,
+            "error": "agent_mcp_disabled",
+            "hint": "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable MCP/REST control.",
+        ]
+    }
+
     private func executeTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
+        // Kill switch lives in the shared dispatcher so every transport honours it.
+        if let disabled = Self.agentDisabledPayload(DeskLuxConfig.load()) {
+            return (false, disabled)
+        }
+
+        let refusedBefore = DeskLuxConfig.refusedSaveCount
+        let result = await dispatchTool(name: name, args: args)
+        if result.0 && DeskLuxConfig.refusedSaveCount != refusedBefore {
+            // The tool ran, but config.json is unreadable so its changes could not be persisted.
+            let status = DeskLuxConfig.lastLoadStatus
+            var payload: [String: Any] = [
+                "ok": false,
+                "error": "config_unreadable",
+                "detail": status.error ?? "config file cannot be read",
+                "config_path": DeskLuxConfig.configURL.path,
+                "hint": "Fix the JSON in the config file (or restore the .bak / .corrupt-* copy). Settings were not saved.",
+            ]
+            if let copy = status.corruptCopyPath { payload["corrupt_copy"] = copy }
+            return (false, payload)
+        }
+        return result
+    }
+
+    private func dispatchTool(name: String, args: [String: Any]) async -> (Bool, [String: Any]) {
         switch name {
         case "desklux_status":
             let refresh = Self.boolArg(args, "refresh") ?? true
@@ -1021,7 +1062,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             return (true, [
                 "ok": true,
                 "local_host": cfg.resolveLocalHostName(),
-                "active_peer": ["name": resolved.name, "url": resolved.url ?? "", "configured": coordinator.legionBridge.isConfigured],
+                "active_peer": ["name": resolved.name, "url": resolved.url ?? "", "configured": coordinator.legionBridge.isConfigured, "mesh_token_trusted": MeshTokenGuard.isTrusted(resolved.url)],
                 "configured_peers": peersList,
             ])
         }
@@ -1042,8 +1083,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             guard !name.isEmpty, !url.isEmpty else {
                 return (false, ["ok": false, "error": "missing_name_or_url"])
             }
-            guard url.lowercased().hasPrefix("http://") || url.lowercased().hasPrefix("https://") else {
-                return (false, ["ok": false, "error": "invalid_url_scheme"])
+            if let urlError = MeshTokenGuard.validatePeerURL(url) {
+                return (false, ["ok": false, "error": urlError, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."])
             }
             if let idx = cfg.peers.firstIndex(where: { $0.name.lowercased() == name.lowercased() }) {
                 cfg.peers[idx].os = os
@@ -1056,7 +1097,10 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             cfg.save()
             coordinator.legionBridge.reloadCredentials(config: cfg)
             notifyMutated()
-            return (true, ["ok": true, "action": "upsert", "name": name, "os": os, "url": url, "enabled": enabled])
+            let meshTokenTrusted = MeshTokenGuard.isTrusted(url)
+            var upsertResult: [String: Any] = ["ok": true, "action": "upsert", "name": name, "os": os, "url": url, "enabled": enabled, "mesh_token_trusted": meshTokenTrusted]
+            if !meshTokenTrusted { upsertResult["hint"] = MeshTokenGuard.untrustedHint }
+            return (true, upsertResult)
         }
 
         if action == "remove" {
@@ -1267,15 +1311,33 @@ final class DeskLuxAgentServer: @unchecked Sendable {
 
         var issues: [String] = []
         if !mac.betterDisplayReachable { issues.append("BetterDisplay local HTTP server (:55777) is unreachable.") }
-        if !coordinator.legionBridge.isConfigured { issues.append("Windows peer mesh endpoint or token not configured (local-only mode).") }
+        if coordinator.legionBridge.tokenWithheld {
+            issues.append("Peer URL origin is not trusted for the mesh token, so peer sync is off. " + MeshTokenGuard.untrustedHint)
+        } else if !coordinator.legionBridge.isConfigured {
+            issues.append("Windows peer mesh endpoint or token not configured (local-only mode).")
+        }
         if !displayOffKbd { issues.append("display-off-kbd helper not installed at ~/.local/bin/display-off-kbd.") }
+        if cfg.isNewerSchema {
+            issues.append("config.json has schema version \(cfg.version), newer than this program understands (\(DeskLuxConfig.currentSchemaVersion)); unknown settings are kept but ignored. Update DeskLux.")
+        }
+        let cfgStatus = DeskLuxConfig.lastLoadStatus
+        var cfgInfo: [String: Any] = [
+            "path": DeskLuxConfig.configURL.path,
+            "exists": FileManager.default.fileExists(atPath: DeskLuxConfig.configURL.path),
+            "valid": cfgStatus.valid,
+        ]
+        if !cfgStatus.valid {
+            cfgInfo["error"] = cfgStatus.error ?? "config file cannot be read"
+            if let copy = cfgStatus.corruptCopyPath { cfgInfo["corrupt_copy"] = copy }
+            issues.append("Config file is unreadable (\(cfgStatus.error ?? "unknown error")); running on the last good settings and refusing to save until it is fixed.")
+        }
 
         return (true, [
             "ok": true,
             "platform": "macos",
             "version": Self.serverVersion,
             "local_host": cfg.resolveLocalHostName(),
-            "config": ["path": DeskLuxConfig.configURL.path, "exists": FileManager.default.fileExists(atPath: DeskLuxConfig.configURL.path), "valid": true],
+            "config": cfgInfo,
             "agent_server": ["running": stateLock.withLock { running }, "port": Int(port), "mcp_enabled": cfg.agentMcpEnabled, "loopback_only": !cfg.agentAllowRemote],
             "betterdisplay": ["reachable": mac.betterDisplayReachable, "latency_ms": mac.latencyMs, "retina_present": mac.retinaPresent, "swift_present": mac.swiftPresentOnMac],
             "power_helpers": ["display_off_kbd": displayOffKbd, "desk_off": deskOff],
@@ -1323,6 +1385,8 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "follow_laptop_keys": report.followLaptopKeys,
             "sync_peer": report.syncPeer,
             "primary_source": report.primarySource,
+            "config_valid": DeskLuxConfig.lastLoadStatus.valid,
+            "config_error": DeskLuxConfig.lastLoadStatus.error.map { $0 as Any } ?? NSNull(),
             "swift_owner": report.swiftOwner,
             "displays": [
                 "swift": swiftDict,
@@ -1347,6 +1411,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
             "peer": [
                 "name": report.peerHost,
                 "configured": coordinator.legionBridge.isConfigured,
+                "mesh_token_trusted": coordinator.legionBridge.isConfigured && !coordinator.legionBridge.tokenWithheld,
                 "online": report.legion.online,
                 "rtt_ms": report.legion.latencyMs,
                 "error": report.legion.error as Any,
@@ -1565,7 +1630,7 @@ final class DeskLuxAgentServer: @unchecked Sendable {
                     "push_to_peer": ["type": "boolean"],
                 ], required: ["action"]),
         toolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
-                "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+                "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
                 [
                     "action": ["type": "string", "enum": ["list", "ping", "upsert", "remove"]],
                     "name": ["type": "string"],

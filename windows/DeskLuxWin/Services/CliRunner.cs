@@ -16,6 +16,11 @@ public sealed class CliOsdPayload
 public static class CliRunner
 {
     public const string RefreshEventName = @"Local\DeskLuxWin_Refresh_v1";
+    /// <summary>
+    /// Refresh after a change that only touched this machine (a <c>--local</c> verb, which is what
+    /// the peer sends). The tray re-reads local displays and does not query the peer back.
+    /// </summary>
+    public const string RefreshLocalEventName = @"Local\DeskLuxWin_RefreshLocal_v1";
     public const string CalibrateEventName = @"Local\DeskLuxWin_OpenCalibrate_v1";
     public const string WakeEventName = @"Local\DeskLuxWin_ShowFlyout_v1";
     public const string ToggleEventName = @"Local\DeskLuxWin_ToggleFlyout_v1";
@@ -32,7 +37,7 @@ public static class CliRunner
         "status", "set", "step", "preset", "sync", "calibrate", "calibrate-ui", "patch", "sync-config", "push-config",
         "displays-off", "off", "sleep-displays", "displays-wake", "wake", "mcp", "mcp-config", "help", "-h", "--help",
         "--status", "--nits", "--step", "--preset", "--local", "--local-only", "--json", "--toggle", "--show", "--calibrate", "--displays-off",
-        "--mcp", "--mcp-config"
+        "--mcp", "--mcp-config", "--print-default-config"
     };
 
     public static bool IsCliInvocation(string[] args)
@@ -52,7 +57,14 @@ public static class CliRunner
         try
         {
             // Run on ThreadPool so awaits never deadlock against WPF's DispatcherSynchronizationContext
-            return Task.Run(() => RunAsync(args)).GetAwaiter().GetResult();
+            int code = Task.Run(() => RunAsync(args)).GetAwaiter().GetResult();
+            var cfgStatus = DeskLuxConfig.LastLoadStatus;
+            if (!cfgStatus.Valid)
+            {
+                Console.Error.WriteLine($"DeskLux warning: {cfgStatus.Error?.TrimEnd('.')}. The file was left untouched and nothing was saved." +
+                    (cfgStatus.CorruptCopyPath != null ? $" Copy kept at {cfgStatus.CorruptCopyPath}." : ""));
+            }
+            return code;
         }
         catch (Exception ex)
         {
@@ -110,6 +122,13 @@ public static class CliRunner
         if (args.Any(a => a.Equals("--mcp", StringComparison.OrdinalIgnoreCase) || a.Equals("mcp", StringComparison.OrdinalIgnoreCase)))
         {
             return DeskLuxAgentServer.RunStdioMcp(args);
+        }
+
+        if (args.Any(a => a.Equals("--print-default-config", StringComparison.OrdinalIgnoreCase)))
+        {
+            // Pure output: does not read or create config.json.
+            Console.WriteLine(DeskLuxConfig.DefaultConfigJson());
+            return 0;
         }
 
         string? mcpCfgFlag = GetFlagValue(args, "--mcp-config");
@@ -232,7 +251,7 @@ public static class CliRunner
                     return 2;
                 }
 
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, osdTitle);
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, osdTitle, localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -247,7 +266,7 @@ public static class CliRunner
                 }
                 SuppressRunningTrayWmiEcho();
                 var res = await coord.StepAsync(delta, includePeer: !localOnly, showMacOsd: showOsd, onlyDisplay: onlyDisplay);
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, "Desk Brightness");
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, "Desk Brightness", localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -263,7 +282,7 @@ public static class CliRunner
                 SuppressRunningTrayWmiEcho();
                 var res = await coord.ApplyTargetNitsAsync(nits, includePeer: !localOnly, showMacOsd: showOsd, onlyDisplay: onlyDisplay);
                 string title = $"Preset: {char.ToUpperInvariant(name[0])}{name[1..].ToLowerInvariant()}";
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, title);
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, title, localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -277,7 +296,7 @@ public static class CliRunner
                     Console.Error.WriteLine(err ?? "Unable to read local brightness.");
                     return 1;
                 }
-                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, $"Matched to {src}");
+                NotifyRunningTray(res, coord.Config.EffectiveMaxNits, showOsd, $"Matched to {src}", localOnly);
                 OutputApply(res, json);
                 return 0;
             }
@@ -300,7 +319,7 @@ public static class CliRunner
                 int? swVal = int.TryParse(swStr, out int sv) ? sv : null;
 
                 var (ok, msg) = await coord.SaveCalibrationPointAsync(refNits, legVal, retVal, swVal, pushToMac: !localOnly);
-                SignalTrayRefresh();
+                SignalTrayRefresh(localOnly);
                 if (json)
                     Console.WriteLine(JsonSerializer.Serialize(new { ok, referenceNits = refNits, message = msg }, new JsonSerializerOptions { WriteIndented = true }));
                 else
@@ -373,9 +392,9 @@ public static class CliRunner
         SignalNamedEvent(SuppressWmiEventName);
     }
 
-    private static void NotifyRunningTray(ApplyResult res, double maxNits, bool showOsd, string title)
+    private static void NotifyRunningTray(ApplyResult res, double maxNits, bool showOsd, string title, bool localOnly = false)
     {
-        SignalTrayRefresh();
+        SignalTrayRefresh(localOnly);
         if (!showOsd) return;
         try
         {
@@ -407,7 +426,18 @@ public static class CliRunner
         }
     }
 
-    public static void SignalTrayRefresh() => SignalNamedEvent(RefreshEventName);
+    /// <summary>
+    /// Asks the running tray to refresh. With <paramref name="localOnly"/> the tray re-reads only
+    /// this machine's displays: a <c>--local</c> change usually comes from the peer, and querying
+    /// the peer back for every brightness step doubled the cross-machine traffic.
+    /// </summary>
+    public static void SignalTrayRefresh(bool localOnly = false)
+    {
+        // A tray from before the local-only event existed does not listen for it; fall back to
+        // the full refresh so its UI still updates.
+        if (localOnly && SignalNamedEvent(RefreshLocalEventName)) return;
+        SignalNamedEvent(RefreshEventName);
+    }
 
     private static bool SignalNamedEvent(string eventName)
     {
@@ -449,6 +479,7 @@ Usage:
   desk-brightness --toggle | --show | --calibrate | --displays-off
   desk-brightness --mcp                                                    Run native stdio MCP server
   desk-brightness --mcp-config [http|stdio|claude|vscode|python]           Print MCP client JSON snippet
+  desk-brightness --print-default-config                                   Print the built-in default config.json
   desk-brightness status [--local] [--json]
   desk-brightness set <nits|preset|+delta|-delta> [--local] [--display swift|legion|retina] [--raw] [--osd] [--json]
   desk-brightness step <+1|-1|+2|-2> [--local] [--display swift|legion|retina] [--osd] [--json]

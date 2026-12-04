@@ -134,7 +134,8 @@ curl -N http://127.0.0.1:18432/api/v1/events
 - **Loopback-Only by Default (`127.0.0.1:18432`):** All HTTP endpoints reject browser `Origin:` headers with `403 browser_origin_forbidden` and send `Cache-Control: no-store`.
 - **Optional Remote Bearer Auth:** Set `"agentRemoteToken"` (or `DESKLUX_MCP_TOKEN`) and `"agentAllowRemote": true` to authorize remote LAN/Tailscale agents with constant-time `Authorization: Bearer <token>` checks.
 - **Display Power & Lock Gates:** `"agentAllowDisplayPower"` (default `true`) controls monitor sleep/wake; `"agentAllowLock"` defaults strictly to `false` so agents cannot lock your desktop unless opted in.
-- **Master Kill Switch:** Set `"agentMcpEnabled": false` in `~/.config/desk-brightness/config.json` to immediately return `503 agent_mcp_disabled` on `/mcp` and `/api/v1/*`.
+- **Master Kill Switch:** Set `"agentMcpEnabled": false` in `~/.config/desk-brightness/config.json` to immediately return `503 agent_mcp_disabled` on `/mcp` and `/api/v1/*`. The check also runs inside the shared tool dispatcher, so the stdio servers (`desklux_mcp.py`, `DeskLuxWin.exe --mcp`) refuse `tools/call` and `resources/read` with `agent_mcp_disabled` when they fall back to standalone mode. Discovery (`initialize`, `tools/list`, `/openapi.json`, `/.well-known/agent.json`) stays available.
+- **Fails Closed on a Broken Config:** If `config.json` cannot be read or parsed, it is left untouched (never replaced with defaults). A process that already loaded a good config keeps using it; a process with no good copy runs with agent control, display power, lock and remote access all disabled until the file is fixed.
 
 ---
 

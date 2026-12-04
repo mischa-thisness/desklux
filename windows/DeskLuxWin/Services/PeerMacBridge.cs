@@ -26,10 +26,13 @@ public sealed class MacDisplaysSnapshot
 /// talking directly to BetterDisplay Pro's local HTTP server (:55777) or native DeskLux.app CLI.
 /// Resolves peer endpoint dynamically from ~/.config/desk-brightness/config.json and
 /// ~/.config/antigravity-mesh/peers.json. Never logs or prints mesh bearer tokens.
+/// The mesh token is only held and sent when the resolved peer URL is a trusted https origin
+/// (see <see cref="MeshTokenGuard"/>); a peer URL set through the agent API alone never receives it.
 /// </summary>
 public sealed class PeerMacBridge
 {
-    private static readonly HttpClient SharedHttp = new()
+    // Redirects are never followed, so a peer cannot bounce an authenticated request to another host.
+    private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler { AllowAutoRedirect = false })
     {
         Timeout = TimeSpan.FromMilliseconds(6000)
     };
@@ -48,6 +51,8 @@ public sealed class PeerMacBridge
     private string _peerName = "mac-peer";
     private string? _peerUrl;
     private string? _token;
+    private string? _trustedOrigin;
+    private bool _tokenWithheld;
     private DateTime _offlineCooldownUntilUtc = DateTime.MinValue;
 
     public PeerMacBridge(DeskLuxConfig? cfg = null)
@@ -69,32 +74,19 @@ public sealed class PeerMacBridge
     {
         var effectiveCfg = cfg ?? DeskLuxConfig.Load();
         var (resolvedName, resolvedUrl) = effectiveCfg.ResolveMacPeerEndpoint();
-        string? loadedToken = null;
-        try
-        {
-            string? envToken = Environment.GetEnvironmentVariable("DESKLUX_MESH_TOKEN");
-            if (!string.IsNullOrWhiteSpace(envToken))
-            {
-                loadedToken = envToken.Trim();
-            }
-            else
-            {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                string tokenPath = Path.Combine(home, ".config", "antigravity-mesh", "token");
-                if (File.Exists(tokenPath))
-                {
-                    string raw = File.ReadAllText(tokenPath).Trim();
-                    if (!string.IsNullOrEmpty(raw)) loadedToken = raw;
-                }
-            }
-        }
-        catch { }
+        // The token is kept in memory only when the resolved peer URL is a trusted https origin.
+        string? cleanUrl = string.IsNullOrWhiteSpace(resolvedUrl) ? null : resolvedUrl;
+        string? origin = MeshTokenGuard.HttpsOrigin(cleanUrl);
+        bool trusted = origin != null && MeshTokenGuard.LoadTrustedOrigins().Contains(origin);
+        string? loadedToken = trusted ? MeshTokenGuard.LoadToken() : null;
 
         lock (_lock)
         {
             _peerName = string.IsNullOrWhiteSpace(resolvedName) ? "mac-peer" : resolvedName;
-            _peerUrl = string.IsNullOrWhiteSpace(resolvedUrl) ? null : resolvedUrl;
+            _peerUrl = cleanUrl;
             _token = loadedToken;
+            _trustedOrigin = trusted ? origin : null;
+            _tokenWithheld = cleanUrl != null && !trusted;
         }
     }
 
@@ -105,6 +97,15 @@ public sealed class PeerMacBridge
             lock (_lock) return !string.IsNullOrWhiteSpace(_peerUrl) && !string.IsNullOrWhiteSpace(_token);
         }
     }
+
+    /// <summary>True when a peer URL is configured but its origin is not trusted for the mesh token.</summary>
+    public bool TokenWithheld
+    {
+        get { lock (_lock) return _tokenWithheld; }
+    }
+
+    private string NotConfiguredDetail =>
+        TokenWithheld ? MeshTokenGuard.UntrustedDetail : "Peer mesh credentials missing";
 
     public void ClearOfflineCooldown()
     {
@@ -121,9 +122,9 @@ public sealed class PeerMacBridge
         lock (_lock) _offlineCooldownUntilUtc = DateTime.UtcNow.AddSeconds(seconds);
     }
 
-    private (string Name, string? Url, string? Token) SnapshotCredentials()
+    private (string Name, string? Url, string? Token, string? TrustedOrigin) SnapshotCredentials()
     {
-        lock (_lock) return (_peerName, _peerUrl, _token);
+        lock (_lock) return (_peerName, _peerUrl, _token, _trustedOrigin);
     }
 
     private static string? SanitizeDisplay(string? display) =>
@@ -134,14 +135,18 @@ public sealed class PeerMacBridge
     public async Task<(bool Online, int LatencyMs, string Detail)> PingAsync(string? overrideUrl = null, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        var (name, url, token) = SnapshotCredentials();
+        var (name, url, _, _) = SnapshotCredentials();
         string? targetUrl = !string.IsNullOrWhiteSpace(overrideUrl) ? overrideUrl.Trim().TrimEnd('/') : url;
         if (string.IsNullOrWhiteSpace(targetUrl))
             return (false, 0, $"{name} URL not configured");
+        if (MeshTokenGuard.HttpsOrigin(targetUrl) == null)
+            return (false, 0, "peer URL must be https");
 
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{targetUrl}/health");
+            // Authorization is attached only for trusted origins; any other peer gets a plain health probe.
+            string? token = MeshTokenGuard.TokenFor(req.RequestUri?.AbsoluteUri);
             if (!string.IsNullOrWhiteSpace(token))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -165,7 +170,7 @@ public sealed class PeerMacBridge
 
         var sw = Stopwatch.StartNew();
         if (!IsConfigured)
-            return new MacDisplaysSnapshot { Online = false, Error = "Peer mesh credentials missing" };
+            return new MacDisplaysSnapshot { Online = false, Error = NotConfiguredDetail };
 
         string rName = Uri.EscapeDataString(cfg.Displays.Retina.MacName);
         string sName = Uri.EscapeDataString(cfg.Displays.Swift.MacName);
@@ -257,7 +262,7 @@ public sealed class PeerMacBridge
             return (false, 0, $"{peerLabel} offline");
 
         var sw = Stopwatch.StartNew();
-        if (!IsConfigured) return (false, 0, "Peer mesh credentials missing");
+        if (!IsConfigured) return (false, 0, NotConfiguredDetail);
 
         int intNits = (int)Math.Round(targetNits);
         string? cleanDisp = SanitizeDisplay(onlyDisplay);
@@ -298,7 +303,7 @@ public sealed class PeerMacBridge
             return (false, 0, $"{peerLabel} offline");
 
         var sw = Stopwatch.StartNew();
-        if (!IsConfigured) return (false, 0, "Peer mesh credentials missing");
+        if (!IsConfigured) return (false, 0, NotConfiguredDetail);
 
         var parts = new List<string>();
         string rName = Uri.EscapeDataString(cfg.Displays.Retina.MacName);
@@ -335,7 +340,10 @@ public sealed class PeerMacBridge
 
     public async Task<(bool Ok, string Detail)> PushConfigToMacAsync(string configJson, CancellationToken ct = default)
     {
-        if (!IsConfigured) return (false, "Peer mesh credentials missing");
+        if (!IsConfigured) return (false, NotConfiguredDetail);
+        // Never replace the peer's config with settings that did not come from a readable local file.
+        var loadStatus = DeskLuxConfig.LastLoadStatus;
+        if (!loadStatus.Valid) return (false, $"local config unreadable, not pushed ({loadStatus.Error})");
         string peerLabel = PeerName;
         string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(configJson));
         string cmd =
@@ -372,13 +380,16 @@ public sealed class PeerMacBridge
         int httpTimeoutMs,
         CancellationToken ct)
     {
-        var (peerLabel, baseUrl, token) = SnapshotCredentials();
+        var (peerLabel, baseUrl, token, trustedOrigin) = SnapshotCredentials();
         if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(token))
-            return (false, "", "Peer mesh credentials missing");
+            return (false, "", NotConfiguredDetail);
 
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/v1/exec");
+            // Last check on the exact URI being requested: the token never leaves for any other origin.
+            if (trustedOrigin == null || MeshTokenGuard.HttpsOrigin(req.RequestUri?.AbsoluteUri) != trustedOrigin)
+                return (false, "", MeshTokenGuard.UntrustedDetail);
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             string payload = JsonSerializer.Serialize(new { command, shell = "bash", timeout = timeoutSec });

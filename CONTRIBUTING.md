@@ -30,7 +30,7 @@ python3 mcp/desklux_mcp.py --self-test
 
 ## Feature Parity & Engineering Standards
 
-- **Windows ↔ macOS ↔ Python Parity:** Keep config keys (`config/config.example.json`), MCP tool names/schemas (10 tools, 4 resources, 3 prompts), REST routes (`/api/v1/*`), and security guardrails consistent across `DeskLuxAgentServer.cs`, `DeskLuxAgentServer.swift`, and `mcp/desklux_mcp.py`.
+- **Windows ↔ macOS ↔ Python Parity:** Keep config keys (defined once in `config/config.schema.json`), MCP tool names/schemas (10 tools, 4 resources, 3 prompts), REST routes (`/api/v1/*`), and security guardrails consistent across `DeskLuxAgentServer.cs`, `DeskLuxAgentServer.swift`, and `mcp/desklux_mcp.py`.
 - **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.10`, `studio-mac`, `desk-pc`, `example.ts.net`) in docs and examples.
 - **No Cloud Dependencies:** Keep all hardware and agent communication local-first.
 
@@ -40,4 +40,4 @@ python3 mcp/desklux_mcp.py --self-test
 2. Confirm `swiftc` builds cleanly on macOS 14+ (when touching Swift).
 3. Run `python3 mcp/desklux_mcp.py --self-test` and verify exit code `0`.
 4. Verify no personal hostnames, IPs, paths, or secrets appear in `git diff`.
-5. Update `README.md`, `mcp/README.md`, `llms.txt`, and `config/config.example.json` if adding tools or config fields.
+5. Update `README.md`, `mcp/README.md`, `llms.txt`, `config/config.schema.json` and `config/config.example.json` if adding tools or config fields. For a config field: add it to the schema with its default, add the same default to all four loaders, then run `python3 config/validate_config.py --strict config/config.example.json` and pipe each program's `--print-default-config` into `python3 config/validate_config.py --defaults -`. A change that renames, removes or re-types a key also bumps `version` and adds a migration step to each loader.

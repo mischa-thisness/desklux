@@ -222,6 +222,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             follow_laptop_keys = cfg.FollowLaptopKeys,
             sync_peer = cfg.SyncPeer,
             primary_source = cfg.PrimarySource,
+            config_valid = DeskLuxConfig.LastLoadStatus.Valid,
             swift = new
             {
                 owner = _vm?.SwiftOwner ?? "unknown",
@@ -526,15 +527,8 @@ public sealed class DeskLuxAgentServer : IDisposable
             return JsonResp(200, BuildOpenApiSchema());
         }
 
-        if (!cfg.AgentMcpEnabled)
-        {
-            return JsonResp(503, new
-            {
-                ok = false,
-                error = "agent_mcp_disabled",
-                hint = "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable AI agent MCP/REST control."
-            });
-        }
+        if (AgentDisabledPayload(cfg) is { } disabledPayload)
+            return JsonResp(503, disabledPayload);
 
         if (routeKey == "mcp")
         {
@@ -731,6 +725,8 @@ public sealed class DeskLuxAgentServer : IDisposable
                 case "resources/read":
                 {
                     string uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    if (AgentDisabledPayload(DeskLuxConfig.Load()) != null)
+                        return JsonRpcError(idNode, -32000, "agent_mcp_disabled");
                     string? content = await ReadResourceAsync(uri).ConfigureAwait(false);
                     if (content == null)
                         return JsonRpcError(idNode, -32602, $"Unknown resource URI: {uri}");
@@ -775,7 +771,54 @@ public sealed class DeskLuxAgentServer : IDisposable
     // 10 Real Read & Write MCP Tool Implementations
     // -----------------------------------------------------------------------
 
+    /// <summary>Error payload when the agentMcpEnabled kill switch is off, otherwise null.</summary>
+    private static object? AgentDisabledPayload(DeskLuxConfig cfg)
+    {
+        if (cfg.AgentMcpEnabled) return null;
+        if (cfg.LoadError != null)
+        {
+            return new
+            {
+                ok = false,
+                error = "agent_mcp_disabled",
+                hint = "config.json could not be read, so agent control stays disabled until the file is fixed.",
+                config_error = cfg.LoadError
+            };
+        }
+        return new
+        {
+            ok = false,
+            error = "agent_mcp_disabled",
+            hint = "Set agentMcpEnabled=true in ~/.config/desk-brightness/config.json to re-enable AI agent MCP/REST control."
+        };
+    }
+
     public async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args)
+    {
+        // Kill switch lives in the shared dispatcher so stdio (--mcp), /mcp and REST all honour it.
+        if (AgentDisabledPayload(DeskLuxConfig.Load()) is { } disabledPayload)
+            return (false, disabledPayload);
+
+        int refusedBefore = DeskLuxConfig.RefusedSaveCount;
+        var result = await DispatchToolAsync(name, args).ConfigureAwait(false);
+        if (result.Ok && DeskLuxConfig.RefusedSaveCount != refusedBefore)
+        {
+            // The tool ran, but config.json is unreadable so its changes could not be persisted.
+            var status = DeskLuxConfig.LastLoadStatus;
+            return (false, new
+            {
+                ok = false,
+                error = "config_unreadable",
+                detail = status.Error ?? "config file cannot be read",
+                config_path = DeskLuxConfig.ConfigPath,
+                corrupt_copy = status.CorruptCopyPath,
+                hint = "Fix the JSON in the config file (or restore the .bak / .corrupt-* copy). Settings were not saved."
+            });
+        }
+        return result;
+    }
+
+    private async Task<(bool Ok, object Payload)> DispatchToolAsync(string name, JsonObject args)
     {
         switch (name)
         {
@@ -1276,7 +1319,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 ok = true,
                 local_host = _coord.LocalHostName,
-                active_peer = new { name = activeName, url = activeUrl ?? "", configured = _coord.MacBridge.IsConfigured },
+                active_peer = new { name = activeName, url = activeUrl ?? "", configured = _coord.MacBridge.IsConfigured, mesh_token_trusted = MeshTokenGuard.IsTrusted(activeUrl) },
                 configured_peers = _coord.Config.Peers
             });
         }
@@ -1311,8 +1354,9 @@ public sealed class DeskLuxAgentServer : IDisposable
 
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
                 return (false, new { ok = false, error = "missing_name_or_url" });
-            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                return (false, new { ok = false, error = "invalid_url_scheme" });
+            string? urlError = MeshTokenGuard.ValidatePeerUrl(url);
+            if (urlError != null)
+                return (false, new { ok = false, error = urlError, hint = "Peer URLs must be https://host[:port] without credentials, query or fragment." });
 
             var existing = _coord.Config.Peers.FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
@@ -1336,7 +1380,19 @@ public sealed class DeskLuxAgentServer : IDisposable
             _coord.Config.Save();
             _coord.MacBridge.ReloadMeshCredentials(_coord.Config);
             NotifyStateMutated();
-            return (true, new { ok = true, action = "upsert", name, os, url, enabled, peers = _coord.Config.Peers });
+            bool meshTokenTrusted = MeshTokenGuard.IsTrusted(url);
+            return (true, new
+            {
+                ok = true,
+                action = "upsert",
+                name,
+                os,
+                url,
+                enabled,
+                peers = _coord.Config.Peers,
+                mesh_token_trusted = meshTokenTrusted,
+                hint = meshTokenTrusted ? null : MeshTokenGuard.UntrustedHint
+            });
         }
 
         if (action == "remove")
@@ -1612,8 +1668,14 @@ public sealed class DeskLuxAgentServer : IDisposable
         var issues = new List<string>();
         if (localSnap.All.Count == 0) issues.Add("No active Win32 CCD displays enumerated.");
         if (!wmi.HasValue) issues.Add("WMI internal laptop brightness interface unavailable (normal on desktop PCs without internal eDP panel).");
-        if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
+        if (_coord.MacBridge.TokenWithheld) issues.Add("Peer URL origin is not trusted for the mesh token, so peer sync is off. " + MeshTokenGuard.UntrustedHint);
+        else if (!_coord.MacBridge.IsConfigured) issues.Add("Peer mesh endpoint or token not configured (local-only mode active).");
         if (!displayOffExists) issues.Add("display-off.exe not installed at ~/.local/bin/display-off.exe (run windows/build.ps1 -BuildDisplayOff).");
+        if (cfg.IsNewerSchema)
+            issues.Add($"config.json has schema version {cfg.Version}, newer than this program understands ({DeskLuxConfig.CurrentSchemaVersion}); unknown settings are kept but ignored. Update DeskLux.");
+        var cfgStatus = DeskLuxConfig.LastLoadStatus;
+        if (!cfgStatus.Valid)
+            issues.Add($"Config file is unreadable ({cfgStatus.Error}); running on the last good settings and refusing to save until it is fixed.");
 
         return (true, new
         {
@@ -1621,7 +1683,14 @@ public sealed class DeskLuxAgentServer : IDisposable
             platform = "windows",
             version = ServerVersion,
             local_host = _coord.LocalHostName,
-            config = new { path = DeskLuxConfig.ConfigPath, exists = File.Exists(DeskLuxConfig.ConfigPath), valid = true },
+            config = new
+            {
+                path = DeskLuxConfig.ConfigPath,
+                exists = File.Exists(DeskLuxConfig.ConfigPath),
+                valid = cfgStatus.Valid,
+                error = cfgStatus.Error,
+                corrupt_copy = cfgStatus.CorruptCopyPath
+            },
             agent_server = new { running = IsRunning, port = Port, mcp_enabled = cfg.AgentMcpEnabled, loopback_only = !cfg.AgentAllowRemote },
             displays = new
             {
@@ -1674,6 +1743,8 @@ public sealed class DeskLuxAgentServer : IDisposable
             follow_laptop_keys = st.FollowLaptopKeys,
             sync_peer = st.SyncPeer,
             primary_source = st.PrimarySource,
+            config_valid = DeskLuxConfig.LastLoadStatus.Valid,
+            config_error = DeskLuxConfig.LastLoadStatus.Error,
             swift_owner = st.SwiftOwner,
             displays = new
             {
@@ -1724,6 +1795,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             {
                 name = st.PeerHost,
                 configured = _coord.MacBridge.IsConfigured,
+                mesh_token_trusted = !_coord.MacBridge.TokenWithheld && _coord.MacBridge.IsConfigured,
                 online = st.Mac.Online,
                 rtt_ms = st.Mac.LatencyMs,
                 error = st.Mac.Error
@@ -1901,7 +1973,7 @@ public sealed class DeskLuxAgentServer : IDisposable
             }, required: new[] { "action" }),
 
         ToolDef("desklux_peers", "Manage Peer Workstations & Mesh Routes",
-            "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+            "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
             new JsonObject
             {
                 ["action"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("list", "ping", "upsert", "remove") },

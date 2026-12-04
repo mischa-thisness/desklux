@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace DeskLuxWin.Services;
@@ -25,6 +26,10 @@ public sealed class SwiftDisplayConfig
         new[] { 220.0, 82.0 },
         new[] { 265.0, 100.0 }
     };
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class LegionDisplayConfig
@@ -50,6 +55,10 @@ public sealed class LegionDisplayConfig
         new[] { 400.0, 92.0 },
         new[] { 500.0, 100.0 }
     };
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class RetinaDisplayConfig
@@ -60,6 +69,10 @@ public sealed class RetinaDisplayConfig
     public double MinNits { get; set; } = 15;
     public double NitsScale { get; set; } = 1.205;
     public double NitsOffset { get; set; } = 0.0;
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class DisplaysConfig
@@ -67,6 +80,10 @@ public sealed class DisplaysConfig
     public SwiftDisplayConfig Swift { get; set; } = new();
     public LegionDisplayConfig Legion { get; set; } = new();
     public RetinaDisplayConfig Retina { get; set; } = new();
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class PeerEntryConfig
@@ -76,6 +93,10 @@ public sealed class PeerEntryConfig
     public string Url { get; set; } = "";
     public string TailscaleIp { get; set; } = "";
     public bool Enabled { get; set; } = true;
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class ScheduleEntryConfig
@@ -84,6 +105,10 @@ public sealed class ScheduleEntryConfig
     public double Nits { get; set; } = 240;
     public string? Preset { get; set; }
     public string? Label { get; set; }
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
 
 public sealed class ScheduleConfig
@@ -96,11 +121,21 @@ public sealed class ScheduleConfig
         new() { Time = "18:30", Nits = 140, Preset = "evening", Label = "Evening" },
         new() { Time = "21:30", Nits = 90,  Preset = "night_oled", Label = "Night OLED" }
     };
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
 }
+
+/// <summary>Result of the most recent attempt to read config.json in this process.</summary>
+public sealed record ConfigLoadStatus(bool Valid, string? Error, string? CorruptCopyPath);
 
 public sealed class DeskLuxConfig
 {
-    public int Version { get; set; } = 1;
+    /// <summary>Schema version this build reads and writes (see "version" in config/config.schema.json).</summary>
+    public const int CurrentSchemaVersion = 1;
+
+    public int Version { get; set; } = CurrentSchemaVersion;
     public double TargetNits { get; set; } = 240;
     public bool LockToSwiftMax { get; set; } = false;
     public bool FollowLaptopKeys { get; set; } = true;
@@ -135,6 +170,25 @@ public sealed class DeskLuxConfig
         ["max"] = 450
     };
     public DisplaysConfig Displays { get; set; } = new();
+
+    /// <summary>Keys this build does not know; kept so a load/save cycle never drops another version's settings.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtraFields { get; set; }
+
+    /// <summary>True when the file was written by a newer DeskLux; its extra keys are kept but not understood.</summary>
+    [JsonIgnore]
+    public bool IsNewerSchema => Version > CurrentSchemaVersion;
+
+    /// <summary>
+    /// Migration hook: upgrades a freshly deserialized config to <see cref="CurrentSchemaVersion"/>.
+    /// Add one step per schema change (and the matching step in the Swift and Python loaders).
+    /// A newer version is left untouched so its number and unknown keys survive the next save.
+    /// </summary>
+    private void Migrate()
+    {
+        if (Version < 1) Version = 1;
+        // if (Version == 1) { ...convert renamed or re-typed keys via ExtraFields...; Version = 2; }
+    }
 
     public static readonly Dictionary<string, double> BuiltInLightingPresets = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -181,27 +235,203 @@ public sealed class DeskLuxConfig
         }
     }
 
-    public static DeskLuxConfig Load()
+    // --- Config file integrity ---------------------------------------------
+    // A config.json that exists but cannot be read or parsed is never overwritten.
+    // It is copied once to "config.json.corrupt-<timestamp>", the process keeps
+    // running on the last config it loaded successfully (or on in-memory defaults
+    // when it has none), Save() is refused until the file is fixed, and the error
+    // is exposed through LoadError / LastLoadStatus for the UI and diagnostics.
+
+    private enum ReadState { Missing, Ok, IoError, Invalid }
+
+    private readonly record struct ReadResult(ReadState State, DeskLuxConfig? Config, byte[]? Raw, string Error);
+
+    private const int ReadAttempts = 3;
+    private const int ReadRetryMs = 60;
+    private const int MaxCorruptCopies = 10;
+
+    private static readonly object StateLock = new();
+    private static readonly object SaveLock = new();
+    private static byte[]? _lastGoodRaw;
+    private static ConfigLoadStatus _lastStatus = new(true, null, null);
+    private static (DateTime WriteUtc, long Length)? _failedSignature;
+    private static int _refusedSaves;
+
+    /// <summary>Set when this instance is a stand-in for a config.json that could not be read. Such an instance is never saved.</summary>
+    [JsonIgnore]
+    public string? LoadError { get; private set; }
+
+    public static ConfigLoadStatus LastLoadStatus
+    {
+        get { lock (StateLock) return _lastStatus; }
+    }
+
+    /// <summary>Number of Save() calls refused in this process because config.json was unreadable.</summary>
+    public static int RefusedSaveCount => Volatile.Read(ref _refusedSaves);
+
+    private static (DateTime, long)? FileSignature(string path)
     {
         try
         {
-            if (File.Exists(ConfigPath))
+            var fi = new FileInfo(path);
+            return fi.Exists ? (fi.LastWriteTimeUtc, fi.Length) : null;
+        }
+        catch { return null; }
+    }
+
+    private static ReadResult TryReadFile(string path)
+    {
+        ReadState state = ReadState.IoError;
+        byte[]? raw = null;
+        string error = "";
+
+        // A file already judged unreadable and unchanged since then is not re-polled with retries.
+        (DateTime, long)? knownBad;
+        lock (StateLock) knownBad = _failedSignature;
+        int attempts = knownBad != null && knownBad == FileSignature(path) ? 1 : ReadAttempts;
+
+        for (int attempt = 0; attempt < attempts; attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(ReadRetryMs);
+            try
             {
-                string raw = File.ReadAllText(ConfigPath);
-                var cfg = JsonSerializer.Deserialize<DeskLuxConfig>(raw, JsonOpts);
-                if (cfg != null)
-                {
-                    cfg.EnsureValid();
-                    return cfg;
-                }
+                raw = File.ReadAllBytes(path);
+            }
+            catch (FileNotFoundException) { return new ReadResult(ReadState.Missing, null, null, ""); }
+            catch (DirectoryNotFoundException) { return new ReadResult(ReadState.Missing, null, null, ""); }
+            catch (Exception ex)
+            {
+                // Typically a sharing violation while another process is mid-save: retry.
+                state = ReadState.IoError;
+                raw = null;
+                error = $"cannot read {Path.GetFileName(path)}: {ex.Message}";
+                continue;
+            }
+
+            try
+            {
+                ReadOnlySpan<byte> utf8 = raw;
+                if (utf8.Length >= 3 && utf8[0] == 0xEF && utf8[1] == 0xBB && utf8[2] == 0xBF) utf8 = utf8[3..];
+                var cfg = JsonSerializer.Deserialize<DeskLuxConfig>(utf8, JsonOpts)
+                          ?? throw new JsonException("top-level JSON value must be an object");
+                cfg.Migrate();
+                cfg.EnsureValid();
+                return new ReadResult(ReadState.Ok, cfg, raw, "");
+            }
+            catch (Exception ex)
+            {
+                state = ReadState.Invalid;
+                error = $"{Path.GetFileName(path)} is not a valid DeskLux config: {ex.Message}";
             }
         }
-        catch { }
+        return new ReadResult(state, null, raw, error);
+    }
 
-        var def = new DeskLuxConfig();
-        def.EnsureValid();
-        def.Save();
-        return def;
+    /// <summary>Keeps a copy of an unparsable config as "name.corrupt-timestamp" (once per distinct content).</summary>
+    private static string? QuarantineCorruptCopy(string path, byte[] raw)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(path) ?? ConfigDir;
+            string name = Path.GetFileName(path);
+            var existing = Directory.GetFiles(dir, name + ".corrupt-*").OrderBy(f => f, StringComparer.Ordinal).ToList();
+            foreach (string prev in existing)
+            {
+                try
+                {
+                    if (new FileInfo(prev).Length == raw.Length && File.ReadAllBytes(prev).AsSpan().SequenceEqual(raw))
+                        return prev;
+                }
+                catch { }
+            }
+
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string dest = Path.Combine(dir, $"{name}.corrupt-{stamp}");
+            for (int n = 2; File.Exists(dest); n++)
+                dest = Path.Combine(dir, $"{name}.corrupt-{stamp}-{n}");
+            File.WriteAllBytes(dest, raw);
+
+            for (int i = 0; i < existing.Count + 1 - MaxCorruptCopies; i++)
+            {
+                try { File.Delete(existing[i]); } catch { }
+            }
+            return dest;
+        }
+        catch { return null; }
+    }
+
+    private static ConfigLoadStatus RecordFailure(string path, ReadResult r)
+    {
+        string? copy = r.State == ReadState.Invalid && r.Raw != null ? QuarantineCorruptCopy(path, r.Raw) : null;
+        var status = new ConfigLoadStatus(false, string.IsNullOrEmpty(r.Error) ? $"cannot read {Path.GetFileName(path)}" : r.Error, copy);
+        lock (StateLock)
+        {
+            _lastStatus = status;
+            _failedSignature = r.State == ReadState.Invalid ? FileSignature(path) : null;
+        }
+        return status;
+    }
+
+    private static void RecordSuccess(byte[] raw)
+    {
+        lock (StateLock)
+        {
+            _lastGoodRaw = raw;
+            _lastStatus = new ConfigLoadStatus(true, null, null);
+            _failedSignature = null;
+        }
+    }
+
+    public static DeskLuxConfig Load()
+    {
+        string path = ConfigPath;
+        var r = TryReadFile(path);
+        if (r.State == ReadState.Ok && r.Config != null && r.Raw != null)
+        {
+            RecordSuccess(r.Raw);
+            return r.Config;
+        }
+
+        if (r.State == ReadState.Missing)
+        {
+            // Defaults are only ever written when no config file exists at all.
+            lock (StateLock)
+            {
+                _lastStatus = new ConfigLoadStatus(true, null, null);
+                _failedSignature = null;
+            }
+            var def = new DeskLuxConfig();
+            def.EnsureValid();
+            def.Save();
+            return def;
+        }
+
+        var status = RecordFailure(path, r);
+        DeskLuxConfig? fallback = null;
+        byte[]? lastGood;
+        lock (StateLock) lastGood = _lastGoodRaw;
+        if (lastGood != null)
+        {
+            try
+            {
+                ReadOnlySpan<byte> utf8 = lastGood;
+                if (utf8.Length >= 3 && utf8[0] == 0xEF && utf8[1] == 0xBB && utf8[2] == 0xBF) utf8 = utf8[3..];
+                fallback = JsonSerializer.Deserialize<DeskLuxConfig>(utf8, JsonOpts);
+            }
+            catch { }
+        }
+        // No good config was ever loaded in this process: the user's guardrails are unknown, so none of
+        // the permissive defaults apply. Agent control stays off until the file is fixed (fail closed).
+        fallback ??= new DeskLuxConfig
+        {
+            AgentMcpEnabled = false,
+            AgentAllowDisplayPower = false,
+            AgentAllowLock = false,
+            AgentAllowRemote = false
+        };
+        fallback.EnsureValid();
+        fallback.LoadError = status.Error;
+        return fallback;
     }
 
     public static readonly (string Key, string Label)[] OrderedPresetKeys =
@@ -223,6 +453,8 @@ public sealed class DeskLuxConfig
         Peers ??= new List<PeerEntryConfig>();
         Schedule ??= new ScheduleConfig();
         Schedule.Entries ??= new List<ScheduleEntryConfig>();
+        // Derived value that older builds wrote into the file; never persisted.
+        ExtraFields?.Remove("effectiveMaxNits");
         PrimarySource = string.IsNullOrWhiteSpace(PrimarySource) ? "auto" : PrimarySource.Trim().ToLowerInvariant();
         if (AgentMcpPort < 1024 || AgentMcpPort > 65535) AgentMcpPort = 18432;
         AgentMinNits = Math.Clamp(AgentMinNits, 15.0, 500.0);
@@ -406,30 +638,109 @@ public sealed class DeskLuxConfig
 
     public string ToJson() => JsonSerializer.Serialize(this, JsonOpts);
 
+    /// <summary>Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.</summary>
     public string ToSanitizedJson()
     {
-        var clone = JsonSerializer.Deserialize<DeskLuxConfig>(ToJson(), JsonOpts) ?? new DeskLuxConfig();
-        if (!string.IsNullOrWhiteSpace(clone.AgentRemoteToken))
-            clone.AgentRemoteToken = "***REDACTED***";
-        return JsonSerializer.Serialize(clone, JsonOpts);
+        var node = JsonNode.Parse(ToJson()) as JsonObject ?? new JsonObject();
+        RedactSecrets(node);
+        if (node["peers"] is JsonArray peers)
+        {
+            foreach (var peer in peers)
+                if (peer is JsonObject peerObj) RedactSecrets(peerObj);
+        }
+        node["effectiveMaxNits"] = EffectiveMaxNits;
+        return node.ToJsonString(JsonOpts);
     }
 
-    public void Save()
+    private static void RedactSecrets(JsonObject obj)
     {
-        string? tmp = null;
-        try
+        foreach (string key in obj.Select(kv => kv.Key).ToList())
         {
-            Directory.CreateDirectory(ConfigDir);
-            tmp = Path.Combine(ConfigDir, $"config.json.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
-            File.WriteAllText(tmp, ToJson());
-            File.Move(tmp, ConfigPath, overwrite: true);
-        }
-        catch
-        {
-            if (tmp != null) { try { File.Delete(tmp); } catch { } }
+            bool secretLike = key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+                              key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                              key.Contains("password", StringComparison.OrdinalIgnoreCase);
+            if (!secretLike) continue;
+            JsonNode? value = obj[key];
+            bool hasValue = value switch
+            {
+                null => false,
+                JsonValue v when v.TryGetValue<string>(out string? s) => !string.IsNullOrWhiteSpace(s),
+                _ => true
+            };
+            if (hasValue) obj[key] = "***REDACTED***";
         }
     }
 
+    /// <summary>The built-in defaults as config.json text (CLI: --print-default-config; checked in CI against the schema).</summary>
+    public static string DefaultConfigJson()
+    {
+        var def = new DeskLuxConfig();
+        def.EnsureValid();
+        return def.ToJson();
+    }
+
+    /// <summary>
+    /// Atomically writes this config. Returns false, leaving the file untouched, when the write fails,
+    /// when this instance stands in for an unreadable file (<see cref="LoadError"/>), or when the file
+    /// currently on disk cannot be read or parsed. The previous readable file is kept as config.json.bak.
+    /// </summary>
+    public bool Save()
+    {
+        if (LoadError != null)
+        {
+            Interlocked.Increment(ref _refusedSaves);
+            return false;
+        }
+
+        string? tmp = null;
+        lock (SaveLock)
+        {
+            try
+            {
+                string path = ConfigPath;
+                string dir = Path.GetDirectoryName(path) is { Length: > 0 } d ? d : ConfigDir;
+                string name = Path.GetFileName(path);
+                Directory.CreateDirectory(dir);
+
+                var existing = TryReadFile(path);
+                if (existing.State is ReadState.Invalid or ReadState.IoError)
+                {
+                    RecordFailure(path, existing);
+                    Interlocked.Increment(ref _refusedSaves);
+                    return false;
+                }
+                if (existing.State == ReadState.Ok && existing.Raw != null)
+                {
+                    // One-deep backup of the last readable file before it is replaced.
+                    string bakTmp = Path.Combine(dir, $"{name}.bak.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+                    try
+                    {
+                        File.WriteAllBytes(bakTmp, existing.Raw);
+                        File.Move(bakTmp, Path.Combine(dir, name + ".bak"), overwrite: true);
+                    }
+                    catch
+                    {
+                        try { File.Delete(bakTmp); } catch { }
+                    }
+                }
+
+                byte[] data = System.Text.Encoding.UTF8.GetBytes(ToJson());
+                tmp = Path.Combine(dir, $"{name}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+                File.WriteAllBytes(tmp, data);
+                File.Move(tmp, path, overwrite: true);
+                RecordSuccess(data);
+                return true;
+            }
+            catch
+            {
+                if (tmp != null) { try { File.Delete(tmp); } catch { } }
+                return false;
+            }
+        }
+    }
+
+    // Derived, so it is not part of the file (older builds serialized it by accident).
+    [JsonIgnore]
     public double EffectiveMaxNits => LockToSwiftMax ? Displays.Swift.MaxSdrNits : 500.0;
 
     public double ClampTargetNits(double nits) => Math.Clamp(Math.Round(nits), 15.0, EffectiveMaxNits);

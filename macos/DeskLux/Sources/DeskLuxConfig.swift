@@ -1,5 +1,100 @@
 import Foundation
 
+/// Any JSON value. Carries config keys this build does not know through a load/save cycle.
+enum JSONValue: Codable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() {
+            self = .null
+        } else if let v = try? c.decode(Bool.self) {
+            self = .bool(v)
+        } else if let v = try? c.decode(Int64.self) {
+            self = .int(v)
+        } else if let v = try? c.decode(Double.self) {
+            self = .double(v)
+        } else if let v = try? c.decode(String.self) {
+            self = .string(v)
+        } else if let v = try? c.decode([JSONValue].self) {
+            self = .array(v)
+        } else {
+            self = .object(try c.decode([String: JSONValue].self))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .null: try c.encodeNil()
+        case .bool(let v): try c.encode(v)
+        case .int(let v): try c.encode(v)
+        case .double(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        }
+    }
+}
+
+/// Coding key for names that are only known at run time.
+struct ConfigExtraKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+
+    init(_ name: String) { self.stringValue = name }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+/// Reads and writes the keys of a config object that its typed CodingKeys do not cover.
+enum ConfigExtras {
+    static func decode(from decoder: Decoder, known: [String], dropping: [String] = []) -> [String: JSONValue] {
+        guard let c = try? decoder.container(keyedBy: ConfigExtraKey.self) else { return [:] }
+        var out: [String: JSONValue] = [:]
+        for key in c.allKeys {
+            let name = key.stringValue
+            if known.contains(name) || dropping.contains(name) { continue }
+            if let value = try? c.decode(JSONValue.self, forKey: key) {
+                out[name] = value
+            }
+        }
+        return out
+    }
+
+    static func encode(_ extras: [String: JSONValue], to encoder: Encoder) throws {
+        if extras.isEmpty { return }
+        var c = encoder.container(keyedBy: ConfigExtraKey.self)
+        for (name, value) in extras {
+            try c.encode(value, forKey: ConfigExtraKey(name))
+        }
+    }
+
+    /// Replaces the values of secret-looking keys (token / secret / password) for API output.
+    static func redactingSecrets(_ extras: [String: JSONValue]) -> [String: JSONValue] {
+        var out = extras
+        for (name, value) in extras {
+            let low = name.lowercased()
+            guard low.contains("token") || low.contains("secret") || low.contains("password") else { continue }
+            switch value {
+            case .null:
+                continue
+            case .string(let s) where s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                continue
+            default:
+                out[name] = .string("***REDACTED***")
+            }
+        }
+        return out
+    }
+}
+
 struct SwiftDisplayConfig: Codable, Sendable {
     var label: String
     var edidPrefix: String
@@ -11,6 +106,13 @@ struct SwiftDisplayConfig: Codable, Sendable {
     var hdrNitsScale: Double
     var hdrNitsOffset: Double
     var sdrCurve: [[Double]]
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case label, edidPrefix, friendlyMatch, macName, maxSdrNits
+        case minHdrSdrWhiteNits, maxHdrSdrWhiteNits, hdrNitsScale, hdrNitsOffset, sdrCurve
+    }
 
     static let defaultSdrCurve: [[Double]] = [
         [25, 0], [60, 14], [100, 30], [140, 46], [180, 64], [220, 82], [265, 100]
@@ -53,6 +155,22 @@ struct SwiftDisplayConfig: Codable, Sendable {
         self.hdrNitsOffset = try c.decodeIfPresent(Double.self, forKey: .hdrNitsOffset) ?? 0.0
         let decodedCurve = try c.decodeIfPresent([[Double]].self, forKey: .sdrCurve) ?? Self.defaultSdrCurve
         self.sdrCurve = decodedCurve.count >= 2 ? decodedCurve : Self.defaultSdrCurve
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(label, forKey: .label)
+        try c.encode(edidPrefix, forKey: .edidPrefix)
+        try c.encode(friendlyMatch, forKey: .friendlyMatch)
+        try c.encode(macName, forKey: .macName)
+        try c.encode(maxSdrNits, forKey: .maxSdrNits)
+        try c.encode(minHdrSdrWhiteNits, forKey: .minHdrSdrWhiteNits)
+        try c.encode(maxHdrSdrWhiteNits, forKey: .maxHdrSdrWhiteNits)
+        try c.encode(hdrNitsScale, forKey: .hdrNitsScale)
+        try c.encode(hdrNitsOffset, forKey: .hdrNitsOffset)
+        try c.encode(sdrCurve, forKey: .sdrCurve)
+        try ConfigExtras.encode(extras, to: encoder)
     }
 }
 
@@ -64,6 +182,12 @@ struct LegionDisplayConfig: Codable, Sendable {
     var trimOffset: Int
     var keepSdrWhiteAtBaseline: Bool
     var wmiCurve: [[Double]]
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case label, edidPrefix, maxNits, minNits, trimOffset, keepSdrWhiteAtBaseline, wmiCurve
+    }
 
     static let defaultWmiCurve: [[Double]] = [
         [15, 5], [40, 18], [80, 32], [100, 41], [120, 44], [160, 54],
@@ -94,10 +218,30 @@ struct LegionDisplayConfig: Codable, Sendable {
         self.edidPrefix = try c.decodeIfPresent(String.self, forKey: .edidPrefix) ?? "SDC420B"
         self.maxNits = try c.decodeIfPresent(Double.self, forKey: .maxNits) ?? 500
         self.minNits = try c.decodeIfPresent(Double.self, forKey: .minNits) ?? 15
-        self.trimOffset = try c.decodeIfPresent(Int.self, forKey: .trimOffset) ?? 0
+        // Accept a fractional trim (written by hand or by another tool) instead of failing the whole file.
+        if let whole = try? c.decodeIfPresent(Int.self, forKey: .trimOffset) {
+            self.trimOffset = whole
+        } else if let fractional = try c.decodeIfPresent(Double.self, forKey: .trimOffset), fractional.isFinite {
+            self.trimOffset = Int(min(max(fractional.rounded(), -100.0), 100.0))
+        } else {
+            self.trimOffset = 0
+        }
         self.keepSdrWhiteAtBaseline = try c.decodeIfPresent(Bool.self, forKey: .keepSdrWhiteAtBaseline) ?? true
         let decodedCurve = try c.decodeIfPresent([[Double]].self, forKey: .wmiCurve) ?? Self.defaultWmiCurve
         self.wmiCurve = decodedCurve.count >= 2 ? decodedCurve : Self.defaultWmiCurve
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(label, forKey: .label)
+        try c.encode(edidPrefix, forKey: .edidPrefix)
+        try c.encode(maxNits, forKey: .maxNits)
+        try c.encode(minNits, forKey: .minNits)
+        try c.encode(trimOffset, forKey: .trimOffset)
+        try c.encode(keepSdrWhiteAtBaseline, forKey: .keepSdrWhiteAtBaseline)
+        try c.encode(wmiCurve, forKey: .wmiCurve)
+        try ConfigExtras.encode(extras, to: encoder)
     }
 }
 
@@ -108,6 +252,12 @@ struct RetinaDisplayConfig: Codable, Sendable {
     var minNits: Double
     var nitsScale: Double
     var nitsOffset: Double
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case label, macName, maxNits, minNits, nitsScale, nitsOffset
+    }
 
     init(
         label: String = "MacBook Pro XDR (Retina)",
@@ -133,6 +283,18 @@ struct RetinaDisplayConfig: Codable, Sendable {
         self.minNits = try c.decodeIfPresent(Double.self, forKey: .minNits) ?? 15
         self.nitsScale = try c.decodeIfPresent(Double.self, forKey: .nitsScale) ?? 1.205
         self.nitsOffset = try c.decodeIfPresent(Double.self, forKey: .nitsOffset) ?? 0.0
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(label, forKey: .label)
+        try c.encode(macName, forKey: .macName)
+        try c.encode(maxNits, forKey: .maxNits)
+        try c.encode(minNits, forKey: .minNits)
+        try c.encode(nitsScale, forKey: .nitsScale)
+        try c.encode(nitsOffset, forKey: .nitsOffset)
+        try ConfigExtras.encode(extras, to: encoder)
     }
 }
 
@@ -140,6 +302,12 @@ struct DisplaysConfig: Codable, Sendable {
     var swift: SwiftDisplayConfig
     var legion: LegionDisplayConfig
     var retina: RetinaDisplayConfig
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case swift, legion, retina
+    }
 
     init(
         swift: SwiftDisplayConfig = SwiftDisplayConfig(),
@@ -156,6 +324,15 @@ struct DisplaysConfig: Codable, Sendable {
         self.swift = try c.decodeIfPresent(SwiftDisplayConfig.self, forKey: .swift) ?? SwiftDisplayConfig()
         self.legion = try c.decodeIfPresent(LegionDisplayConfig.self, forKey: .legion) ?? LegionDisplayConfig()
         self.retina = try c.decodeIfPresent(RetinaDisplayConfig.self, forKey: .retina) ?? RetinaDisplayConfig()
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(swift, forKey: .swift)
+        try c.encode(legion, forKey: .legion)
+        try c.encode(retina, forKey: .retina)
+        try ConfigExtras.encode(extras, to: encoder)
     }
 }
 
@@ -165,6 +342,12 @@ struct PeerEntryConfig: Codable, Sendable {
     var url: String
     var tailscaleIp: String
     var enabled: Bool
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case name, os, url, tailscaleIp, enabled
+    }
 
     init(name: String = "", os: String = "", url: String = "", tailscaleIp: String = "", enabled: Bool = true) {
         self.name = name
@@ -181,6 +364,17 @@ struct PeerEntryConfig: Codable, Sendable {
         self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
         self.tailscaleIp = try c.decodeIfPresent(String.self, forKey: .tailscaleIp) ?? ""
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(os, forKey: .os)
+        try c.encode(url, forKey: .url)
+        try c.encode(tailscaleIp, forKey: .tailscaleIp)
+        try c.encode(enabled, forKey: .enabled)
+        try ConfigExtras.encode(extras, to: encoder)
     }
 }
 
@@ -189,6 +383,12 @@ struct ScheduleEntryConfig: Codable, Sendable {
     var nits: Double
     var preset: String?
     var label: String?
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case time, nits, preset, label
+    }
 
     init(time: String = "08:00", nits: Double = 240, preset: String? = nil, label: String? = nil) {
         self.time = time
@@ -196,12 +396,37 @@ struct ScheduleEntryConfig: Codable, Sendable {
         self.preset = preset
         self.label = label
     }
+
+    /// Tolerant decode: an entry without `time` or `nits` gets the defaults instead of failing the whole config.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.time = try c.decodeIfPresent(String.self, forKey: .time) ?? "08:00"
+        self.nits = try c.decodeIfPresent(Double.self, forKey: .nits) ?? 240
+        self.preset = try c.decodeIfPresent(String.self, forKey: .preset)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label)
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(time, forKey: .time)
+        try c.encode(nits, forKey: .nits)
+        try c.encodeIfPresent(preset, forKey: .preset)
+        try c.encodeIfPresent(label, forKey: .label)
+        try ConfigExtras.encode(extras, to: encoder)
+    }
 }
 
 struct ScheduleConfig: Codable, Sendable {
     var enabled: Bool
     var mode: String
     var entries: [ScheduleEntryConfig]
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case enabled, mode, entries
+    }
 
     static let defaultEntries: [ScheduleEntryConfig] = [
         ScheduleEntryConfig(time: "07:30", nits: 240, preset: "match", label: "Morning"),
@@ -220,10 +445,97 @@ struct ScheduleConfig: Codable, Sendable {
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         self.mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "time_of_day"
         self.entries = try c.decodeIfPresent([ScheduleEntryConfig].self, forKey: .entries) ?? Self.defaultEntries
+        self.extras = ConfigExtras.decode(from: decoder, known: CodingKeys.allCases.map { $0.rawValue })
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(mode, forKey: .mode)
+        try c.encode(entries, forKey: .entries)
+        try ConfigExtras.encode(extras, to: encoder)
+    }
+}
+
+/// Result of the most recent attempt to read config.json in this process.
+struct ConfigLoadStatus: Sendable {
+    let valid: Bool
+    let error: String?
+    let corruptCopyPath: String?
+}
+
+/// Process-wide bookkeeping for config.json integrity (last good contents, last error, refused saves).
+private final class ConfigFileState: @unchecked Sendable {
+    static let shared = ConfigFileState()
+
+    let saveLock = NSLock()
+    private let lock = NSLock()
+    private var lastGoodData: Data?
+    private var status = ConfigLoadStatus(valid: true, error: nil, corruptCopyPath: nil)
+    private var failedSignature: String?
+    private var refusedSaves = 0
+
+    var currentStatus: ConfigLoadStatus {
+        lock.lock(); defer { lock.unlock() }
+        return status
+    }
+
+    var lastGood: Data? {
+        lock.lock(); defer { lock.unlock() }
+        return lastGoodData
+    }
+
+    var knownBadSignature: String? {
+        lock.lock(); defer { lock.unlock() }
+        return failedSignature
+    }
+
+    var refusedSaveCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return refusedSaves
+    }
+
+    func recordSuccess(_ data: Data?) {
+        lock.lock(); defer { lock.unlock() }
+        if let data { lastGoodData = data }
+        status = ConfigLoadStatus(valid: true, error: nil, corruptCopyPath: nil)
+        failedSignature = nil
+    }
+
+    func recordFailure(_ newStatus: ConfigLoadStatus, signature: String?) {
+        lock.lock(); defer { lock.unlock() }
+        status = newStatus
+        failedSignature = signature
+    }
+
+    func noteRefusedSave() {
+        lock.lock(); defer { lock.unlock() }
+        refusedSaves += 1
     }
 }
 
 struct DeskLuxConfig: Codable, Sendable {
+    /// Set when this value stands in for a config.json that could not be read.
+    /// It is never encoded, and a value carrying it is never saved.
+    var loadError: String? = nil
+
+    /// Schema version this build reads and writes (see "version" in config/config.schema.json).
+    static let currentSchemaVersion = 1
+
+    /// Keys this build does not know; kept so a load/save cycle never drops another version's settings.
+    var extras: [String: JSONValue] = [:]
+
+    /// True when the file was written by a newer DeskLux; its extra keys are kept but not understood.
+    var isNewerSchema: Bool { version > Self.currentSchemaVersion }
+
+    /// Migration hook: upgrades a freshly decoded config to `currentSchemaVersion`.
+    /// Add one step per schema change (and the matching step in the C# and Python loaders).
+    /// A newer version is left untouched so its number and unknown keys survive the next save.
+    mutating func migrate() {
+        if version < 1 { version = 1 }
+        // if version == 1 { ...convert renamed or re-typed keys via extras...; version = 2 }
+    }
+
     var version: Int
     var targetNits: Double
     var lockToSwiftMax: Bool
@@ -276,13 +588,16 @@ struct DeskLuxConfig: Codable, Sendable {
         PresetItem(key: "max", label: "Max")
     ]
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case version, targetNits, lockToSwiftMax, followLaptopKeys, syncPeer
         case primarySource, localName, peerName, peerUrl, peers, sonosIp, sonosInterface, schedule
         case agentMcpEnabled, agentMcpPort, agentRemoteToken, agentAllowRemote
         case agentMinNits, agentMaxNits, agentAllowDisplayPower, agentAllowLock
-        case nitsSteps, presets, displays, effectiveMaxNits
+        case nitsSteps, presets, displays
     }
+
+    /// Derived values that older builds wrote into the file; never persisted.
+    static let derivedKeys = ["effectiveMaxNits"]
 
     init(
         version: Int = 1,
@@ -351,7 +666,10 @@ struct DeskLuxConfig: Codable, Sendable {
         self.sonosIp = try c.decodeIfPresent(String.self, forKey: .sonosIp) ?? ""
         self.sonosInterface = try c.decodeIfPresent(String.self, forKey: .sonosInterface) ?? ""
         self.schedule = try c.decodeIfPresent(ScheduleConfig.self, forKey: .schedule) ?? ScheduleConfig()
-        self.agentMcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .agentMcpEnabled) ?? true
+        // Guardrails that default to true must not fall back to true on an explicit null:
+        // decode() throws on null, so the file is treated as unreadable (last good / fail closed),
+        // matching the C# and Python loaders.
+        self.agentMcpEnabled = try c.contains(.agentMcpEnabled) ? c.decode(Bool.self, forKey: .agentMcpEnabled) : true
         let decodedPort = try c.decodeIfPresent(Int.self, forKey: .agentMcpPort) ?? 18432
         self.agentMcpPort = (1024...65535).contains(decodedPort) ? decodedPort : 18432
         self.agentRemoteToken = try c.decodeIfPresent(String.self, forKey: .agentRemoteToken) ?? ""
@@ -360,13 +678,18 @@ struct DeskLuxConfig: Codable, Sendable {
         let maxN = try c.decodeIfPresent(Double.self, forKey: .agentMaxNits) ?? 450.0
         self.agentMinNits = min(max(minN, 15.0), 500.0)
         self.agentMaxNits = min(max(maxN, self.agentMinNits), 500.0)
-        self.agentAllowDisplayPower = try c.decodeIfPresent(Bool.self, forKey: .agentAllowDisplayPower) ?? true
+        self.agentAllowDisplayPower = try c.contains(.agentAllowDisplayPower) ? c.decode(Bool.self, forKey: .agentAllowDisplayPower) : true
         self.agentAllowLock = try c.decodeIfPresent(Bool.self, forKey: .agentAllowLock) ?? false
         let steps = try c.decodeIfPresent([Double].self, forKey: .nitsSteps) ?? Self.defaultSteps
         self.nitsSteps = (steps.count >= 2 ? steps : Self.defaultSteps).sorted()
         let pr = try c.decodeIfPresent([String: Double].self, forKey: .presets) ?? Self.defaultPresets
         self.presets = pr.isEmpty ? Self.defaultPresets : pr
         self.displays = try c.decodeIfPresent(DisplaysConfig.self, forKey: .displays) ?? DisplaysConfig()
+        self.extras = ConfigExtras.decode(
+            from: decoder,
+            known: CodingKeys.allCases.map { $0.rawValue },
+            dropping: Self.derivedKeys
+        )
     }
 
     func encode(to encoder: Encoder) throws {
@@ -395,7 +718,7 @@ struct DeskLuxConfig: Codable, Sendable {
         try c.encode(nitsSteps.sorted(), forKey: .nitsSteps)
         try c.encode(presets, forKey: .presets)
         try c.encode(displays, forKey: .displays)
-        try c.encode(effectiveMaxNits, forKey: .effectiveMaxNits)
+        try ConfigExtras.encode(extras, to: encoder)
     }
 
     static var configDir: URL {
@@ -414,15 +737,178 @@ struct DeskLuxConfig: Codable, Sendable {
         return configDir.appendingPathComponent("config.json", isDirectory: false)
     }
 
+    // MARK: - Config file integrity
+    //
+    // A config.json that exists but cannot be read or parsed is never overwritten.
+    // It is copied once to "config.json.corrupt-<timestamp>", the process keeps
+    // running on the last config it loaded successfully (or on in-memory defaults
+    // when it has none), save() is refused until the file is fixed, and the error
+    // is exposed through loadError / lastLoadStatus for the UI and diagnostics.
+
+    private enum ReadState { case missing, ok, ioError, invalid }
+
+    private struct ReadResult {
+        let state: ReadState
+        let config: DeskLuxConfig?
+        let data: Data?
+        let message: String
+    }
+
+    private static let readAttempts = 3
+    private static let readRetrySeconds = 0.06
+    private static let maxCorruptCopies = 10
+
+    static var lastLoadStatus: ConfigLoadStatus { ConfigFileState.shared.currentStatus }
+
+    /// Number of save() calls refused in this process because config.json was unreadable.
+    static var refusedSaveCount: Int { ConfigFileState.shared.refusedSaveCount }
+
+    private static func fileSignature(_ url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+        return "\(modified):\(size)"
+    }
+
+    private static func stripByteOrderMark(_ data: Data) -> Data {
+        data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+    }
+
+    private static func readFile(_ url: URL) -> ReadResult {
+        var state = ReadState.ioError
+        var data: Data?
+        var message = ""
+
+        // A file already judged unreadable and unchanged since then is not re-polled with retries.
+        let knownBad = ConfigFileState.shared.knownBadSignature
+        let attempts = (knownBad != nil && knownBad == fileSignature(url)) ? 1 : readAttempts
+
+        for attempt in 0..<attempts {
+            if attempt > 0 { Thread.sleep(forTimeInterval: readRetrySeconds) }
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return ReadResult(state: .missing, config: nil, data: nil, message: "")
+            }
+            let raw: Data
+            do {
+                raw = try Data(contentsOf: url)
+            } catch {
+                state = .ioError
+                data = nil
+                message = "cannot read \(url.lastPathComponent): \(error.localizedDescription)"
+                continue
+            }
+            data = raw
+            do {
+                var cfg = try JSONDecoder().decode(DeskLuxConfig.self, from: stripByteOrderMark(raw))
+                cfg.migrate()
+                return ReadResult(state: .ok, config: cfg, data: raw, message: "")
+            } catch {
+                state = .invalid
+                message = "\(url.lastPathComponent) is not a valid DeskLux config: \(describeDecodeError(error))"
+            }
+        }
+        return ReadResult(state: state, config: nil, data: data, message: message)
+    }
+
+    private static func describeDecodeError(_ error: Error) -> String {
+        func path(_ ctx: DecodingError.Context) -> String {
+            let p = ctx.codingPath.map { key in key.intValue.map { "[\($0)]" } ?? key.stringValue }.joined(separator: ".")
+            return p.isEmpty ? ctx.debugDescription : "\(p): \(ctx.debugDescription)"
+        }
+        guard let decodeError = error as? DecodingError else { return error.localizedDescription }
+        switch decodeError {
+        case .typeMismatch(_, let ctx): return path(ctx)
+        case .valueNotFound(_, let ctx): return path(ctx)
+        case .keyNotFound(let key, let ctx): return "missing key '\(key.stringValue)' \(path(ctx))"
+        case .dataCorrupted(let ctx): return path(ctx)
+        @unknown default: return error.localizedDescription
+        }
+    }
+
+    /// Keeps a copy of an unparsable config as "name.corrupt-timestamp" (once per distinct content).
+    private static func quarantineCorruptCopy(_ url: URL, data: Data) -> String? {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent + ".corrupt-"
+        let existing = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0.hasPrefix(prefix) }
+            .sorted()
+        for name in existing {
+            let prev = dir.appendingPathComponent(name, isDirectory: false)
+            if let prevData = try? Data(contentsOf: prev), prevData == data {
+                return prev.path
+            }
+        }
+
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = fmt.string(from: Date())
+        var dest = dir.appendingPathComponent(prefix + stamp, isDirectory: false)
+        var n = 2
+        while fm.fileExists(atPath: dest.path) {
+            dest = dir.appendingPathComponent("\(prefix)\(stamp)-\(n)", isDirectory: false)
+            n += 1
+        }
+        do {
+            try data.write(to: dest, options: .atomic)
+        } catch {
+            return nil
+        }
+        let excess = existing.count + 1 - maxCorruptCopies
+        if excess > 0 {
+            for name in existing.prefix(excess) {
+                try? fm.removeItem(at: dir.appendingPathComponent(name, isDirectory: false))
+            }
+        }
+        return dest.path
+    }
+
+    @discardableResult
+    private static func recordFailure(_ url: URL, _ result: ReadResult) -> ConfigLoadStatus {
+        var copyPath: String?
+        if result.state == .invalid, let data = result.data {
+            copyPath = quarantineCorruptCopy(url, data: data)
+        }
+        let status = ConfigLoadStatus(
+            valid: false,
+            error: result.message.isEmpty ? "cannot read \(url.lastPathComponent)" : result.message,
+            corruptCopyPath: copyPath
+        )
+        ConfigFileState.shared.recordFailure(status, signature: result.state == .invalid ? fileSignature(url) : nil)
+        return status
+    }
+
     static func load() -> DeskLuxConfig {
         let url = configURL
-        if let data = try? Data(contentsOf: url),
-           let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: data) {
+        let result = readFile(url)
+        if result.state == .ok, let cfg = result.config {
+            ConfigFileState.shared.recordSuccess(result.data)
             return cfg
         }
-        let def = DeskLuxConfig()
-        def.save()
-        return def
+        if result.state == .missing {
+            // Defaults are only ever written when no config file exists at all.
+            ConfigFileState.shared.recordSuccess(nil)
+            let def = DeskLuxConfig()
+            def.save()
+            return def
+        }
+
+        let status = recordFailure(url, result)
+        // With no good config ever loaded in this process the user's guardrails are unknown, so none of
+        // the permissive defaults apply: agent control stays off until the file is fixed (fail closed).
+        var fallback = DeskLuxConfig(
+            agentMcpEnabled: false,
+            agentAllowRemote: false,
+            agentAllowDisplayPower: false,
+            agentAllowLock: false
+        )
+        if let lastGood = ConfigFileState.shared.lastGood,
+           let cfg = try? JSONDecoder().decode(DeskLuxConfig.self, from: stripByteOrderMark(lastGood)) {
+            fallback = cfg
+        }
+        fallback.loadError = status.error
+        return fallback
     }
 
     func effectiveMcpPort() -> UInt16 {
@@ -533,23 +1019,55 @@ struct DeskLuxConfig: Codable, Sendable {
         return String(data: data, encoding: .utf8)
     }
 
+    /// Config for API output: secrets redacted (including in unknown keys) plus the derived effectiveMaxNits.
     func toSanitizedJSONString() -> String {
         var copy = self
         if !copy.agentRemoteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             copy.agentRemoteToken = "***REDACTED***"
         }
+        copy.extras = ConfigExtras.redactingSecrets(copy.extras)
+        copy.peers = copy.peers.map { peer -> PeerEntryConfig in
+            var redacted = peer
+            redacted.extras = ConfigExtras.redactingSecrets(peer.extras)
+            return redacted
+        }
+        copy.extras["effectiveMaxNits"] = .double(effectiveMaxNits)
         return copy.toJSONString() ?? "{}"
     }
 
+    /// Atomically writes this config. Returns false, leaving the file untouched, when the write fails,
+    /// when this value stands in for an unreadable file (`loadError`), or when the file currently on
+    /// disk cannot be read or parsed. The previous readable file is kept as config.json.bak.
     @discardableResult
     func save() -> Bool {
+        let state = ConfigFileState.shared
+        if loadError != nil {
+            state.noteRefusedSave()
+            return false
+        }
+        state.saveLock.lock()
+        defer { state.saveLock.unlock() }
         do {
-            let dir = Self.configDir
+            let url = Self.configURL
+            let dir = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            let existing = Self.readFile(url)
+            if existing.state == .invalid || existing.state == .ioError {
+                Self.recordFailure(url, existing)
+                state.noteRefusedSave()
+                return false
+            }
+            if existing.state == .ok, let previous = existing.data {
+                // One-deep backup of the last readable file before it is replaced.
+                try? previous.write(to: url.appendingPathExtension("bak"), options: .atomic)
+            }
+
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(self)
-            try data.write(to: Self.configURL, options: .atomic)
+            try data.write(to: url, options: .atomic)
+            state.recordSuccess(data)
             return true
         } catch {
             return false

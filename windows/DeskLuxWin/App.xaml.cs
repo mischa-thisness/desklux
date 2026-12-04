@@ -78,6 +78,8 @@ public partial class App : System.Windows.Application
             Dispatcher.BeginInvoke(() => _window?.ShowFlyout(_tray?.TryGetAnchorPoint())));
         RegisterIpcEvent(CliRunner.RefreshEventName, () =>
             Dispatcher.BeginInvoke(() => { if (_vm != null) _ = _vm.RefreshAsync(showStatus: false); }));
+        RegisterIpcEvent(CliRunner.RefreshLocalEventName, () =>
+            Dispatcher.BeginInvoke(() => { if (_vm != null) _ = _vm.RefreshAsync(showStatus: false, queryPeer: false); }));
         RegisterIpcEvent(CliRunner.CalibrateEventName, () =>
             Dispatcher.BeginInvoke(ToggleCalibrationPatches));
         RegisterIpcEvent(CliRunner.OsdEventName, () =>

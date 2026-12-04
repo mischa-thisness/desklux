@@ -140,10 +140,12 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
                 self?.model.suppressRetinaFollow(seconds: 2.5)
             }
         }
-        distRefreshObserver = dnc.addObserver(forName: DeskLuxNotifications.refresh, object: nil, queue: .main) { [weak self] _ in
+        distRefreshObserver = dnc.addObserver(forName: DeskLuxNotifications.refresh, object: nil, queue: .main) { [weak self] note in
+            // A change pushed here by the peer (`--local`) refreshes local displays only.
+            let localOnly = (note.object as? String) == DeskLuxNotifications.refreshLocalOnlyObject
             Task { @MainActor in
                 self?.model.suppressRetinaFollow(seconds: 1.8)
-                await self?.model.refreshAll(showStatus: false)
+                await self?.model.refreshAll(showStatus: false, queryPeer: !localOnly)
             }
         }
         distPatchObserver = dnc.addObserver(forName: DeskLuxNotifications.patch, object: nil, queue: .main) { [weak self] note in
@@ -409,6 +411,13 @@ final class DeskLuxAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
 
 // Headless CLI fast-path (runs without spawning AppKit GUI or menu bar icon)
 if let cliExitCode = DeskLuxCLI.tryRunIfCLI(args: CommandLine.arguments) {
+    let cfgStatus = DeskLuxConfig.lastLoadStatus
+    if !cfgStatus.valid {
+        let copyNote = cfgStatus.corruptCopyPath.map { " Copy kept at \($0)." } ?? ""
+        var reason = cfgStatus.error ?? "config file cannot be read"
+        while reason.hasSuffix(".") { reason.removeLast() }
+        fputs("DeskLux warning: \(reason). The file was left untouched and nothing was saved.\(copyNote)\n", stderr)
+    }
     exit(cliExitCode)
 }
 

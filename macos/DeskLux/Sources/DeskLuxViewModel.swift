@@ -74,6 +74,9 @@ final class DeskLuxViewModel: ObservableObject {
 
     // Status & Calibration Studio state
     @Published var isRefreshing: Bool = false
+    private var refreshQueriesPeer = false
+    private var fullRefreshPending = false
+    private var fullRefreshPendingShowStatus = false
     @Published var statusMessage: String = "Ready · ⌃⌥⌘D popover · ⌃⌥⌘− / = step · ⌃⌥⌘L match"
     @Published var curveSummary: String = ""
     @Published var calibrationPattern: CalibrationPattern = .split
@@ -92,6 +95,10 @@ final class DeskLuxViewModel: ObservableObject {
         self.retinaBadge = "\(self.config.resolveLocalHostName()) · BetterDisplay"
         applyConfigToLocalFields(config)
         refreshCurveSummary()
+        if config.loadError != nil {
+            configErrorShown = true
+            statusMessage = Self.configUnreadableStatus
+        }
 
         self.configWatcher = ConfigDirectoryWatcher { [weak self] in
             Task { @MainActor in
@@ -245,9 +252,30 @@ final class DeskLuxViewModel: ObservableObject {
 
     // MARK: - Refresh
 
-    func refreshAll(showStatus: Bool = false) async {
-        guard !isRefreshing else { return }
+    /// Re-reads display state into the UI. With `queryPeer` false only this Mac's displays are
+    /// read and the last known peer readouts are kept; that is the path for a change the peer
+    /// itself just pushed here, so it is not asked for its status again.
+    func refreshAll(showStatus: Bool = false, queryPeer: Bool = true) async {
+        guard !isRefreshing else {
+            // A full refresh must not be lost behind a local-only one that is already running.
+            if queryPeer && !refreshQueriesPeer {
+                fullRefreshPending = true
+                fullRefreshPendingShowStatus = fullRefreshPendingShowStatus || showStatus
+            }
+            return
+        }
+        await refreshOnce(showStatus: showStatus, queryPeer: queryPeer)
+        if fullRefreshPending {
+            let pendingShowStatus = fullRefreshPendingShowStatus
+            fullRefreshPending = false
+            fullRefreshPendingShowStatus = false
+            await refreshOnce(showStatus: pendingShowStatus, queryPeer: true)
+        }
+    }
+
+    private func refreshOnce(showStatus: Bool, queryPeer: Bool) async {
         isRefreshing = true
+        refreshQueriesPeer = queryPeer
         defer { isRefreshing = false }
 
         if showStatus {
@@ -256,7 +284,7 @@ final class DeskLuxViewModel: ObservableObject {
         }
 
         config = DeskLuxConfig.load()
-        let report = await coordinator.getStatus(config: config, queryPeer: true)
+        let report = await coordinator.getStatus(config: config, queryPeer: queryPeer)
 
         suppressCallbacks = true
         defer { suppressCallbacks = false }
@@ -278,7 +306,10 @@ final class DeskLuxViewModel: ObservableObject {
         }
 
         // Swift (dynamic owner: local Mac vs Windows peer)
-        swiftOwner = report.swiftOwner
+        // Without a peer query the owner is only known when Swift is attached to this Mac.
+        if queryPeer || report.mac.swiftPresentOnMac {
+            swiftOwner = report.swiftOwner
+        }
         if report.mac.swiftPresentOnMac {
             swiftIsHdr = false
             swiftMin = 0
@@ -287,6 +318,8 @@ final class DeskLuxViewModel: ObservableObject {
             swiftValue = pct
             swiftReadout = "\(Int(pct))%"
             swiftBadge = report.mac.swiftHdrOnMac ? "\(localHost) · BetterDisplay HDR" : "\(localHost) · BetterDisplay"
+        } else if !queryPeer {
+            // Peer not queried: keep the last known Swift owner, badge and readout.
         } else if let sw = report.legion.payload?.local?.swift {
             let hdr = sw.hdrEnabled ?? true
             swiftIsHdr = hdr
@@ -310,18 +343,20 @@ final class DeskLuxViewModel: ObservableObject {
             swiftReadout = "—"
         }
 
-        // Legion (remote Peer Mesh)
-        legionOnline = report.legion.online
-        legionLatencyMs = report.legion.latencyMs
-        if report.legion.online, let lg = report.legion.payload?.local?.legion {
-            let wmi = Double(lg.wmiBrightness ?? config.nitsToLegionWmi(targetNits))
-            legionWmi = wmi
-            let est = Int((lg.estimatedNits ?? config.legionWmiToNits(Int(wmi))).rounded())
-            legionReadout = "\(Int(wmi))% (~\(est)n)"
-            legionBadge = "\(peerHost) · \(lg.controlMode ?? "WMI") (\(report.legion.latencyMs) ms)"
-        } else {
-            legionBadge = "\(peerHost) · \(report.legion.error ?? "Offline")"
-            legionReadout = "Offline"
+        // Legion (remote Peer Mesh); a local-only refresh keeps the last known peer state
+        if queryPeer {
+            legionOnline = report.legion.online
+            legionLatencyMs = report.legion.latencyMs
+            if report.legion.online, let lg = report.legion.payload?.local?.legion {
+                let wmi = Double(lg.wmiBrightness ?? config.nitsToLegionWmi(targetNits))
+                legionWmi = wmi
+                let est = Int((lg.estimatedNits ?? config.legionWmiToNits(Int(wmi))).rounded())
+                legionReadout = "\(Int(wmi))% (~\(est)n)"
+                legionBadge = "\(peerHost) · \(lg.controlMode ?? "WMI") (\(report.legion.latencyMs) ms)"
+            } else {
+                legionBadge = "\(peerHost) · \(report.legion.error ?? "Offline")"
+                legionReadout = "Offline"
+            }
         }
 
         if followLaptopKeys && retinaFollowTask == nil {
@@ -355,7 +390,13 @@ final class DeskLuxViewModel: ObservableObject {
         }
 
         refreshCurveSummary()
-        if abs(fresh.targetNits - oldTarget) >= 0.5 {
+        if fresh.loadError != nil {
+            configErrorShown = true
+            statusMessage = Self.configUnreadableStatus
+        } else if configErrorShown {
+            configErrorShown = false
+            statusMessage = "config.json is readable again · settings reloaded"
+        } else if abs(fresh.targetNits - oldTarget) >= 0.5 {
             statusMessage = "Synced externally → \(Int(fresh.targetNits.rounded())) nits"
         }
         onMenuBarNeedsUpdate?()
@@ -372,9 +413,15 @@ final class DeskLuxViewModel: ObservableObject {
         legionTrimOffset = cfg.displays.legion.trimOffset
     }
 
+    private var configErrorShown = false
+    private static let configUnreadableStatus = "config.json unreadable · using last good settings · changes are not saved until it is fixed"
+
     private func saveConfigLocally() {
         configWatcher?.markSelfWrite()
-        config.save()
+        if config.save() { return }
+        let unreadable = !DeskLuxConfig.lastLoadStatus.valid
+        configErrorShown = unreadable
+        statusMessage = unreadable ? Self.configUnreadableStatus : "Settings could not be saved to config.json"
     }
 
     // MARK: - User Interactions (Sliders, Presets, Steps, Toggles)

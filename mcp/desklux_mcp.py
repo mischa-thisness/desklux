@@ -61,8 +61,18 @@ BUILT_IN_PRESETS: Dict[str, float] = {
     "max": 450.0,
 }
 
+# Schema version this program reads and writes (see "version" in config/config.schema.json).
+CONFIG_SCHEMA_VERSION = 1
+
+# Migration hook: CONFIG_MIGRATIONS[n] upgrades a raw config dict from schema version n to n + 1.
+# Add an entry here (and the matching step in the C# and Swift loaders) with the first schema change.
+CONFIG_MIGRATIONS: Dict[int, Any] = {}
+
+# Derived values that older builds wrote into the file; never persisted.
+DERIVED_CONFIG_KEYS = ("effectiveMaxNits",)
+
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "version": 1,
+    "version": CONFIG_SCHEMA_VERSION,
     "targetNits": 240,
     "lockToSwiftMax": False,
     "followLaptopKeys": True,
@@ -186,8 +196,40 @@ def _read_json_safe(path: Path) -> Dict[str, Any]:
     return {}
 
 
+def migrate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Upgrade a raw config dict to CONFIG_SCHEMA_VERSION. A newer version is passed through unchanged."""
+    ver = raw.get("version", 1)
+    if isinstance(ver, float) and ver.is_integer():
+        ver = int(ver)
+    if isinstance(ver, bool) or not isinstance(ver, int):
+        raise ValueError("'version' must be an integer")
+    ver = max(1, ver)
+    out = raw
+    while ver < CONFIG_SCHEMA_VERSION:
+        step = CONFIG_MIGRATIONS.get(ver)
+        if step is None:
+            raise ValueError(f"no migration from config version {ver}")
+        out = step(copy.deepcopy(out))
+        ver += 1
+    if out.get("version") != ver:
+        out = dict(out)
+        out["version"] = ver
+    return out
+
+
+# Agent guardrails must be real JSON booleans. A string such as "false" would be truthy here
+# (while the C# and Swift loaders reject it), so a non-boolean value makes the file invalid and
+# the loader keeps the last good config or fails closed instead of silently enabling access.
+AGENT_GUARDRAIL_BOOL_KEYS = ("agentMcpEnabled", "agentAllowRemote", "agentAllowDisplayPower", "agentAllowLock")
+
+
 def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    merged = _deep_merge(DEFAULT_CONFIG, cfg)
+    merged = _deep_merge(DEFAULT_CONFIG, migrate_config(cfg))
+    for key in AGENT_GUARDRAIL_BOOL_KEYS:
+        if not isinstance(merged.get(key), bool):
+            raise ValueError(f"'{key}' must be true or false")
+    for derived in DERIVED_CONFIG_KEYS:
+        merged.pop(derived, None)
     port = int(merged.get("agentMcpPort") or DEFAULT_PORT)
     if port < 1024 or port > 65535:
         port = DEFAULT_PORT
@@ -214,28 +256,217 @@ def ensure_valid_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
-    path = get_config_path()
-    if path.exists():
-        raw = _read_json_safe(path)
-        if raw:
-            return ensure_valid_config(raw)
-    cfg = ensure_valid_config({})
-    if create_if_missing:
+# --- Config file integrity -------------------------------------------------
+# A config file that exists but cannot be read or parsed is never overwritten:
+# it is copied once to "<name>.corrupt-<timestamp>", the process keeps running
+# on the last good config it loaded (or on in-memory defaults when it has none),
+# every save is refused until the file is fixed, and the error is reported by
+# desklux_diagnostics / desklux_status.
+
+CONFIG_READ_ATTEMPTS = 3
+CONFIG_READ_RETRY_SECONDS = 0.06
+MAX_CORRUPT_COPIES = 10
+
+_CONFIG_STATE_LOCK = threading.RLock()
+_LAST_GOOD_CONFIG: Optional[Dict[str, Any]] = None
+_CONFIG_LOAD_ERROR: Optional[Dict[str, Any]] = None
+_CONFIG_FAILED_SIGNATURE: Optional[Tuple[int, int]] = None
+
+
+class ConfigUnreadableError(RuntimeError):
+    """The config file exists but cannot be read or parsed, so it must not be overwritten."""
+
+
+def _config_file_signature(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_config_file(path: Path) -> Tuple[str, Optional[Dict[str, Any]], Optional[bytes], str]:
+    """Read and validate the config file.
+
+    Returns (state, config, raw_bytes, error) where state is one of
+    "missing", "ok", "io_error" (could not read) or "invalid" (read but unusable).
+    Reads are retried briefly so a file caught mid-save by another writer is not misjudged.
+    """
+    state, blob, error = "io_error", None, ""
+    # A file already judged unreadable and unchanged since then is not re-polled with retries.
+    with _CONFIG_STATE_LOCK:
+        known_bad = _CONFIG_FAILED_SIGNATURE
+    attempts = 1 if (known_bad is not None and known_bad == _config_file_signature(path)) else CONFIG_READ_ATTEMPTS
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(CONFIG_READ_RETRY_SECONDS)
         try:
-            save_config(cfg)
-        except Exception:
-            pass
+            blob = path.read_bytes()
+        except FileNotFoundError:
+            return "missing", None, None, ""
+        except OSError as exc:
+            state, blob, error = "io_error", None, f"cannot read {path.name}: {exc}"
+            continue
+        try:
+            data = json.loads(blob.decode("utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("top-level JSON value must be an object")
+            return "ok", ensure_valid_config(data), blob, ""
+        except Exception as exc:
+            state, error = "invalid", f"{path.name} is not a valid DeskLux config: {exc}"
+    return state, None, blob, error
+
+
+def _quarantine_corrupt_config(path: Path, blob: bytes) -> Optional[Path]:
+    """Keep a copy of an unparsable config as <name>.corrupt-<timestamp> (once per distinct content)."""
+    try:
+        existing = sorted(path.parent.glob(path.name + ".corrupt-*"), key=lambda p: p.name)
+        for prev in existing:
+            try:
+                if prev.read_bytes() == blob:
+                    return prev
+            except OSError:
+                continue
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = path.parent / f"{path.name}.corrupt-{stamp}"
+        n = 1
+        while dest.exists():
+            n += 1
+            dest = path.parent / f"{path.name}.corrupt-{stamp}-{n}"
+        dest.write_bytes(blob)
+        for stale in existing[: max(0, len(existing) + 1 - MAX_CORRUPT_COPIES)]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return dest
+    except OSError:
+        return None
+
+
+def _record_config_failure(path: Path, state: str, blob: Optional[bytes], error: str) -> Dict[str, Any]:
+    global _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
+    copy_path = _quarantine_corrupt_config(path, blob) if (state == "invalid" and blob is not None) else None
+    info = {
+        "error": error or f"cannot read {path.name}",
+        "kind": state,
+        "corrupt_copy": str(copy_path) if copy_path else None,
+    }
+    with _CONFIG_STATE_LOCK:
+        _CONFIG_LOAD_ERROR = info
+        _CONFIG_FAILED_SIGNATURE = _config_file_signature(path) if state == "invalid" else None
+    return info
+
+
+def config_load_error() -> Optional[Dict[str, Any]]:
+    """Details of the last failed config read, or None when the file on disk is usable."""
+    with _CONFIG_STATE_LOCK:
+        return dict(_CONFIG_LOAD_ERROR) if _CONFIG_LOAD_ERROR else None
+
+
+def load_config(create_if_missing: bool = True) -> Dict[str, Any]:
+    global _LAST_GOOD_CONFIG, _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
+    path = get_config_path()
+    state, cfg, blob, error = _read_config_file(path)
+    if state == "ok" and cfg is not None:
+        with _CONFIG_STATE_LOCK:
+            _LAST_GOOD_CONFIG = copy.deepcopy(cfg)
+            _CONFIG_LOAD_ERROR = None
+            _CONFIG_FAILED_SIGNATURE = None
+        return cfg
+    if state == "missing":
+        # Defaults are only ever written when no config file exists at all.
+        cfg = ensure_valid_config({})
+        with _CONFIG_STATE_LOCK:
+            _CONFIG_LOAD_ERROR = None
+            _CONFIG_FAILED_SIGNATURE = None
+        if create_if_missing:
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+        return cfg
+
+    _record_config_failure(path, state, blob, error)
+    with _CONFIG_STATE_LOCK:
+        if _LAST_GOOD_CONFIG is not None:
+            return copy.deepcopy(_LAST_GOOD_CONFIG)
+    return _fail_closed_config()
+
+
+def _fail_closed_config() -> Dict[str, Any]:
+    """Stand-in for an unreadable config when no good one was ever loaded.
+
+    The user's guardrails (kill switch, power/lock gates, remote access) are unknown, so
+    none of the permissive defaults apply: agent control stays off until the file is fixed.
+    """
+    cfg = ensure_valid_config({})
+    cfg["agentMcpEnabled"] = False
+    cfg["agentAllowDisplayPower"] = False
+    cfg["agentAllowLock"] = False
+    cfg["agentAllowRemote"] = False
     return cfg
 
 
+def agent_disabled_payload(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Error payload when the agentMcpEnabled kill switch is off (checked by every transport), else None."""
+    if cfg.get("agentMcpEnabled", True):
+        return None
+    err = config_load_error()
+    payload: Dict[str, Any] = {
+        "ok": False,
+        "error": "agent_mcp_disabled",
+        "hint": "Set agentMcpEnabled=true in config.json.",
+    }
+    if err:
+        payload["hint"] = "config.json could not be read, so agent control stays disabled until the file is fixed."
+        payload["config_error"] = err["error"]
+    return payload
+
+
 def save_config(cfg: Dict[str, Any]) -> None:
+    global _LAST_GOOD_CONFIG, _CONFIG_LOAD_ERROR, _CONFIG_FAILED_SIGNATURE
     path = get_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     clean = ensure_valid_config(cfg)
-    tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with _CONFIG_STATE_LOCK:
+        state, _, blob, error = _read_config_file(path)
+        if state in ("invalid", "io_error"):
+            info = _record_config_failure(path, state, blob, error)
+            raise ConfigUnreadableError(info["error"])
+        if state == "ok" and blob is not None:
+            # One-deep backup of the last readable file before it is replaced.
+            try:
+                bak_tmp = path.parent / f"{path.name}.bak.{os.getpid()}.{threading.get_ident()}.tmp"
+                bak_tmp.write_bytes(blob)
+                bak_tmp.replace(path.parent / f"{path.name}.bak")
+            except OSError:
+                pass
+        tmp = path.parent / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        _LAST_GOOD_CONFIG = copy.deepcopy(clean)
+        _CONFIG_LOAD_ERROR = None
+        _CONFIG_FAILED_SIGNATURE = None
+
+
+def _config_unreadable_payload(detail: str = "") -> Dict[str, Any]:
+    info = config_load_error() or {}
+    return {
+        "ok": False,
+        "error": "config_unreadable",
+        "detail": detail or info.get("error") or "config file cannot be read",
+        "config_path": str(get_config_path()),
+        "corrupt_copy": info.get("corrupt_copy"),
+        "hint": "Fix the JSON in the config file (or restore the .bak / .corrupt-* copy). Nothing was written.",
+    }
 
 
 def sanitize_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -325,6 +556,99 @@ def resolve_primary_peer(cfg: Dict[str, Any]) -> Tuple[str, str]:
                 return (name, str(info["url"]).strip().rstrip("/"))
 
     return (str(cfg.get("peerName") or f"{target_os}-peer").strip(), "")
+
+
+# ── Mesh token origin binding ───────────────────────────────────────────────────
+# The peer-mesh bearer token authorises remote command execution on the other
+# workstation. Peer URLs in config.json can be changed through the agent API, so
+# the token is only ever attached to https origins listed in places the agent API
+# cannot write: DESKLUX_PEER_URL, DESKLUX_MESH_TRUSTED_ORIGINS, the mesh's own
+# peers.json, or desklux-trusted-origins.txt next to the token file.
+MESH_TRUSTED_ORIGINS_FILE = "desklux-trusted-origins.txt"
+MESH_UNTRUSTED_HINT = (
+    "The mesh token is only sent to https origins listed in ~/.config/antigravity-mesh/peers.json, "
+    "~/.config/antigravity-mesh/" + MESH_TRUSTED_ORIGINS_FILE + " (one origin per line), "
+    "DESKLUX_PEER_URL or DESKLUX_MESH_TRUSTED_ORIGINS. Add this peer's origin there by hand to enable sync."
+)
+
+
+def _mesh_dir() -> Path:
+    return Path.home() / ".config" / "antigravity-mesh"
+
+
+def https_origin(url: Any) -> str:
+    """Normalised 'https://host:port' of a URL, or '' when it is not a plain https URL."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    return f"https://{parts.hostname.lower().rstrip('.')}:{port or 443}"
+
+
+def validate_peer_url(url: str) -> str:
+    """Return '' when url is acceptable as a peer URL, else an error code."""
+    if not str(url or "").lower().startswith("https://"):
+        return "invalid_url_scheme"
+    if not https_origin(url):
+        return "invalid_url"
+    parts = urllib.parse.urlsplit(url)
+    if parts.query or parts.fragment or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return "invalid_url"
+    return ""
+
+
+def mesh_trusted_origins() -> set:
+    candidates: List[str] = [os.environ.get("DESKLUX_PEER_URL", "")]
+    candidates += re.split(r"[,\s]+", os.environ.get("DESKLUX_MESH_TRUSTED_ORIGINS", ""))
+    mesh = _read_json_safe(_mesh_dir() / "peers.json")
+    peers = mesh.get("peers")
+    if isinstance(peers, dict):
+        for info in peers.values():
+            if isinstance(info, dict) and isinstance(info.get("url"), str):
+                candidates.append(info["url"])
+    try:
+        for line in (_mesh_dir() / MESH_TRUSTED_ORIGINS_FILE).read_text(encoding="utf-8-sig").splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                candidates.append(line)
+    except Exception:
+        pass
+    return {o for o in (https_origin(c) for c in candidates) if o}
+
+
+def is_mesh_trusted_url(url: Any) -> bool:
+    origin = https_origin(url)
+    return bool(origin) and origin in mesh_trusted_origins()
+
+
+def mesh_token_for(url: Any) -> str:
+    """The mesh bearer token if (and only if) url points at a trusted https origin, else ''."""
+    if not is_mesh_trusted_url(url):
+        return ""
+    token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip()
+    if not token:
+        try:
+            token = (_mesh_dir() / "token").read_text(encoding="utf-8").strip()
+        except Exception:
+            token = ""
+    return token
+
+
+def mesh_auth_headers(url: Any) -> Dict[str, str]:
+    token = mesh_token_for(url)
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Peer requests never follow redirects, so headers cannot be replayed to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
 
 
 def effective_max_nits(cfg: Dict[str, Any]) -> float:
@@ -515,23 +839,19 @@ def _ping_peer_mesh(url: str, timeout: float = 2.0) -> Tuple[bool, int, str]:
         return False, 0, "hardware_disabled"
     if not url:
         return False, 0, "peer_not_configured"
+    if not https_origin(url):
+        return False, 0, "peer_url_not_https"
     t0 = time.monotonic()
-    token = os.environ.get("DESKLUX_MESH_TOKEN", "").strip()
-    if not token:
-        tok_path = Path.home() / ".config" / "antigravity-mesh" / "token"
-        if tok_path.exists():
-            try:
-                token = tok_path.read_text(encoding="utf-8").strip()
-            except Exception:
-                token = ""
+    # Authorization is attached only for trusted origins; any other peer gets a plain health probe.
     req = urllib.request.Request(
         f"{url.rstrip('/')}/v1/health",
-        headers={"Authorization": f"Bearer {token}"} if token else {},
+        headers=mesh_auth_headers(url),
         method="GET",
     )
     try:
         ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             ms = int((time.monotonic() - t0) * 1000)
             return 200 <= resp.status < 300, ms, f"HTTP {resp.status}"
     except Exception as exc:
@@ -751,7 +1071,7 @@ TOOLS_LIST: List[Dict[str, Any]] = [
     _tool_def(
         "desklux_peers",
         "Manage Peer Workstations & Mesh Routes",
-        "List configured peer workstations, live-ping peer RTT, upsert peer routes, or remove a peer.",
+        "List configured peer workstations, live-ping peer RTT, upsert peer routes (https only), or remove a peer. The mesh token is never sent to a peer URL set here unless its origin is trusted outside this API.",
         {
             "action": {"type": "string", "enum": ["list", "ping", "upsert", "remove"]},
             "name": {"type": "string"},
@@ -879,6 +1199,7 @@ class DeskLuxAgentCore:
             "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True)),
             "sync_peer": bool(cfg.get("syncPeer", True)),
             "primary_source": cfg.get("primarySource", "auto"),
+            "config_valid": config_load_error() is None,
             "agent_safety": {
                 "mcp_enabled": bool(cfg.get("agentMcpEnabled", True)),
                 "min_nits": cfg["agentMinNits"],
@@ -910,6 +1231,8 @@ class DeskLuxAgentCore:
             "follow_laptop_keys": bool(cfg.get("followLaptopKeys", True)),
             "sync_peer": bool(cfg.get("syncPeer", True)),
             "primary_source": cfg.get("primarySource", "auto"),
+            "config_valid": config_load_error() is None,
+            "config_error": (config_load_error() or {}).get("error"),
             "hardware": hw,
             "displays": {
                 "swift": {
@@ -931,6 +1254,7 @@ class DeskLuxAgentCore:
                 "name": peer_host,
                 "url": peer_url,
                 "configured": bool(peer_url),
+                "mesh_token_trusted": is_mesh_trusted_url(peer_url),
                 "online": peer_online,
                 "rtt_ms": peer_rtt,
                 "detail": peer_detail,
@@ -1077,6 +1401,16 @@ class DeskLuxAgentCore:
     # --- 10 Tools ---
 
     def execute_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        # Kill switch lives in the shared dispatcher so stdio, /mcp and REST all honour it.
+        disabled = agent_disabled_payload(load_config())
+        if disabled is not None:
+            return False, disabled
+        try:
+            return self._dispatch_tool(name, args)
+        except ConfigUnreadableError as exc:
+            return False, _config_unreadable_payload(str(exc))
+
+    def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         if name == "desklux_status":
             return True, self.build_unified_status(
                 refresh=bool(args.get("refresh", True)),
@@ -1483,7 +1817,7 @@ class DeskLuxAgentCore:
             return True, {
                 "ok": True,
                 "local_host": resolve_local_host(cfg),
-                "active_peer": {"name": p_name, "url": p_url, "configured": bool(p_url)},
+                "active_peer": {"name": p_name, "url": p_url, "configured": bool(p_url), "mesh_token_trusted": is_mesh_trusted_url(p_url)},
                 "configured_peers": cfg["peers"],
             }
 
@@ -1506,8 +1840,9 @@ class DeskLuxAgentCore:
             enabled = bool(args.get("enabled", True))
             if not name or not url:
                 return False, {"ok": False, "error": "missing_name_or_url"}
-            if not (url.startswith("http://") or url.startswith("https://")):
-                return False, {"ok": False, "error": "invalid_url_scheme"}
+            url_error = validate_peer_url(url)
+            if url_error:
+                return False, {"ok": False, "error": url_error, "hint": "Peer URLs must be https://host[:port] without credentials, query or fragment."}
             updated = False
             for p in cfg["peers"]:
                 if isinstance(p, dict) and str(p.get("name", "")).lower() == name.lower():
@@ -1522,7 +1857,11 @@ class DeskLuxAgentCore:
                 cfg["peers"].append({"name": name, "os": os_val, "url": url, "tailscaleIp": ts_ip, "enabled": enabled})
             save_config(cfg)
             self.broadcast_sse("status")
-            return True, {"ok": True, "action": "upsert", "name": name, "os": os_val, "url": url, "enabled": enabled, "peers": cfg["peers"]}
+            result = {"ok": True, "action": "upsert", "name": name, "os": os_val, "url": url, "enabled": enabled, "peers": cfg["peers"]}
+            result["mesh_token_trusted"] = is_mesh_trusted_url(url)
+            if not result["mesh_token_trusted"]:
+                result["hint"] = MESH_UNTRUSTED_HINT
+            return True, result
 
         if action == "remove":
             name = str(args.get("name") or "").strip()
@@ -1720,13 +2059,27 @@ class DeskLuxAgentCore:
             issues.append("Peer mesh endpoint not configured (local-only mode active).")
         if cli_path is None and host_os_key() in ("windows", "macos") and not _no_hardware():
             issues.append("Native desktop CLI not found; operating in Python fallback mode.")
+        if int(cfg.get("version", 1)) > CONFIG_SCHEMA_VERSION:
+            issues.append(
+                f"config.json has schema version {cfg['version']}, newer than this program understands "
+                f"({CONFIG_SCHEMA_VERSION}); unknown settings are kept but ignored. Update DeskLux."
+            )
+        cfg_err = config_load_error()
+        cfg_info: Dict[str, Any] = {"path": str(get_config_path()), "exists": get_config_path().exists(), "valid": cfg_err is None}
+        if cfg_err:
+            cfg_info["error"] = cfg_err["error"]
+            cfg_info["corrupt_copy"] = cfg_err.get("corrupt_copy")
+            issues.append(
+                f"Config file is unreadable ({cfg_err['error']}); running on the last good settings and "
+                "refusing to save until it is fixed."
+            )
         return True, {
             "ok": True,
             "platform": host_os_key(),
             "runtime": "python-stdlib",
             "version": SERVER_VERSION,
             "local_host": local_host,
-            "config": {"path": str(get_config_path()), "exists": get_config_path().exists(), "valid": True},
+            "config": cfg_info,
             "native_cli": str(cli_path) if cli_path else None,
             "hardware": hw,
             "peer_mesh": peer_check,
@@ -1849,6 +2202,9 @@ class DeskLuxAgentCore:
 
             if method == "resources/read":
                 uri = str(params.get("uri") or "")
+                disabled = agent_disabled_payload(load_config())
+                if disabled is not None:
+                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "agent_mcp_disabled", "data": disabled}}
                 content = self.read_resource(uri)
                 if content is None:
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
@@ -1964,8 +2320,9 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             if route == "openapi.json":
                 self._send_json(200, core.build_openapi(), head_only=head_only)
                 return
-            if not cfg.get("agentMcpEnabled", True):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agentMcpEnabled=true in config.json."}, head_only=head_only)
+            disabled = agent_disabled_payload(cfg)
+            if disabled is not None:
+                self._send_json(503, disabled, head_only=head_only)
                 return
 
             if route == "mcp":
@@ -2049,8 +2406,9 @@ def make_http_server(host: str, port: int, core: DeskLuxAgentCore) -> http.serve
             cfg = self._preflight()
             if cfg is None:
                 return
-            if not cfg.get("agentMcpEnabled", True):
-                self._send_json(503, {"ok": False, "error": "agent_mcp_disabled", "hint": "Set agentMcpEnabled=true in config.json."})
+            disabled = agent_disabled_payload(cfg)
+            if disabled is not None:
+                self._send_json(503, disabled)
                 return
             route = self._route()
             body = self._read_body()
@@ -2292,6 +2650,44 @@ def run_self_test() -> int:
 
             ok, peer_up = call_tool("desklux_peers", {"action": "upsert", "name": "studio-mac", "os": "macos", "url": "https://studio-mac.example.ts.net:8443", "tailscale_ip": "100.64.0.10"})
             assert ok and len(peer_up["peers"]) == 1
+            assert peer_up["mesh_token_trusted"] is False and "hint" in peer_up
+            # Mesh token origin binding: the token goes only to trusted https origins, never to a URL set via the API
+            os.environ["DESKLUX_MESH_TOKEN"] = "test-mesh-token-not-a-secret"
+            os.environ["DESKLUX_MESH_TRUSTED_ORIGINS"] = "https://trusted-peer.example.ts.net:8443"
+            assert mesh_auth_headers("https://trusted-peer.example.ts.net:8443/") == {"Authorization": "Bearer test-mesh-token-not-a-secret"}
+            assert mesh_auth_headers("https://TRUSTED-peer.example.ts.net:8443/v1/exec")
+            for untrusted in (
+                "https://studio-mac.example.ts.net:8443",            # set through the API just above
+                "http://trusted-peer.example.ts.net:8443",           # clear text
+                "https://trusted-peer.example.ts.net",               # other port
+                "https://trusted-peer.example.ts.net:8444",
+                "https://trusted-peer.example.ts.net:8443@attacker.example",
+                "https://user:pw@trusted-peer.example.ts.net:8443",
+                "https://trusted-peer.example.ts.net.attacker.example:8443",
+                "https://attacker.example/?https://trusted-peer.example.ts.net:8443",
+                "",
+            ):
+                assert mesh_auth_headers(untrusted) == {}, f"Mesh token would be sent to untrusted URL {untrusted!r}"
+                assert mesh_token_for(untrusted) == ""
+            os.environ["DESKLUX_NO_HARDWARE"] = "0"
+            try:
+                assert _ping_peer_mesh("http://attacker.example:8443") == (False, 0, "peer_url_not_https")
+            finally:
+                os.environ["DESKLUX_NO_HARDWARE"] = "1"
+            for bad_url, code in (
+                ("http://studio-mac.example.ts.net:8443", "invalid_url_scheme"),
+                ("ftp://studio-mac.example.ts.net", "invalid_url_scheme"),
+                ("https://user:pw@studio-mac.example.ts.net:8443", "invalid_url"),
+                ("https://studio-mac.example.ts.net:8443/?next=x", "invalid_url"),
+                ("https://:8443", "invalid_url"),
+            ):
+                ok, rej = call_tool("desklux_peers", {"action": "upsert", "name": "studio-mac", "url": bad_url})
+                assert not ok and rej["error"] == code, f"Peer URL {bad_url!r} was not rejected with {code}: {rej}"
+            assert [p["url"] for p in load_config()["peers"] if p.get("name") == "studio-mac"] == ["https://studio-mac.example.ts.net:8443"]
+            ok, peer_ls = call_tool("desklux_peers", {"action": "list"})
+            assert ok and "mesh_token_trusted" in peer_ls["active_peer"]
+            os.environ.pop("DESKLUX_MESH_TOKEN", None)
+            os.environ.pop("DESKLUX_MESH_TRUSTED_ORIGINS", None)
             ok, peer_rm = call_tool("desklux_peers", {"action": "remove", "name": "studio-mac"})
             assert ok and peer_rm["removed"] == 1
 
@@ -2310,6 +2706,69 @@ def run_self_test() -> int:
 
             ok, diag = call_tool("desklux_diagnostics", {"check_peer": False})
             assert ok and diag["config"]["valid"] is True
+
+            # 4b. Config integrity: an unreadable config.json is never replaced with defaults
+            good_bytes = tmp_cfg.read_bytes()
+            assert (Path(tmpdir) / "config.json.bak").exists(), "No config.json.bak after saves"
+            bad_bytes = good_bytes.replace(b'"targetNits"', b'// hand edit\n  "targetNits"', 1)
+            assert bad_bytes != good_bytes
+            tmp_cfg.write_bytes(bad_bytes)
+            kept = load_config()
+            assert kept["lockToSwiftMax"] is True and kept["agentMaxNits"] == 300, "Last good config was not kept in memory"
+            assert tmp_cfg.read_bytes() == bad_bytes, "Unreadable config.json was overwritten on load"
+            copies = sorted(Path(tmpdir).glob("config.json.corrupt-*"))
+            assert len(copies) == 1 and copies[0].read_bytes() == bad_bytes, "Corrupt copy missing"
+            ok, diag_bad = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and diag_bad["config"]["valid"] is False and diag_bad["config"]["corrupt_copy"] == str(copies[0])
+            ok, st_bad = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert ok and st_bad["config_valid"] is False and st_bad["config_error"]
+            ok, wr_bad = call_tool("desklux_brightness", {"action": "set_nits", "nits": 150})
+            assert (not ok) and wr_bad["error"] == "config_unreadable", "Write over unreadable config was not refused"
+            assert tmp_cfg.read_bytes() == bad_bytes, "Unreadable config.json was overwritten by a tool call"
+            assert len(list(Path(tmpdir).glob("config.json.corrupt-*"))) == 1, "Corrupt copy duplicated"
+            tmp_cfg.write_bytes(b'{"agentMcpPort": "not-a-port"}')
+            load_config()
+            assert tmp_cfg.read_bytes() == b'{"agentMcpPort": "not-a-port"}', "Config with a wrong value type was overwritten"
+            assert len(list(Path(tmpdir).glob("config.json.corrupt-*"))) == 2
+            tmp_cfg.write_bytes(good_bytes)
+            ok, diag = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and diag["config"]["valid"] is True and "error" not in diag["config"]
+            ok, st_ok = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert ok and st_ok["config_valid"] is True and st_ok["config_error"] is None
+
+            # 4c. Unknown keys survive a load/save cycle, derived keys do not, a newer version number is kept
+            raw_cfg = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            raw_cfg["futureTopLevel"] = {"keep": [1, 2, 3]}
+            raw_cfg["displays"]["legion"]["futureNested"] = "keep-me"
+            raw_cfg["effectiveMaxNits"] = 123
+            raw_cfg["version"] = CONFIG_SCHEMA_VERSION + 1
+            tmp_cfg.write_text(json.dumps(raw_cfg, indent=2), encoding="utf-8")
+            ok, pr_save = call_tool("desklux_preset", {"action": "save", "preset": "roundtrip", "nits": 111})
+            assert ok
+            after = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            assert after["futureTopLevel"] == {"keep": [1, 2, 3]} and after["displays"]["legion"]["futureNested"] == "keep-me"
+            assert "effectiveMaxNits" not in after, "Derived effectiveMaxNits was written to config.json"
+            assert after["version"] == CONFIG_SCHEMA_VERSION + 1, "Newer schema version was downgraded"
+            ok, diag_ver = call_tool("desklux_diagnostics", {"check_peer": False})
+            assert ok and any("schema version" in i for i in diag_ver["issues"])
+            after["version"] = CONFIG_SCHEMA_VERSION
+            del after["presets"]["roundtrip"], after["futureTopLevel"], after["displays"]["legion"]["futureNested"]
+            tmp_cfg.write_text(json.dumps(after, indent=2), encoding="utf-8")
+
+            # 4d. Built-in defaults match config/config.schema.json (when run from a repo checkout)
+            schema_checked = False
+            validator_path = REPO_ROOT / "config" / "validate_config.py"
+            if validator_path.exists() and (REPO_ROOT / "config" / "config.schema.json").exists():
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("desklux_validate_config", validator_path)
+                assert spec and spec.loader
+                validator = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(validator)
+                problems = validator.validate(ensure_valid_config({}), defaults=True)
+                assert not problems, f"Default config disagrees with config.schema.json: {problems}"
+                problems = validator.validate(load_config())
+                assert not problems, f"Saved config violates config.schema.json: {problems}"
+                schema_checked = True
 
             # 5. Live Embedded HTTP + OpenAPI + Manifest + SSE + Security Guardrail checks
             srv = make_http_server("127.0.0.1", 0, core)
@@ -2381,6 +2840,45 @@ def run_self_test() -> int:
                 srv.shutdown()
                 srv.server_close()
 
+            # 6. Kill switch is enforced by the shared dispatcher (stdio standalone path, no HTTP involved)
+            ok, ks = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert (not ok) and ks["error"] == "agent_mcp_disabled", "Kill switch not enforced for stdio tools/call"
+            ok, ks = call_tool("desklux_brightness", {"action": "set_nits", "nits": 120})
+            assert (not ok) and ks["error"] == "agent_mcp_disabled"
+            assert load_config()["targetNits"] != 120, "Disabled agent still changed the target"
+            rr = core.process_jsonrpc({"jsonrpc": "2.0", "id": 50, "method": "resources/read", "params": {"uri": "desklux://config"}})
+            assert rr and rr["error"]["message"] == "agent_mcp_disabled", "Kill switch not enforced for resources/read"
+            assert core.process_jsonrpc({"jsonrpc": "2.0", "id": 51, "method": "tools/list"})["result"]["tools"]
+
+            # 7. Fail closed: an unreadable config with no good copy in memory never yields permissive defaults
+            global _LAST_GOOD_CONFIG
+            cfg = load_config()
+            cfg["agentMcpEnabled"] = True
+            save_config(cfg)
+            ok, _ = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+            assert ok, "Kill switch did not re-enable"
+            tmp_cfg.write_bytes(tmp_cfg.read_bytes().replace(b'"agentMcpEnabled": true', b'"agentMcpEnabled": false,,', 1))
+            unreadable = tmp_cfg.read_bytes()
+            with _CONFIG_STATE_LOCK:
+                _LAST_GOOD_CONFIG = None  # simulate a freshly started process
+            closed = load_config()
+            assert closed["agentMcpEnabled"] is False and closed["agentAllowDisplayPower"] is False
+            assert closed["agentAllowLock"] is False and closed["agentAllowRemote"] is False
+            ok, fc = call_tool("desklux_brightness", {"action": "set_nits", "nits": 120})
+            assert (not ok) and fc["error"] == "agent_mcp_disabled" and fc.get("config_error"), "Unreadable config did not fail closed"
+            assert tmp_cfg.read_bytes() == unreadable, "Unreadable config.json was overwritten"
+            # A non-boolean guardrail (e.g. the string "false") is invalid, never truthy
+            for bad_flag in (b'"false"', b'0', b'null'):
+                flag_bytes = b'{"agentMcpEnabled": ' + bad_flag + b'}'
+                tmp_cfg.write_bytes(flag_bytes)
+                with _CONFIG_STATE_LOCK:
+                    _LAST_GOOD_CONFIG = None
+                flagged = load_config()
+                assert flagged["agentMcpEnabled"] is False, f"agentMcpEnabled={bad_flag!r} did not fail closed"
+                ok, fc = call_tool("desklux_status", {"include_peer": False, "refresh": False})
+                assert (not ok) and fc["error"] == "agent_mcp_disabled"
+                assert tmp_cfg.read_bytes() == flag_bytes
+
             print(json.dumps({
                 "ok": True,
                 "version": SERVER_VERSION,
@@ -2388,6 +2886,11 @@ def run_self_test() -> int:
                 "resources": 4,
                 "prompts": 3,
                 "http_checks": ["mcp", "openapi", "agent_manifest", "config_redaction", "sse", "origin_403", "bearer_401", "kill_switch_503"],
+                "config_checks": ["unreadable_not_overwritten", "corrupt_copy", "last_good_kept", "save_refused", "backup",
+                                  "unknown_keys_preserved", "derived_keys_dropped", "newer_version_kept"]
+                                 + (["defaults_match_schema"] if schema_checked else []),
+                "kill_switch_checks": ["stdio_tools_call", "stdio_resources_read", "unreadable_config_fails_closed", "non_boolean_guardrail_fails_closed"],
+                "peer_checks": ["mesh_token_only_to_trusted_https_origin", "http_peer_url_rejected", "ping_requires_https"],
                 "isolated_config": str(tmp_cfg),
             }, indent=2))
             return 0
@@ -2404,7 +2907,13 @@ def main() -> int:
     parser.add_argument("--print-config", nargs="?", const="http", metavar="CLIENT",
                         help="Print MCP client config JSON (http|stdio|claude|cursor|antigravity|codex|vscode)")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-test suite (zero user config mutation)")
+    parser.add_argument("--print-default-config", action="store_true",
+                        help="Print the built-in default config JSON (checked in CI against config/config.schema.json)")
     args = parser.parse_args()
+
+    if args.print_default_config:
+        print(json.dumps(ensure_valid_config({}), indent=2))
+        return 0
 
     if args.self_test:
         return run_self_test()

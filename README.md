@@ -184,7 +184,9 @@ desklux/
 ├── skills/
 │   └── desklux/SKILL.md      # Portable cross-agent skill definition
 ├── config/
-│   └── config.example.json   # Shared ~/.config/desk-brightness/config.json schema
+│   ├── config.schema.json    # JSON Schema: single definition of config.json (keys, types, defaults)
+│   ├── validate_config.py    # Stdlib validator used by CI (example + every program's defaults)
+│   └── config.example.json   # Example ~/.config/desk-brightness/config.json
 ├── .github/workflows/ci.yml  # CI: .NET 8 build, Python MCP self-test & zero-PII hygiene gate
 ├── llms.txt                  # Machine-readable AI discovery index
 ├── AGENTS.md                 # Developer / coding-agent quick context
@@ -236,7 +238,7 @@ python3 mcp/desklux_mcp.py --http --port 18432
 
 ## Configuration (`~/.config/desk-brightness/config.json`)
 
-Copy [config/config.example.json](config/config.example.json) to `~/.config/desk-brightness/config.json` (or override the path with `DESKLUX_CONFIG_PATH`).
+Copy [config/config.example.json](config/config.example.json) to `~/.config/desk-brightness/config.json` (or override the path with `DESKLUX_CONFIG_PATH`). Every key, its type and its default are defined once in [config/config.schema.json](config/config.schema.json); check a hand-edited file with `python3 config/validate_config.py ~/.config/desk-brightness/config.json`. Keys a program does not know are kept when it saves, so a newer build's settings survive an older build. `version` is the schema version: loaders upgrade older files when they read them and keep (but warn about) a newer one.
 
 1. **Symmetrical Peer Workstations (`peers`):** Both macOS and Windows read the same `peers` array and automatically pick their own OS entry as local and the opposite OS entry as peer:
    ```json
@@ -248,13 +250,16 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
    }
    ```
    Peer endpoints can also be auto-discovered from `~/.config/antigravity-mesh/peers.json` or overridden via `DESKLUX_PEER_URL`, `DESKLUX_PEER_NAME`, and `DESKLUX_LOCAL_NAME`.
+
+   Peer URLs must be `https://`. The mesh token is only sent to origins listed in the mesh's `peers.json`, in `DESKLUX_PEER_URL` / `DESKLUX_MESH_TRUSTED_ORIGINS`, or in `~/.config/antigravity-mesh/desklux-trusted-origins.txt` (one `https://host:port` per line). If your peer URL lives only in DeskLux's `config.json`, add its origin to that file once on each machine, otherwise sync reports "Peer URL origin is not trusted for the mesh token". Details in [SECURITY.md](SECURITY.md).
 2. **Optional Sonos Mute on Desk-Off (`sonosIp`):** `desk-off` automatically resolves your Sonos speaker IP from `sonosIp` in `config.json`, `DESKLUX_SONOS_IP`, or `~/.config/sonos-beam/config.json`.
 3. **AI Agent & MCP Guardrails:**
-   - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*`.
+   - `"agentMcpEnabled"` (default `true`): Master kill switch for `/mcp`, `/api/v1/*` and the stdio MCP servers' standalone mode. If `config.json` cannot be read and the process has no earlier good copy, agent control is treated as disabled until the file is fixed.
    - `"agentMcpPort"` (default `18432`, env `DESKLUX_MCP_PORT`): Loopback HTTP port.
    - `"agentMinNits"` / `"agentMaxNits"` (defaults `15` / `450`): Luminance bounds enforced on autonomous agent writes unless `"force": true` is passed.
    - `"agentAllowDisplayPower"` (default `true`) & `"agentAllowLock"` (default `false`): Explicit gates for display sleep/wake and workstation locking.
    - `"agentRemoteToken"` (default `""`, env `DESKLUX_MCP_TOKEN`) & `"agentAllowRemote"` (default `false`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
+4. **If `config.json` cannot be read (typo, trailing comma, wrong value type):** no DeskLux program overwrites it. Defaults are only written when the file does not exist. The unreadable file stays in place and is copied once to `config.json.corrupt-<timestamp>`; the running app keeps the last settings it loaded successfully, refuses to save, and reports the problem in its status line, on the CLI's stderr, and in `desklux_diagnostics` (`config.valid: false`, `config.error`, `config.corrupt_copy`). Fix the file and it is picked up again. Every successful save also keeps the previous file as `config.json.bak`.
 
 ---
 
@@ -263,6 +268,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 - **Zero Cloud:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer mesh, and MCP/REST/SSE traffic remains strictly local or on your private Tailscale mesh.
 - **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth & Secret Redaction:** Bearer tokens are checked in constant time and automatically redacted (`***REDACTED***`) in `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")`.
+- **Mesh Token Bound to Trusted Origins:** The peer-mesh token is only sent over `https://` to origins listed outside the agent-writable config, so changing a peer URL through the API cannot redirect it.
 - See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability disclosure policy.
 
 ---
@@ -279,7 +285,8 @@ This project — including its native platform implementations, embedded & stdio
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [AGENTS.md](AGENTS.md) — Coding-agent workspace map and verification commands.
 - [skills/desklux/SKILL.md](skills/desklux/SKILL.md) — Drop-in portable AI agent skill.
-- [config/config.example.json](config/config.example.json) — Complete shared configuration schema.
+- [config/config.schema.json](config/config.schema.json) — JSON Schema for the shared configuration (keys, types, defaults).
+- [config/config.example.json](config/config.example.json) — Complete example configuration.
 - [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Local-first threat model, luminance/power guardrails, and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build, parity, and PR checklist.
