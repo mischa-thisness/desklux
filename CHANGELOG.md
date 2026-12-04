@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.3.1] — 2026-12-04
+
+### Highlights
+- **Audit PR #1 Security & Config Hardening (`9c634ba`):** Never overwrite unreadable `config.json` with defaults, fail-closed kill switch in tool dispatcher, `config.schema.json` CI validation, trusted HTTPS peer origins for mesh token, and peer-originated sync refresh throttling.
+
 ### Changed
 - **Documentation & Sovereign Studio Visuals (`86e3d24`, `1df5ac3`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS showcase screenshots, and an evergreen README hero banner.
 
