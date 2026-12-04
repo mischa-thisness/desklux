@@ -280,6 +280,7 @@ This project — including its native platform implementations, embedded & stdio
 - [AGENTS.md](AGENTS.md) — Coding-agent workspace map and verification commands.
 - [skills/desklux/SKILL.md](skills/desklux/SKILL.md) — Drop-in portable AI agent skill.
 - [config/config.example.json](config/config.example.json) — Complete shared configuration schema.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Local-first threat model, luminance/power guardrails, and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build, parity, and PR checklist.
 - [LICENSE](LICENSE) — MIT License.
