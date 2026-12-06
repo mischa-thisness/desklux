@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.0)
+# DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.1)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/desklux?style=flat-square)](https://github.com/mischa-thisness/desklux/releases)
 [![CI](https://github.com/mischa-thisness/desklux/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/desklux/actions/workflows/ci.yml)
@@ -15,7 +15,9 @@
 
 Zero-cloud, nits-calibrated multi-display brightness controller, visual **Calibration Patch Studio**, race-free keep-awake **Display-Off** pipeline, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** with full feature parity across **macOS** (`DeskLux.app`) and **Windows 11** (`DeskLuxWin.exe`).
 
-[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v130) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v131) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
+
+> **Standalone or Unified:** Use this repository for the standalone `DeskLux.app` / `DeskLuxWin.exe` brightness suite, or get DeskLux embedded directly as the **Displays** tab (with identical `:18432` MCP & Calibration Studio parity) inside the unified [Pixel v1.5.0](https://github.com/mischa-thisness/pixel) companion suite.
 
 Licensed under the [MIT License](LICENSE).
 
@@ -133,7 +135,7 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 
 ---
 
-## Windows ↔ macOS Feature Parity Matrix (v1.3.0)
+## Windows ↔ macOS Feature Parity Matrix (v1.3.1)
 
 | Feature | macOS (`DeskLux.app`) | Windows (`DeskLuxWin.exe`) |
 |---|---|---|
@@ -166,14 +168,14 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 ```text
 desklux/
 ├── macos/
-│   ├── DeskLux/              # Native SwiftUI/AppKit arm64 menu bar app, CLI & embedded MCP (v1.3.0)
+│   ├── DeskLux/              # Native SwiftUI/AppKit arm64 menu bar app, CLI & embedded MCP (v1.3.1)
 │   ├── cli/                  # desk-brightness (native-delegating) & desk-off CLIs
 │   ├── display-off-kbd/      # Native Objective-C keyboard-wake display-off helper (main.m)
 │   ├── hammerspoon/          # Desk Off (⌃⌥⌘0) & DeskLux (⌃⌥⌘ - / = / L) Lua bindings
 │   ├── launchagents/         # us.thisness.desklux.plist LaunchAgent template
 │   └── raycast/              # 9 macOS Raycast Script Commands
 ├── windows/
-│   ├── DeskLuxWin/           # Native .NET 8 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.0)
+│   ├── DeskLuxWin/           # Native .NET 8 WPF tray app, CLI, --mcp stdio & embedded MCP (v1.3.1)
 │   ├── display-off/          # Native C# Windows display-off helper (DisplayOff.cs -> display-off.exe)
 │   ├── bin/                  # desk-brightness.cmd, desk-off.cmd, desk-off.py
 │   ├── raycast/              # 9 Windows Raycast Script Commands

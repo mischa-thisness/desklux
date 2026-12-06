@@ -6,10 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Documentation Alignment (`2026-12-05`):** Updated `README.md` version headings to `v1.3.1` and added a cross-link noting DeskLux's embedded **Displays** tab in the unified [`pixel`](https://github.com/mischa-thisness/pixel) v1.5.0 suite.
+
 ## [v1.3.1] — 2026-12-04
 
 ### Highlights
 - **Audit PR #1 Security & Config Hardening (`9c634ba`):** Never overwrite unreadable `config.json` with defaults, fail-closed kill switch in tool dispatcher, `config.schema.json` CI validation, trusted HTTPS peer origins for mesh token, and peer-originated sync refresh throttling.
+- **CI & Repo Hygiene (`17b02d3`):** Upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
 
 ### Changed
 - **Documentation & Sovereign Studio Visuals (`86e3d24`, `1df5ac3`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS showcase screenshots, and an evergreen README hero banner.
