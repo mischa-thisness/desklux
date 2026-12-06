@@ -32,7 +32,7 @@ python3 mcp/desklux_mcp.py --self-test
 
 - **Windows ↔ macOS ↔ Python Parity:** Keep config keys (defined once in `config/config.schema.json`), MCP tool names/schemas (10 tools, 4 resources, 3 prompts), REST routes (`/api/v1/*`), and security guardrails consistent across `DeskLuxAgentServer.cs`, `DeskLuxAgentServer.swift`, and `mcp/desklux_mcp.py`.
 - **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.10`, `studio-mac`, `desk-pc`, `example.ts.net`) in docs and examples.
-- **No Cloud Dependencies:** Keep all hardware and agent communication local-first.
+- **Direct Hardware & Loopback Transport:** Keep display I/O, peer sync, and MCP control direct on host hardware and private LAN/Tailscale interfaces.
 
 ## Pull Request Checklist
 

@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
   <img src="docs/assets/hero-banner.png" alt="DeskLux — OPTICAL LUMINANCE SYNC" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.1)
 
@@ -11,9 +11,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Linux%20MCP-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20Mesh-16A34A?style=flat-square)](#security-model)
+[![Calibration](https://img.shields.io/badge/Luminance-Perceptual_Nits_LUT-FFD600?style=flat-square)](#highlights)
 
-Zero-cloud, nits-calibrated multi-display brightness controller, visual **Calibration Patch Studio**, race-free keep-awake **Display-Off** pipeline, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** with full feature parity across **macOS** (`DeskLux.app`) and **Windows 11** (`DeskLuxWin.exe`).
+Perceptual nits-calibrated multi-display brightness controller across OLED HDR SDR-White, XDR & DDC/CI, with visual **Calibration Patch Studio**, race-free keep-awake **Display-Off** pipeline, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** with full feature parity across **macOS** (`DeskLux.app`) and **Windows 11** (`DeskLuxWin.exe`).
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v131) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
 
@@ -23,13 +23,13 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
   <img src="docs/assets/showcase-desktop.png" alt="DeskLux Visual Showcase" width="100%" />
 </p>
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -153,13 +153,13 @@ See [mcp/README.md](mcp/README.md) for complete schemas, remote Bearer token aut
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="DeskLux Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -267,7 +267,7 @@ Copy [config/config.example.json](config/config.example.json) to `~/.config/desk
 
 ## Security Model
 
-- **Zero Cloud:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer mesh, and MCP/REST/SSE traffic remains strictly local or on your private Tailscale mesh.
+- **Direct Hardware & Loopback Boundary:** All display DDC/CI, Win32 CCD, WMI, BetterDisplay HTTP, peer sync, and MCP/REST/SSE traffic (`127.0.0.1:18432`) runs directly on host hardware and private Tailscale/LAN links.
 - **Browser CSRF / DNS-Rebinding Defense:** All HTTP control endpoints reject requests carrying a browser `Origin:` header (`403 browser_origin_forbidden`) and return `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
 - **Constant-Time Auth & Secret Redaction:** Bearer tokens are checked in constant time and automatically redacted (`***REDACTED***`) in `desklux://config`, `GET /api/v1/config`, and `desklux_config(action="get")`.
 - **Mesh Token Bound to Trusted Origins:** The peer-mesh token is only sent over `https://` to origins listed outside the agent-writable config, so changing a peer URL through the API cannot redirect it.
@@ -290,6 +290,6 @@ This project — including its native platform implementations, embedded & stdio
 - [config/config.schema.json](config/config.schema.json) — JSON Schema for the shared configuration (keys, types, defaults).
 - [config/config.example.json](config/config.example.json) — Complete example configuration.
 - [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
-- [SECURITY.md](SECURITY.md) — Local-first threat model, luminance/power guardrails, and vulnerability disclosure policy.
+- [SECURITY.md](SECURITY.md) — Threat model, luminance/power guardrails, and vulnerability disclosure policy.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build, parity, and PR checklist.
 - [LICENSE](LICENSE) — MIT License.

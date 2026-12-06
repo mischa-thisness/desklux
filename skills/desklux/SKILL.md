@@ -1,6 +1,6 @@
 ---
 name: desklux
-description: Control nits-calibrated multi-display brightness, lighting presets, calibration curves, circadian schedules, peer workstation sync, and keep-awake display power across macOS and Windows 11 via embedded MCP (:18432/mcp), REST/SSE, or CLI with zero cloud dependency.
+description: Control nits-calibrated multi-display brightness, lighting presets, calibration curves, circadian schedules, peer workstation sync, and keep-awake display power across macOS and Windows 11 via HDR SDR-White, XDR, DDC/CI, embedded MCP (:18432/mcp), REST/SSE, or CLI.
 ---
 
 # DeskLux — Portable AI Agent Skill

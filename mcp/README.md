@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`desklux` v1.3.0)
 
-`desklux` ships as a **first-class, AI-agent-native multi-display luminance and display-power platform** with zero cloud dependencies. Whenever `DeskLux.app` (macOS), `DeskLuxWin.exe` (Windows 11), or `python3 mcp/desklux_mcp.py --http` is running, it exposes:
+`desklux` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE luminance server** (`127.0.0.1:18432`). Whenever `DeskLux.app` (macOS), `DeskLuxWin.exe` (Windows 11), or `python3 mcp/desklux_mcp.py --http` is running, it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18432/mcp` (zero runtime dependencies; protocol versions `2024-11-05` through `2026-01-26`)
 - **Universal Stdio MCP:** `python3 mcp/desklux_mcp.py` (macOS / Windows / Linux, zero pip packages, live HTTP proxy + full standalone fallback) or native `DeskLuxWin.exe --mcp` (Windows, zero Python needed)

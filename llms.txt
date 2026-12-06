@@ -1,6 +1,6 @@
 # DeskLux — 3-Display Nits Brightness Sync & Display-Off Suite (v1.3.0)
 
-> Zero-cloud, nits-calibrated multi-display brightness controller, Calibration Patch Studio, keep-awake Display-Off pipeline, and embedded MCP/REST/OpenAPI/SSE AI-agent server across macOS and Windows 11.
+> Perceptual nits-calibrated multi-display brightness controller (HDR SDR-White, XDR, DDC/CI), Calibration Patch Studio, keep-awake Display-Off pipeline, and embedded MCP/REST/OpenAPI/SSE AI-agent server across macOS and Windows 11.
 
 ## Quick AI Agent Connection
 

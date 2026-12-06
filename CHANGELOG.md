@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
 - **Documentation Alignment (`2026-12-05`):** Updated `README.md` version headings to `v1.3.1` and added a cross-link noting DeskLux's embedded **Displays** tab in the unified [`pixel`](https://github.com/mischa-thisness/pixel) v1.5.0 suite.
 
 ## [v1.3.1] — 2026-12-04

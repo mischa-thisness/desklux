@@ -1,8 +1,8 @@
 # Security Policy
 
-## Local-First Security Architecture
+## Control-Plane & Hardware Security Architecture
 
-DeskLux is designed to operate with **zero cloud dependencies**. All display luminance control, peer synchronization, and AI agent MCP/REST/SSE interfaces stay strictly on localhost or your private network (such as Tailscale).
+DeskLux communicates directly with host display drivers and authenticated LAN/Tailscale peers with no external relays. All display luminance control, peer synchronization, and MCP/REST/SSE interfaces stay on localhost or your private network (such as Tailscale).
 
 ### Built-In Guardrails
 
