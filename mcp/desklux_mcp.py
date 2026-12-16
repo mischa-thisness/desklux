@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-desklux_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskLux (v1.3.0).
+desklux_mcp.py — Universal Zero-Dependency MCP, REST, OpenAPI 3.1 & SSE Server for DeskLux (v1.3.1).
 
 Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows 11, and Linux:
   1. Fast Path (Live Desktop App): In stdio mode, proxies MCP JSON-RPC 2.0 to the embedded
@@ -46,7 +46,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.3.1"
 DEFAULT_PORT = 18432
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1337,7 +1337,7 @@ class DeskLuxAgentCore:
             "info": {
                 "title": "DeskLux Local AI Agent & Control API",
                 "version": SERVER_VERSION,
-                "description": "Zero-cloud local HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power.",
+                "description": "Direct loopback HTTP/MCP/REST/SSE interface for nits-calibrated multi-display brightness sync, presets, calibration curves, peer routes, schedules, and keep-awake display power.",
             },
             "servers": [{"url": f"http://127.0.0.1:{self.port}"}],
             "paths": {

@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **CI & Repo Hygiene (`17b02d3`):** Upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, normalized `.gitattributes`, and added Dependabot & Issue/PR templates.
 
 ### Changed
-- **Documentation & Sovereign Studio Visuals (`86e3d24`, `1df5ac3`):** Added Sovereign Studio hero art, hardware icons, architecture schematics, cross-OS showcase screenshots, and an evergreen README hero banner.
+- **Documentation & Visual Showcase (`86e3d24`, `1df5ac3`):** Added hero art, hardware icons, architecture schematics, cross-OS showcase screenshots, and an evergreen README hero banner.
 
 ## [v1.3.0] — 2026-11-29
 

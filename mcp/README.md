@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`desklux` v1.3.0)
+# MCP & AI Agent Integration (`desklux` v1.3.1)
 
 `desklux` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE luminance server** (`127.0.0.1:18432`). Whenever `DeskLux.app` (macOS), `DeskLuxWin.exe` (Windows 11), or `python3 mcp/desklux_mcp.py --http` is running, it exposes:
 
