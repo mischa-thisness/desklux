@@ -15,7 +15,7 @@
 
 Perceptual nits-calibrated multi-display brightness controller across OLED HDR SDR-White, XDR & DDC/CI, with visual **Calibration Patch Studio**, race-free keep-awake **Display-Off** pipeline, and **native embedded MCP / REST / OpenAPI 3.1 / SSE AI-agent server** with full feature parity across **macOS** (`DeskLux.app`) and **Windows 11** (`DeskLuxWin.exe`).
 
-[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v131) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v131) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
 
 > **Standalone or Unified:** Use this repository for the standalone `DeskLux.app` / `DeskLuxWin.exe` brightness suite, or use [**WARP v1.0.0**](https://github.com/mischa-thisness/warp) — the unified 4-pillar desk & room plane (`Inputs · Displays · Sound · Room`) with embedded DeskLux nits calibration, `:18432` MCP compatibility, and cross-OS sync across Windows 11, macOS, Omarchy/NullG Linux, headless servers, and Android.
 
