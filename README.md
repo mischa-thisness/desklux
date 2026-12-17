@@ -17,7 +17,7 @@ Perceptual nits-calibrated multi-display brightness controller across OLED HDR S
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Parity Matrix](#windows--macos-feature-parity-matrix-v131) · [Repository Layout](#repository-layout) · [Quick Start](#quick-start) · [Configuration](#configuration-configdesk-brightnessconfigjson) · [Security Model](#security-model) · [Documentation](#documentation)
 
-> **Standalone or Unified:** Use this repository for the standalone `DeskLux.app` / `DeskLuxWin.exe` brightness suite, or get DeskLux embedded directly as the **Displays** tab (with identical `:18432` MCP & Calibration Studio parity) inside the unified [Pixel v1.5.0](https://github.com/mischa-thisness/pixel) companion suite.
+> **Standalone or Unified:** Use this repository for the standalone `DeskLux.app` / `DeskLuxWin.exe` brightness suite, or use [**WARP v1.0.0**](https://github.com/mischa-thisness/warp) — the unified 4-pillar desk & room plane (`Inputs · Displays · Sound · Room`) with embedded DeskLux nits calibration, `:18432` MCP compatibility, and cross-OS sync across Windows 11, macOS, Omarchy/NullG Linux, headless servers, and Android.
 
 Licensed under the [MIT License](LICENSE).
 
